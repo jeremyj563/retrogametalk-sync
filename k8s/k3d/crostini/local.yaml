@@ -1,5 +1,6 @@
 # k3d cluster create --config local.yaml
 # k3d kubeconfig get local > ~/.kube/config
+# kubectl patch deployment coredns -n kube-system --type=merge -p '{"spec":{"template":{"spec":{"hostNetwork":true,"dnsPolicy":"Default"}}}}'
 ---
 apiVersion: k3d.io/v1alpha5
 kind: Simple
@@ -23,12 +24,6 @@ options:
     disableLoadbalancer: false
   k3s:
     extraArgs:
-      - arg: --flannel-backend=none
-        nodeFilters:
-          - server:*
-      - arg: --disable-network-policy
-        nodeFilters:
-          - server:*
       - arg: --kubelet-arg=feature-gates=KubeletInUserNamespace=true
         nodeFilters:
           - server:*
