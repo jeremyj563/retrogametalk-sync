@@ -848,6 +848,7 @@ export function disambiguateItemInspectionTargets(
   const disambiguated = disambiguateCollidingRomFilenames(
     refs.map((r) => r.candidate),
     namingConfig,
+    { allowNumericFallback: false },
   );
 
   for (let i = 0; i < refs.length; i += 1) {
@@ -1050,6 +1051,7 @@ export async function inspectArchiveForItem(
         displayLabel: file.displayLabel,
       })),
       namingConfig,
+      { allowNumericFallback: false },
     );
     for (let idx = 0; idx < playableTargets.length; idx += 1) {
       const nextName = disambiguated[idx];

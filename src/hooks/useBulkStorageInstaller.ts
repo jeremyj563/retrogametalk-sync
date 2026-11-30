@@ -700,10 +700,14 @@ function buildRowsFromInspectedItem(
       }
     }
     if (candidates.length > 1) {
-      const resolved = disambiguateCollidingRomFilenames(candidates, {
-        romSanitizeFat32: true,
-        romMaxFilenameLen: 0,
-      });
+      const resolved = disambiguateCollidingRomFilenames(
+        candidates,
+        {
+          romSanitizeFat32: true,
+          romMaxFilenameLen: 0,
+        },
+        { allowNumericFallback: false },
+      );
       for (let i = 0; i < keys.length; i += 1) {
         disambiguatedByTargetKey.set(keys[i], resolved[i]);
       }
@@ -786,6 +790,46 @@ function buildRowsFromInspectedItem(
           : null,
       bytesWritten: 0,
     });
+  }
+
+  // Apply numeric (2)/(3) fallback ONLY when multiple *simultaneously selected* targets still
+  // collide on the exact same output filename (never penalize a single selected archive for
+  // unselected siblings).
+  const selectedRefs: Array<{
+    row: ExportQueueRow;
+    targetId: string;
+    candidate: RomCollisionCandidate;
+  }> = [];
+  for (const row of builtRows) {
+    for (const targetId of row.selectedTargetIds) {
+      const t = row.targets.find((item) => item.id === targetId);
+      if (!t || t.kind === 'patch_only') continue;
+      selectedRefs.push({
+        row,
+        targetId,
+        candidate: {
+          suggestedFilename: row.outputNamesByTargetId[targetId] || t.suggestedFilename,
+          extension: t.kind === 'rom' ? t.extension : '',
+          omitExtension: t.kind !== 'rom',
+          innerPath: t.primaryEntry || t.displayName,
+          archiveFilename: row.sourceFilename,
+          displayLabel: row.fileDisplayLabel || null,
+        },
+      });
+    }
+  }
+  if (selectedRefs.length > 1) {
+    const resolvedSelected = disambiguateCollidingRomFilenames(
+      selectedRefs.map((ref) => ref.candidate),
+      {
+        romSanitizeFat32: true,
+        romMaxFilenameLen: 0,
+      },
+      { allowNumericFallback: true },
+    );
+    for (let i = 0; i < selectedRefs.length; i += 1) {
+      selectedRefs[i].row.outputNamesByTargetId[selectedRefs[i].targetId] = resolvedSelected[i];
+    }
   }
 
   return builtRows;
@@ -3777,7 +3821,52 @@ export function useBulkStorageInstaller({
       };
 
       try {
-        const snapshotRows = jobRef.current?.rows || currentJob.rows;
+        const rawSnapshotRows = jobRef.current?.rows || currentJob.rows;
+        // Clone outputNamesByTargetId and guarantee unique output filenames strictly across
+        // simultaneously selected targets of the same item (in case the user manually selected
+        // multiple colliding archives in Review mode).
+        const snapshotRows = rawSnapshotRows.map((r) => ({
+          ...r,
+          outputNamesByTargetId: { ...r.outputNamesByTargetId },
+        }));
+        const selectedByItem = new Map<
+          number,
+          Array<{ row: ExportQueueRow; targetId: string; candidate: RomCollisionCandidate }>
+        >();
+        for (const row of snapshotRows) {
+          for (const targetId of row.selectedTargetIds) {
+            const t = row.targets.find((item) => item.id === targetId);
+            if (!t || t.kind === 'patch_only') continue;
+            const list = selectedByItem.get(row.itemId) || [];
+            list.push({
+              row,
+              targetId,
+              candidate: {
+                suggestedFilename: row.outputNamesByTargetId[targetId] || t.suggestedFilename,
+                extension: t.kind === 'rom' ? t.extension : '',
+                omitExtension: t.kind !== 'rom',
+                innerPath: t.primaryEntry || t.displayName,
+                archiveFilename: row.sourceFilename,
+                displayLabel: row.fileDisplayLabel || null,
+              },
+            });
+            selectedByItem.set(row.itemId, list);
+          }
+        }
+        for (const refs of selectedByItem.values()) {
+          if (refs.length <= 1) continue;
+          const resolved = disambiguateCollidingRomFilenames(
+            refs.map((ref) => ref.candidate),
+            {
+              romSanitizeFat32: configRef.current?.romSanitizeFat32 ?? true,
+              romMaxFilenameLen: configRef.current?.romMaxFilenameLen ?? 0,
+            },
+            { allowNumericFallback: true },
+          );
+          for (let i = 0; i < refs.length; i += 1) {
+            refs[i].row.outputNamesByTargetId[refs[i].targetId] = resolved[i];
+          }
+        }
         const reviewMultiDiscPlan = buildMultiDiscBatchPlan({
           rows: snapshotRows,
           resolveFilterContext: () => currentJob.filterContext,

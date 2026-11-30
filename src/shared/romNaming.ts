@@ -850,9 +850,81 @@ export function extractVersionToken(ctx: RomNamingContext): string | null {
   return null;
 }
 
+const TRAILING_REGION_CODE_MAP: Record<string, string> = {
+  ...REGION_CODE_MAP,
+  eu: 'Europe',
+  pal: 'Europe',
+  'ntsc-u': 'USA',
+  ntscu: 'USA',
+  'ntsc-j': 'Japan',
+  ntscj: 'Japan',
+};
+
+const TRAILING_FILE_REGION_RE =
+  /(?:^|[-_.\s])(ntsc-?u|ntsc-?j|pal|usa|eur(?:ope)?|jpn|japan|us|eu|jp|aus(?:tralia)?|bra(?:zil)?|kor(?:ea)?|chn|china|fra(?:nce)?|ger(?:many)?|deu|esp|spain|ita(?:ly)?|u|e|j|w)$/i;
+
+function extractRegionHintsFromSingleName(rawName: string): string[] {
+  if (!rawName) return [];
+  const base = stripKnownFileExtension(basenamePosix(rawName.trim())).trim();
+  if (!base) return [];
+
+  // 1. Explicit parenthetical or bracketed region group, e.g. "(USA)", "(U)", "[EUR]", "(USA, Europe)"
+  for (const m of base.matchAll(/(?:\(([^()]+)\)|\[([^\[\]]+)\])/g)) {
+    const inside = (m[1] ?? m[2] ?? '').trim();
+    if (!inside) continue;
+    const parts = inside
+      .split(/[,+/]/)
+      .map((p) => p.trim().toLowerCase())
+      .filter(Boolean);
+    if (parts.length === 0) continue;
+    const mapped = parts.map((p) => TRAILING_REGION_CODE_MAP[p]).filter(Boolean);
+    if (mapped.length === parts.length) {
+      return Array.from(new Set(mapped));
+    }
+  }
+
+  // 2. Trailing delimited region code on filename stem, e.g. "SONICXA-v0.6-2025-sonicxa-u" -> USA
+  const stemNoDelims = base
+    .replace(/\([^)]*\)/g, ' ')
+    .replace(/\[[^\]]*\]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const trailMatch = stemNoDelims.match(TRAILING_FILE_REGION_RE);
+  if (trailMatch?.[1]) {
+    const mapped = TRAILING_REGION_CODE_MAP[trailMatch[1].toLowerCase()];
+    if (mapped) {
+      return [mapped];
+    }
+  }
+
+  return [];
+}
+
+function detectFileSpecificRegions(ctx: RomNamingContext): string[] {
+  const sources = [ctx.innerFilename || '', ctx.archiveFilename || '', ctx.displayLabel || ''];
+  for (const src of sources) {
+    const hints = extractRegionHintsFromSingleName(src);
+    if (hints.length > 0) return hints;
+  }
+  return [];
+}
+
 export function extractRegionsList(ctx: RomNamingContext): string[] {
-  if (ctx.regions && ctx.regions.length > 0) {
-    return ctx.regions.map((r) => r.trim()).filter(Boolean);
+  const declared = (ctx.regions || []).map((r) => r.trim()).filter(Boolean);
+  if (declared.length > 1) {
+    const fileSpecific = detectFileSpecificRegions(ctx);
+    if (fileSpecific.length > 0) {
+      const declaredByLower = new Map(declared.map((r) => [r.toLowerCase(), r]));
+      const narrowed = fileSpecific
+        .map((r) => declaredByLower.get(r.toLowerCase()))
+        .filter((r): r is string => Boolean(r));
+      if (narrowed.length > 0 && narrowed.length < declared.length) {
+        return Array.from(new Set(narrowed));
+      }
+    }
+  }
+  if (declared.length > 0) {
+    return declared;
   }
 
   const probe = `${ctx.innerFilename || ''} ${ctx.archiveFilename || ''}`;
@@ -1434,7 +1506,9 @@ function appendDisambiguatorPreservingLimit(
 export function disambiguateCollidingRomFilenames(
   candidates: readonly RomCollisionCandidate[],
   namingConfig: Pick<RomNamingConfig, 'romSanitizeFat32' | 'romMaxFilenameLen'>,
+  options: { allowNumericFallback?: boolean } = {},
 ): string[] {
+  const allowNumericFallback = options.allowNumericFallback !== false;
   const results = candidates.map((c) => c.suggestedFilename);
   if (candidates.length <= 1) return results;
 
@@ -1503,6 +1577,12 @@ export function disambiguateCollidingRomFilenames(
     if (indices.length <= 1) continue;
 
     const formattedLower = results[indices[0]].toLowerCase();
+    const formattedWordSet = new Set(
+      formattedLower
+        .split(/[^a-z0-9]+/i)
+        .map((t) => t.trim())
+        .filter(Boolean),
+    );
 
     const tryWordSource = (extractWords: (cand: RomCollisionCandidate) => string[]): boolean => {
       const wordLists = indices.map((idx) => extractWords(candidates[idx]));
@@ -1517,9 +1597,19 @@ export function disambiguateCollidingRomFilenames(
       }
 
       const uniquePhrases = wordLists.map((words) => {
-        const diff = words.filter(
-          (w) => !sharedWords.has(w.toLowerCase()) && !formattedLower.includes(w.toLowerCase()),
-        );
+        const diff = words.filter((w) => {
+          const lower = w.toLowerCase();
+          if (sharedWords.has(lower)) return false;
+          // Use whole-word membership (not raw substring `.includes`) so short differentiating
+          // tokens like `-u`, `-e`, `-j`, `-a`, `-b` aren't swallowed by letters in the title.
+          return !formattedWordSet.has(lower);
+        });
+        if (diff.length === 1) {
+          const mappedRegion = TRAILING_REGION_CODE_MAP[diff[0].toLowerCase()];
+          if (mappedRegion) {
+            return mappedRegion;
+          }
+        }
         return diff.slice(0, 5).join(' ').trim();
       });
 
@@ -1565,29 +1655,31 @@ export function disambiguateCollidingRomFilenames(
   }
 
   // Pass 3: Final guaranteed uniqueness fallback for truly indistinguishable siblings
-  const usedLower = new Set<string>();
-  for (let i = 0; i < results.length; i += 1) {
-    let candidateName = results[i];
-    if (usedLower.has(candidateName.toLowerCase())) {
-      const cand = candidates[i];
-      let counter = 2;
-      while (counter < 1000) {
-        const nextAttempt = appendDisambiguatorPreservingLimit(
-          results[i],
-          cand.extension || '',
-          Boolean(cand.omitExtension),
-          `(${counter})`,
-          namingConfig,
-        );
-        if (!usedLower.has(nextAttempt.toLowerCase())) {
-          candidateName = nextAttempt;
-          break;
+  if (allowNumericFallback) {
+    const usedLower = new Set<string>();
+    for (let i = 0; i < results.length; i += 1) {
+      let candidateName = results[i];
+      if (usedLower.has(candidateName.toLowerCase())) {
+        const cand = candidates[i];
+        let counter = 2;
+        while (counter < 1000) {
+          const nextAttempt = appendDisambiguatorPreservingLimit(
+            results[i],
+            cand.extension || '',
+            Boolean(cand.omitExtension),
+            `(${counter})`,
+            namingConfig,
+          );
+          if (!usedLower.has(nextAttempt.toLowerCase())) {
+            candidateName = nextAttempt;
+            break;
+          }
+          counter += 1;
         }
-        counter += 1;
+        results[i] = candidateName;
       }
-      results[i] = candidateName;
+      usedLower.add(results[i].toLowerCase());
     }
-    usedLower.add(results[i].toLowerCase());
   }
 
   return results;

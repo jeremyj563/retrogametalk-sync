@@ -636,5 +636,89 @@ test('disambiguateCollidingRomFilenames handles sibling bracket variants, multi-
     ),
     ['Mystery Game (USA).nes', 'Mystery Game (USA) (2).nes'],
   );
+
+  // When allowNumericFallback is false (e.g. server-side preview across unselected sibling archives),
+  // truly indistinguishable siblings do not get premature (2)/(3) suffixes baked in
+  assert.deepEqual(
+    disambiguateCollidingRomFilenames(
+      [
+        { suggestedFilename: 'Mystery Game (USA).nes', extension: '.nes', innerPath: 'game.nes' },
+        { suggestedFilename: 'Mystery Game (USA).nes', extension: '.nes', innerPath: 'game.nes' },
+      ],
+      HYBRID_CFG,
+      { allowNumericFallback: false },
+    ),
+    ['Mystery Game (USA).nes', 'Mystery Game (USA).nes'],
+  );
+});
+
+test('multi-region releases with per-region archives (-u/-e/-j) narrow to exact region with no (2)/(3) suffixes', () => {
+  const legacyCfg: RomNamingConfig = {
+    romNamingTemplate: LEGACY_ROM_NAMING_TEMPLATE,
+    romSanitizeFat32: true,
+    romMaxFilenameLen: 0,
+  };
+  const shared = {
+    title: 'Sonic The Hedgehog XA',
+    systemName: 'psx-iso',
+    regions: ['Europe', 'Japan', 'USA'],
+    fileRole: 'Homebrew',
+    releaseTags: ['Homebrew'],
+    innerFilename: 'SONICXA.cue',
+  };
+
+  const usaName = formatPreparedRomName(
+    { ...shared, archiveFilename: 'SONICXA-v0.6-2025-sonicxa-u.7z' },
+    '',
+    legacyCfg,
+    { omitExtension: true },
+  );
+  const eurName = formatPreparedRomName(
+    { ...shared, archiveFilename: 'SONICXA-v0.6-2025-sonicxa-e.7z' },
+    '',
+    legacyCfg,
+    { omitExtension: true },
+  );
+  const jpnName = formatPreparedRomName(
+    { ...shared, archiveFilename: 'SONICXA-v0.6-2025-sonicxa-j.7z' },
+    '',
+    legacyCfg,
+    { omitExtension: true },
+  );
+
+  assert.equal(usaName, 'Sonic The Hedgehog XA (USA) [Homebrew v0.6]');
+  assert.equal(eurName, 'Sonic The Hedgehog XA (Europe) [Homebrew v0.6]');
+  assert.equal(jpnName, 'Sonic The Hedgehog XA (Japan) [Homebrew v0.6]');
+
+  // Even under a template that omits {regionParen}, Pass 2 whole-word check expands -u/-e/-j cleanly
+  // instead of falsely matching substrings inside the title and falling back to (2)/(3)
+  const cleanTemplateResolved = disambiguateCollidingRomFilenames(
+    [
+      {
+        suggestedFilename: 'Sonic The Hedgehog XA [Homebrew v0.6]',
+        omitExtension: true,
+        innerPath: 'SONICXA.cue',
+        archiveFilename: 'SONICXA-v0.6-2025-sonicxa-u.7z',
+      },
+      {
+        suggestedFilename: 'Sonic The Hedgehog XA [Homebrew v0.6]',
+        omitExtension: true,
+        innerPath: 'SONICXA.cue',
+        archiveFilename: 'SONICXA-v0.6-2025-sonicxa-e.7z',
+      },
+      {
+        suggestedFilename: 'Sonic The Hedgehog XA [Homebrew v0.6]',
+        omitExtension: true,
+        innerPath: 'SONICXA.cue',
+        archiveFilename: 'SONICXA-v0.6-2025-sonicxa-j.7z',
+      },
+    ],
+    legacyCfg,
+  );
+  assert.deepEqual(cleanTemplateResolved, [
+    'Sonic The Hedgehog XA [Homebrew v0.6] (USA)',
+    'Sonic The Hedgehog XA [Homebrew v0.6] (Europe)',
+    'Sonic The Hedgehog XA [Homebrew v0.6] (Japan)',
+  ]);
 });
 

@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.49.2] - 2026-11-29
+
+- Fixed exported ROM filenames receiving unwanted `(2)` / `(3)` suffixes on multi-region or multi-archive releases (such as `SONICXA-v0.6-2025-sonicxa-u.7z`, `-e.7z`, `-j.7z`):
+  - **Per-Archive Region Narrowing (`romNaming.ts`)**: When a catalog release lists multiple regions (e.g., `Europe, Japan, USA`) across separate per-region archives, each archive now narrows `{regionParen}` to its own detected region (`(USA)`, `(Europe)`, `(Japan)`) via parenthetical, bracketed, or trailing region codes (`-u`, `-e`, `-j`, `-usa`, `-eur`, `-jpn`, `-ntsc-u`, `-pal`, `-ntsc-j`).
+  - **Whole-Word Disambiguation & Selected-Only Numeric Fallback (`romNaming.ts`, `archiveService.ts`, `useBulkStorageInstaller.ts`)**: Fixed Pass 2 stem disambiguation to match whole words instead of raw substrings (preventing single-letter variant codes like `-u`/`-e`/`-j` from being swallowed by title letters) and deferred `(2)` / `(3)` numeric fallback strictly to simultaneously selected colliding targets so installing a single archive never gets a numeric suffix from unselected siblings.
+
 ## [1.49.1] - 2026-11-29
 
 - Fixed the device install progress bar using the original uncompressed disc size instead of the compressed `.chd` file size when writing converted games to a mounted device:
