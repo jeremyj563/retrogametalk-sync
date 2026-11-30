@@ -74,6 +74,7 @@ import {
 } from '../shared/syncRuleMatcher.ts';
 import {
   classifyInstalledUpdateState,
+  classifyMultiDeviceUpdateState,
   hasActionableRemoteUpdate,
   type InstalledUpdateDownloadHintLike,
   type InstalledUpdateFileLike,
@@ -1405,7 +1406,8 @@ function loadDeviceInstallsByReleaseIds(releaseIds: number[]): Map<number, Relea
            COALESCE(dp.name, dp.volume_label, di.device_id) AS device_name,
            COALESCE(dp.volume_label, dp.name, di.device_id) AS volume_label,
            dp.icon_key AS device_icon_key,
-           dp.color_key AS device_color_key
+           dp.color_key AS device_color_key,
+           COALESCE(dp.is_archived, 0) AS device_is_archived
          FROM catalog_release_device_installs di
          LEFT JOIN storage_device_profiles dp ON dp.id = di.device_id
          WHERE di.release_id IN (${placeholders})
@@ -1430,6 +1432,7 @@ function loadDeviceInstallsByReleaseIds(releaseIds: number[]): Map<number, Relea
         volumeLabel: String(row.volume_label),
         iconKey: sanitizeDeviceIconKey(row.device_icon_key),
         colorKey: sanitizeDeviceColorKey(row.device_color_key),
+        isArchived: Boolean(Number(row.device_is_archived || 0)),
         installedAt: String(row.installed_at),
         installedFileId:
           row.installed_file_id !== null && row.installed_file_id !== undefined
@@ -3177,11 +3180,30 @@ function computeInstalledOutdatedPartition(deviceId?: string | null): InstalledO
           .all(scopedDeviceId)
       : getDb()
           .prepare(
-            `SELECT id, status, installed_at, installed_device_label, installed_file_id,
-                    installed_filename, downloaded_at, remote_updated_at, remote_checked_at,
-                    json_extract(metadata_json, '$.downloadHints') AS download_hints_json
-             FROM catalog_releases
-             WHERE installed_at IS NOT NULL`,
+            `SELECT r.id, r.status,
+                    di.installed_at AS installed_at,
+                    COALESCE(dp.name, dp.volume_label, di.device_id) AS installed_device_label,
+                    di.installed_file_id AS installed_file_id,
+                    di.installed_filename AS installed_filename,
+                    r.downloaded_at, r.remote_updated_at, r.remote_checked_at,
+                    json_extract(r.metadata_json, '$.downloadHints') AS download_hints_json
+             FROM catalog_release_device_installs di
+             INNER JOIN catalog_releases r ON r.id = di.release_id
+             LEFT JOIN storage_device_profiles dp ON dp.id = di.device_id
+             WHERE COALESCE(dp.is_archived, 0) = 0
+             UNION ALL
+             SELECT r.id, r.status,
+                    r.installed_at AS installed_at,
+                    r.installed_device_label AS installed_device_label,
+                    r.installed_file_id AS installed_file_id,
+                    r.installed_filename AS installed_filename,
+                    r.downloaded_at, r.remote_updated_at, r.remote_checked_at,
+                    json_extract(r.metadata_json, '$.downloadHints') AS download_hints_json
+             FROM catalog_releases r
+             WHERE r.installed_at IS NOT NULL
+               AND NOT EXISTS (
+                 SELECT 1 FROM catalog_release_device_installs di2 WHERE di2.release_id = r.id
+               )`,
           )
           .all()
   ) as {
@@ -3215,7 +3237,7 @@ function computeInstalledOutdatedPartition(deviceId?: string | null): InstalledO
     };
   }
 
-  const installedIds = rows.map((r) => Number(r.id));
+  const installedIds = Array.from(new Set(rows.map((r) => Number(r.id))));
   const filesByReleaseId = new Map<number, InstalledUpdateFileLike[]>();
   const fileRows = getDb()
     .prepare(
@@ -3246,6 +3268,8 @@ function computeInstalledOutdatedPartition(deviceId?: string | null): InstalledO
     filesByReleaseId.set(rid, list);
   }
 
+  const aggregateByRelease = new Map<number, { localReady: boolean; remoteOnly: boolean }>();
+
   for (const row of rows) {
     const id = Number(row.id);
     const info = classifyInstalledUpdateState({
@@ -3265,12 +3289,22 @@ function computeInstalledOutdatedPartition(deviceId?: string | null): InstalledO
     });
 
     if (!info.hasUpdate) continue;
+    const agg = aggregateByRelease.get(id) || { localReady: false, remoteOnly: false };
+    if (info.readyToUpgradeLocal) {
+      agg.localReady = true;
+    } else if (info.needsLocalDownload) {
+      agg.remoteOnly = true;
+    }
+    aggregateByRelease.set(id, agg);
+  }
+
+  for (const [id, agg] of aggregateByRelease.entries()) {
     outdatedIds.push(id);
     outdatedIdSet.add(id);
-    if (info.readyToUpgradeLocal) {
+    if (agg.localReady) {
       localReadyIds.push(id);
       localReadyIdSet.add(id);
-    } else if (info.needsLocalDownload) {
+    } else if (agg.remoteOnly) {
       remoteOnlyIds.push(id);
       remoteOnlyIdSet.add(id);
     }
@@ -3284,6 +3318,127 @@ function computeInstalledOutdatedPartition(deviceId?: string | null): InstalledO
     localReadyIdSet,
     remoteOnlyIdSet,
   };
+}
+
+function computeOutdatedCountsByDeviceIds(
+  deviceIds?: string[],
+): Map<string, { outdatedCount: number; outdatedLocalReadyCount: number }> {
+  const counts = new Map<string, { outdatedCount: number; outdatedLocalReadyCount: number }>();
+  const cleanDeviceIds = deviceIds
+    ? Array.from(new Set(deviceIds.map((id) => sanitizeDeviceProfileId(id)).filter((id): id is string => Boolean(id))))
+    : null;
+  if (cleanDeviceIds && cleanDeviceIds.length === 0) {
+    return counts;
+  }
+
+  const rows = (
+    cleanDeviceIds
+      ? getDb()
+          .prepare(
+            `SELECT di.device_id, r.id AS release_id, r.status,
+                    di.installed_at,
+                    COALESCE(dp.name, dp.volume_label, di.device_id) AS installed_device_label,
+                    di.installed_file_id,
+                    di.installed_filename,
+                    r.downloaded_at, r.remote_updated_at, r.remote_checked_at,
+                    json_extract(r.metadata_json, '$.downloadHints') AS download_hints_json
+             FROM catalog_release_device_installs di
+             INNER JOIN catalog_releases r ON r.id = di.release_id
+             LEFT JOIN storage_device_profiles dp ON dp.id = di.device_id
+             WHERE di.device_id IN (SELECT value FROM json_each(?))`,
+          )
+          .all(JSON.stringify(cleanDeviceIds))
+      : getDb()
+          .prepare(
+            `SELECT di.device_id, r.id AS release_id, r.status,
+                    di.installed_at,
+                    COALESCE(dp.name, dp.volume_label, di.device_id) AS installed_device_label,
+                    di.installed_file_id,
+                    di.installed_filename,
+                    r.downloaded_at, r.remote_updated_at, r.remote_checked_at,
+                    json_extract(r.metadata_json, '$.downloadHints') AS download_hints_json
+             FROM catalog_release_device_installs di
+             INNER JOIN catalog_releases r ON r.id = di.release_id
+             LEFT JOIN storage_device_profiles dp ON dp.id = di.device_id`,
+          )
+          .all()
+  ) as {
+    device_id: string;
+    release_id: number;
+    status: string;
+    installed_at: string | null;
+    installed_device_label: string | null;
+    installed_file_id: number | null;
+    installed_filename: string | null;
+    downloaded_at: string | null;
+    remote_updated_at: string | null;
+    remote_checked_at: string | null;
+    download_hints_json: string | null;
+  }[];
+
+  if (rows.length === 0) {
+    return counts;
+  }
+
+  const releaseIds = Array.from(new Set(rows.map((r) => Number(r.release_id))));
+  const filesByReleaseId = new Map<number, InstalledUpdateFileLike[]>();
+  const fileRows = getDb()
+    .prepare(
+      `SELECT id, release_id, filename, local_path, status, downloaded_at
+       FROM catalog_release_files
+       WHERE release_id IN (SELECT value FROM json_each(?))
+       ORDER BY id ASC`,
+    )
+    .all(JSON.stringify(releaseIds)) as {
+    id: number;
+    release_id: number;
+    filename: string;
+    local_path: string | null;
+    status: string;
+    downloaded_at: string | null;
+  }[];
+
+  for (const f of fileRows) {
+    const rid = Number(f.release_id);
+    const list = filesByReleaseId.get(rid) || [];
+    list.push({
+      id: Number(f.id),
+      filename: String(f.filename),
+      localPath: f.local_path ? String(f.local_path) : null,
+      status: String(f.status),
+      downloadedAt: f.downloaded_at ? String(f.downloaded_at) : null,
+    });
+    filesByReleaseId.set(rid, list);
+  }
+
+  for (const row of rows) {
+    const rid = Number(row.release_id);
+    const info = classifyInstalledUpdateState({
+      status: String(row.status),
+      installedAt: row.installed_at ? String(row.installed_at) : null,
+      installedDeviceLabel: row.installed_device_label ? String(row.installed_device_label) : null,
+      installedFileId:
+        row.installed_file_id !== null && row.installed_file_id !== undefined
+          ? Number(row.installed_file_id)
+          : null,
+      installedFilename: row.installed_filename ? String(row.installed_filename) : null,
+      downloadedAt: row.downloaded_at ? String(row.downloaded_at) : null,
+      remoteUpdatedAt: row.remote_updated_at ? String(row.remote_updated_at) : null,
+      remoteCheckedAt: row.remote_checked_at ? String(row.remote_checked_at) : null,
+      downloadHints: parseDownloadHintsJson(row.download_hints_json),
+      files: filesByReleaseId.get(rid) || [],
+    });
+    if (!info.hasUpdate) continue;
+    const deviceKey = String(row.device_id);
+    const entry = counts.get(deviceKey) || { outdatedCount: 0, outdatedLocalReadyCount: 0 };
+    entry.outdatedCount += 1;
+    if (info.readyToUpgradeLocal) {
+      entry.outdatedLocalReadyCount += 1;
+    }
+    counts.set(deviceKey, entry);
+  }
+
+  return counts;
 }
 
 function filterCandidateRowsBySyncRules<T extends RuleFilterRow>(
@@ -4710,7 +4865,16 @@ export function listStorageDeviceProfiles(): StorageDeviceProfile[] {
        ORDER BY p.is_archived ASC, p.is_pinned DESC, COALESCE(p.last_mounted_at, p.updated_at, p.created_at) DESC, p.name COLLATE NOCASE ASC`,
     )
     .all() as Record<string, unknown>[];
-  return rows.map(mapStorageDeviceProfileRow);
+  const outdatedByDevice = computeOutdatedCountsByDeviceIds();
+  return rows.map((row) => {
+    const profile = mapStorageDeviceProfileRow(row);
+    const stats = outdatedByDevice.get(profile.id);
+    return {
+      ...profile,
+      outdatedCount: stats?.outdatedCount ?? 0,
+      outdatedLocalReadyCount: stats?.outdatedLocalReadyCount ?? 0,
+    };
+  });
 }
 
 export function getStorageDeviceProfileById(id: string): StorageDeviceProfile | null {
@@ -4723,7 +4887,14 @@ export function getStorageDeviceProfileById(id: string): StorageDeviceProfile | 
        GROUP BY p.id`,
     )
     .get(cleanId) as Record<string, unknown> | undefined;
-  return row ? mapStorageDeviceProfileRow(row) : null;
+  if (!row) return null;
+  const profile = mapStorageDeviceProfileRow(row);
+  const stats = computeOutdatedCountsByDeviceIds([profile.id]).get(profile.id);
+  return {
+    ...profile,
+    outdatedCount: stats?.outdatedCount ?? 0,
+    outdatedLocalReadyCount: stats?.outdatedLocalReadyCount ?? 0,
+  };
 }
 
 export function recomputeReleaseInstallRollups(releaseIds: number[]): void {
@@ -5617,11 +5788,10 @@ export function listOutdatedInstalledItems(options?: {
 
   const conditions: string[] = ['id IN (SELECT value FROM json_each(?))'];
   const args: unknown[] = [JSON.stringify(partition.outdatedIds)];
-
-  if (!scopedDeviceId && options?.deviceLabel && options.deviceLabel.trim()) {
-    conditions.push('LOWER(TRIM(installed_device_label)) = LOWER(TRIM(?))');
-    args.push(options.deviceLabel.trim());
-  }
+  const deviceLabelFilter =
+    !scopedDeviceId && options?.deviceLabel && options.deviceLabel.trim()
+      ? options.deviceLabel.trim().toLowerCase()
+      : null;
 
   const rows = getDb()
     .prepare(
@@ -5643,23 +5813,30 @@ export function listOutdatedInstalledItems(options?: {
     const rid = Number(row.id);
     const deviceInstalls = deviceInstallsMap.get(rid) || [];
     const record = mapReleaseRow(row, filesMap.get(rid) || [], [], deviceInstalls);
+    const info = classifyMultiDeviceUpdateState(record, { deviceId: scopedDeviceId });
+    if (!info.hasUpdate || !info.installedAt) continue;
+
+    if (deviceLabelFilter) {
+      const matchesLabel =
+        info.outdatedDevices.length > 0
+          ? info.outdatedDevices.some(
+              (d) => d.deviceName.trim().toLowerCase() === deviceLabelFilter,
+            )
+          : (record.installedDeviceLabel || '').trim().toLowerCase() === deviceLabelFilter;
+      if (!matchesLabel) continue;
+    }
+
     const scopedInstall = scopedDeviceId
       ? deviceInstalls.find((d) => d.deviceId === scopedDeviceId) || null
-      : null;
-
-    const effectiveInstalledAt = scopedInstall?.installedAt ?? record.installedAt;
-    const effectiveDeviceLabel = scopedInstall?.deviceName ?? record.installedDeviceLabel;
-    const effectiveFileId = scopedInstall ? scopedInstall.installedFileId : record.installedFileId;
-    const effectiveFilename = scopedInstall ? scopedInstall.installedFilename : record.installedFilename;
-
-    const info = classifyInstalledUpdateState({
-      ...record,
-      installedAt: effectiveInstalledAt,
-      installedDeviceLabel: effectiveDeviceLabel,
-      installedFileId: effectiveFileId,
-      installedFilename: effectiveFilename,
-    });
-    if (!info.hasUpdate || !effectiveInstalledAt) continue;
+      : info.outdatedDevices[0] || null;
+    const effectiveDeviceLabel =
+      scopedInstall?.deviceName ?? record.installedDeviceLabel;
+    const effectiveFileId = scopedInstall
+      ? scopedInstall.installedFileId
+      : record.installedFileId;
+    const effectiveFilename = scopedInstall
+      ? scopedInstall.installedFilename
+      : record.installedFilename;
 
     if (info.readyToUpgradeLocal) {
       localReadyIds.push(record.id);
@@ -5672,12 +5849,14 @@ export function listOutdatedInstalledItems(options?: {
       title: record.title,
       systemName: record.systemName,
       updateState: info.readyToUpgradeLocal ? 'update_ready_local' : 'update_available_remote',
-      installedAt: effectiveInstalledAt,
+      installedAt: info.installedAt,
       installedDeviceLabel: effectiveDeviceLabel,
       installedFileId: effectiveFileId,
       installedFilename: effectiveFilename,
       latestLocalDownloadedAt: info.latestLocalDownloadedAt,
       remoteUpdatedAt: record.remoteUpdatedAt,
+      outdatedDeviceIds: info.outdatedDevices.map((d) => d.deviceId),
+      outdatedDeviceNames: info.outdatedDevices.map((d) => d.deviceName),
     });
   }
 

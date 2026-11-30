@@ -36,6 +36,7 @@ import {
 import { isBrowsableArchiveName } from '../shared/archiveTree';
 import {
   classifyInstalledUpdateState,
+  classifyMultiDeviceUpdateState,
   formatInstalledUpdateComparison,
 } from '../shared/deviceInstallUpdates';
 import {
@@ -1604,17 +1605,11 @@ export function GameDetailDrawer({
                 const badge = formatInstalledDevicesBadge(item);
                 if (!badge) return null;
                 const activeInstall = findItemInstallForDevice(item, mountedDeviceId, mountedDeviceName);
-                const headerUpdateInfo = classifyInstalledUpdateState(
-                  activeInstall
-                    ? {
-                        ...item,
-                        installedAt: activeInstall.installedAt,
-                        installedDeviceLabel: activeInstall.deviceName,
-                        installedFileId: activeInstall.installedFileId,
-                        installedFilename: activeInstall.installedFilename,
-                      }
-                    : item,
-                );
+                const headerUpdateInfo = activeInstall
+                  ? classifyMultiDeviceUpdateState(item, { deviceId: activeInstall.deviceId })
+                  : classifyMultiDeviceUpdateState(item);
+                const headerUpdateLabel =
+                  headerUpdateInfo.badgeLabel || headerUpdateInfo.summaryLabel;
                 return (
                   <span
                     title={
@@ -1632,14 +1627,14 @@ export function GameDetailDrawer({
                         ? `Installed on ${badge.deviceNames.join(' · ')}`
                         : 'Installed'}
                     </span>
-                    {headerUpdateInfo.hasUpdate && headerUpdateInfo.summaryLabel && (
+                    {headerUpdateInfo.hasUpdate && headerUpdateLabel && (
                       <>
                         <span aria-hidden="true" className="text-crt-muted">
                           ·
                         </span>
                         <span className="inline-flex items-center gap-1 text-crt-amber font-medium">
                           <ArrowUpCircle className="h-3.5 w-3.5 shrink-0" />
-                          <span>{headerUpdateInfo.summaryLabel}</span>
+                          <span>{headerUpdateLabel}</span>
                         </span>
                       </>
                     )}
@@ -1977,25 +1972,51 @@ export function GameDetailDrawer({
                       <div className="flex flex-col gap-1">
                         {item.deviceInstalls.map((inst) => {
                           const color = getDeviceColorOption(inst.colorKey);
+                          const instUpdate = classifyInstalledUpdateState({
+                            ...item,
+                            installedAt: inst.installedAt,
+                            installedDeviceLabel: inst.deviceName,
+                            installedFileId: inst.installedFileId,
+                            installedFilename: inst.installedFilename,
+                          });
+                          const pathTooltip =
+                            inst.installedPaths.length > 0
+                              ? `Device paths: ${inst.installedPaths.join(', ')}`
+                              : inst.installedFilename
+                                ? `Installed file: ${inst.installedFilename}`
+                                : null;
+                          const rowTooltip = [instUpdate.tooltip, pathTooltip]
+                            .filter(Boolean)
+                            .join(' · ');
                           return (
                             <div
                               key={inst.deviceId}
-                              title={
-                                inst.installedPaths.length > 0
-                                  ? `Device paths: ${inst.installedPaths.join(', ')}`
-                                  : inst.installedFilename
-                                    ? `Installed file: ${inst.installedFilename}`
-                                    : undefined
-                              }
-                              className="inline-flex items-center gap-1.5 text-crt-phosphor tabular-nums flex-wrap"
+                              title={rowTooltip || undefined}
+                              className="inline-flex items-center gap-1.5 tabular-nums flex-wrap"
                             >
                               <DeviceIconGlyph
                                 iconKey={inst.iconKey}
                                 className={`h-3.5 w-3.5 shrink-0 ${color.textClass}`}
                               />
                               <span className="font-medium text-crt-text">{inst.deviceName}</span>
-                              <span className="text-crt-muted">·</span>
+                              {inst.isArchived && (
+                                <span className="text-crt-muted">(Archived)</span>
+                              )}
+                              <span aria-hidden="true" className="text-crt-muted">
+                                ·
+                              </span>
                               <span className="text-crt-text/80">{formatDateTime(inst.installedAt)}</span>
+                              <span aria-hidden="true" className="text-crt-muted">
+                                ·
+                              </span>
+                              {instUpdate.hasUpdate && instUpdate.summaryLabel ? (
+                                <span className="inline-flex items-center gap-1 text-crt-amber font-medium">
+                                  <ArrowUpCircle className="h-3 w-3 shrink-0" />
+                                  <span>{instUpdate.summaryLabel}</span>
+                                </span>
+                              ) : (
+                                <span className="text-crt-phosphor/85">Up to date</span>
+                              )}
                             </div>
                           );
                         })}
@@ -2826,17 +2847,11 @@ export function GameDetailDrawer({
             mountedDeviceName,
           );
           const isInstalledOnActiveDevice = Boolean(mountedDeviceName && activeDeviceInstall);
-          const updateInfo = classifyInstalledUpdateState(
-            activeDeviceInstall
-              ? {
-                  ...item,
-                  installedAt: activeDeviceInstall.installedAt,
-                  installedDeviceLabel: activeDeviceInstall.deviceName,
-                  installedFileId: activeDeviceInstall.installedFileId,
-                  installedFilename: activeDeviceInstall.installedFilename,
-                }
-              : item,
-          );
+          const updateInfo = mountedDeviceName
+            ? activeDeviceInstall
+              ? classifyMultiDeviceUpdateState(item, { deviceId: activeDeviceInstall.deviceId })
+              : classifyMultiDeviceUpdateState(item, { deviceId: mountedDeviceId || '__unmatched__' })
+            : classifyMultiDeviceUpdateState(item);
           const updateComparison = formatInstalledUpdateComparison(updateInfo);
           const canInstallToDevice = Boolean(onUpgradeOnDevice || onExpressInstallToDevice || onExportToSdCard);
           const footerPlan = resolveGameDetailFooterPlan({

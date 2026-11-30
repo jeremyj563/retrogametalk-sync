@@ -99,7 +99,7 @@ interface StorageDeviceSidebarDockProps {
   onPreviewDevicePaths: () => void;
   onOpenDevicesDrawer?: () => void;
   onUpdateOutdatedOnDevice?: () => void;
-  onViewOutdatedInCatalog?: () => void;
+  onViewOutdatedInCatalog?: (deviceId?: string | null) => void;
 }
 
 export function StorageDeviceSidebarDock({
@@ -143,6 +143,17 @@ export function StorageDeviceSidebarDock({
     () => deviceProfiles.filter((d) => !d.isArchived).length,
     [deviceProfiles],
   );
+
+  // When a device is mounted, scope the drive-bay update banner strictly to that mounted device.
+  // In standby (disconnected), fall back to the active-fleet global count passed from status totals.
+  const mountedOutdatedCount =
+    sdRootHandle && activeDeviceProfile
+      ? (activeDeviceProfile.outdatedCount ?? 0)
+      : outdatedInstalledCount;
+  const mountedLocalReadyCount =
+    sdRootHandle && activeDeviceProfile
+      ? (activeDeviceProfile.outdatedLocalReadyCount ?? 0)
+      : outdatedLocalReadyCount;
 
   // Pick a single smartest reconnect shortcut when disconnected: prefer a pinned non-archived remembered handle, then most recent
   const primaryReconnectHandle = useMemo(() => {
@@ -442,31 +453,31 @@ export function StorageDeviceSidebarDock({
             </span>
           </button>
 
-          {outdatedInstalledCount > 0 && (
+          {mountedOutdatedCount > 0 && (
             <div className="flex items-center justify-between gap-2 px-1.5 py-1 -mx-1 rounded border border-crt-amber/35 bg-crt-amber/8 text-[11px] font-mono">
               <button
                 type="button"
-                onClick={onViewOutdatedInCatalog}
+                onClick={() => onViewOutdatedInCatalog?.(activeDeviceProfile?.id ?? null)}
                 title={
-                  outdatedLocalReadyCount > 0
-                    ? `${outdatedLocalReadyCount} local ROM update${outdatedLocalReadyCount === 1 ? '' : 's'} ready to stream (${outdatedInstalledCount} total outdated) — click to view in Catalog`
-                    : `${outdatedInstalledCount} installed game${outdatedInstalledCount === 1 ? '' : 's'} updated on RetroGameTalk — click to view in Catalog`
+                  mountedLocalReadyCount > 0
+                    ? `${mountedLocalReadyCount} local ROM update${mountedLocalReadyCount === 1 ? '' : 's'} ready to stream to ${displayDeviceName} (${mountedOutdatedCount} total outdated on this device) — click to view in Catalog`
+                    : `${mountedOutdatedCount} installed game${mountedOutdatedCount === 1 ? '' : 's'} on ${displayDeviceName} updated on RetroGameTalk — click to view in Catalog`
                 }
                 className="inline-flex items-center gap-1.5 min-w-0 text-crt-amber hover:underline text-left cursor-pointer"
               >
                 <ArrowUpCircle className="h-3 w-3 shrink-0" />
                 <span className="truncate tabular-nums">
-                  {outdatedLocalReadyCount > 0
-                    ? `${outdatedLocalReadyCount} update${outdatedLocalReadyCount === 1 ? '' : 's'} ready`
-                    : `${outdatedInstalledCount} update${outdatedInstalledCount === 1 ? '' : 's'}`}
+                  {mountedLocalReadyCount > 0
+                    ? `${mountedLocalReadyCount} update${mountedLocalReadyCount === 1 ? '' : 's'} ready`
+                    : `${mountedOutdatedCount} update${mountedOutdatedCount === 1 ? '' : 's'}`}
                 </span>
               </button>
-              {outdatedLocalReadyCount > 0 && onUpdateOutdatedOnDevice && (
+              {mountedLocalReadyCount > 0 && onUpdateOutdatedOnDevice && (
                 <button
                   type="button"
                   disabled={isBusy}
                   onClick={onUpdateOutdatedOnDevice}
-                  title={`Upgrade ${outdatedLocalReadyCount} outdated ROM${outdatedLocalReadyCount === 1 ? '' : 's'} on ${displayDeviceName}`}
+                  title={`Upgrade ${mountedLocalReadyCount} outdated ROM${mountedLocalReadyCount === 1 ? '' : 's'} on ${displayDeviceName}`}
                   className="px-1.5 py-0.5 rounded bg-crt-amber/20 hover:bg-crt-amber/30 text-crt-amber font-semibold whitespace-nowrap shrink-0 transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
                 >
                   Update All
@@ -622,8 +633,8 @@ export function StorageDeviceSidebarDock({
           {outdatedInstalledCount > 0 && onViewOutdatedInCatalog && (
             <button
               type="button"
-              onClick={onViewOutdatedInCatalog}
-              title={`View ${outdatedInstalledCount} installed game${outdatedInstalledCount === 1 ? '' : 's'} with newer versions available`}
+              onClick={() => onViewOutdatedInCatalog(null)}
+              title={`View ${outdatedInstalledCount} installed game${outdatedInstalledCount === 1 ? '' : 's'} with newer versions available across active devices`}
               className="w-[calc(100%+0.5rem)] flex items-center justify-between gap-2 px-1.5 py-1 -mx-1 rounded border border-crt-amber/35 bg-crt-amber/8 text-[11px] font-mono text-crt-amber hover:bg-crt-amber/15 transition-colors cursor-pointer"
             >
               <span className="inline-flex items-center gap-1.5 min-w-0">

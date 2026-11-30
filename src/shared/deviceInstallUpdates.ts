@@ -386,3 +386,227 @@ export function formatInstalledUpdateComparison(
   }
   return null;
 }
+
+export interface InstalledUpdateDeviceInstallLike {
+  deviceId: string;
+  deviceName: string;
+  isArchived?: boolean;
+  installedAt: string;
+  installedFileId?: number | null;
+  installedFilename?: string | null;
+}
+
+export interface MultiDeviceInstalledUpdateItemLike extends InstalledUpdateItemLike {
+  deviceInstalls?: readonly InstalledUpdateDeviceInstallLike[] | null;
+}
+
+export interface PerDeviceInstalledUpdateInfo {
+  deviceId: string;
+  deviceName: string;
+  isArchived: boolean;
+  installedAt: string;
+  installedFileId: number | null;
+  installedFilename: string | null;
+  info: InstalledUpdateInfo;
+}
+
+export interface MultiDeviceInstalledUpdateInfo extends InstalledUpdateInfo {
+  perDevice: PerDeviceInstalledUpdateInfo[];
+  outdatedDevices: PerDeviceInstalledUpdateInfo[];
+  scopedDeviceId: string | null;
+  badgeLabel: string | null;
+}
+
+/**
+ * Classifies installed update status across one or multiple storage devices.
+ *
+ * - When `deviceId` is provided, evaluates strictly that device's install record
+ *   (including archived devices when explicitly scoped).
+ * - When `deviceId` is omitted (global / "Any Device" mode), evaluates every
+ *   non-archived device install (unless `includeArchived` is true) so upgrading
+ *   Device A never hides a pending update still needed on Device B.
+ */
+export function classifyMultiDeviceUpdateState(
+  item: MultiDeviceInstalledUpdateItemLike | null | undefined,
+  options?: {
+    deviceId?: string | null;
+    includeArchived?: boolean;
+    graceMs?: number;
+  },
+): MultiDeviceInstalledUpdateInfo {
+  const graceMs = options?.graceMs ?? INSTALL_UPDATE_GRACE_MS;
+  const scopedDeviceId =
+    options?.deviceId && options.deviceId !== 'any' && options.deviceId.trim()
+      ? options.deviceId.trim()
+      : null;
+  const includeArchived = Boolean(options?.includeArchived);
+
+  if (!item) {
+    const empty = classifyInstalledUpdateState(null, graceMs);
+    return {
+      ...empty,
+      perDevice: [],
+      outdatedDevices: [],
+      scopedDeviceId,
+      badgeLabel: null,
+    };
+  }
+
+  const rawInstalls = Array.isArray(item.deviceInstalls) ? item.deviceInstalls : [];
+
+  const perDevice: PerDeviceInstalledUpdateInfo[] = rawInstalls.map((inst) => {
+    const info = classifyInstalledUpdateState(
+      {
+        ...item,
+        installedAt: inst.installedAt,
+        installedDeviceLabel: inst.deviceName,
+        installedFileId: inst.installedFileId ?? null,
+        installedFilename: inst.installedFilename ?? null,
+      },
+      graceMs,
+    );
+    return {
+      deviceId: inst.deviceId,
+      deviceName: inst.deviceName,
+      isArchived: Boolean(inst.isArchived),
+      installedAt: inst.installedAt,
+      installedFileId: inst.installedFileId ?? null,
+      installedFilename: inst.installedFilename ?? null,
+      info,
+    };
+  });
+
+  // Explicitly scoped to a single device
+  if (scopedDeviceId) {
+    const target = perDevice.find((entry) => entry.deviceId === scopedDeviceId) || null;
+    if (!target) {
+      return {
+        state: 'not_installed',
+        hasUpdate: false,
+        readyToUpgradeLocal: false,
+        needsLocalDownload: false,
+        installedAt: null,
+        latestLocalDownloadedAt: item.downloadedAt ?? null,
+        remoteUpdatedAt: item.remoteUpdatedAt ?? null,
+        newerLocalFile: null,
+        summaryLabel: null,
+        tooltip: null,
+        perDevice,
+        outdatedDevices: [],
+        scopedDeviceId,
+        badgeLabel: null,
+      };
+    }
+    return {
+      ...target.info,
+      perDevice,
+      outdatedDevices: target.info.hasUpdate ? [target] : [],
+      scopedDeviceId,
+      badgeLabel: target.info.summaryLabel,
+    };
+  }
+
+  // Unscoped ("Any Device") fallback when no per-device rows exist (legacy single-device records)
+  if (perDevice.length === 0) {
+    const single = classifyInstalledUpdateState(item, graceMs);
+    const badgeLabel =
+      single.hasUpdate && single.summaryLabel
+        ? item.installedDeviceLabel
+          ? `${single.summaryLabel} · ${item.installedDeviceLabel}`
+          : single.summaryLabel
+        : null;
+    return {
+      ...single,
+      perDevice: [],
+      outdatedDevices: [],
+      scopedDeviceId: null,
+      badgeLabel,
+    };
+  }
+
+  const eligible = includeArchived ? perDevice : perDevice.filter((entry) => !entry.isArchived);
+  if (eligible.length === 0) {
+    return {
+      state: 'not_installed',
+      hasUpdate: false,
+      readyToUpgradeLocal: false,
+      needsLocalDownload: false,
+      installedAt: null,
+      latestLocalDownloadedAt: item.downloadedAt ?? null,
+      remoteUpdatedAt: item.remoteUpdatedAt ?? null,
+      newerLocalFile: null,
+      summaryLabel: null,
+      tooltip: null,
+      perDevice,
+      outdatedDevices: [],
+      scopedDeviceId: null,
+      badgeLabel: null,
+    };
+  }
+
+  const outdatedDevices = eligible.filter((entry) => entry.info.hasUpdate);
+  if (outdatedDevices.length === 0) {
+    const newest = eligible[0];
+    return {
+      ...newest.info,
+      state: 'up_to_date',
+      hasUpdate: false,
+      readyToUpgradeLocal: false,
+      needsLocalDownload: false,
+      summaryLabel: null,
+      tooltip: null,
+      perDevice,
+      outdatedDevices: [],
+      scopedDeviceId: null,
+      badgeLabel: null,
+    };
+  }
+
+  const localReadyDevices = outdatedDevices.filter((entry) => entry.info.readyToUpgradeLocal);
+  const isLocalReady = localReadyDevices.length > 0;
+  const representative = (isLocalReady ? localReadyDevices : outdatedDevices).reduce(
+    (oldest, current) => {
+      const oldestMs = parseIsoMs(oldest.installedAt) ?? Infinity;
+      const currentMs = parseIsoMs(current.installedAt) ?? Infinity;
+      return currentMs < oldestMs ? current : oldest;
+    },
+  );
+
+  const summaryLabel = isLocalReady ? 'Update ready' : 'Update on RGT';
+  const badgeLabel =
+    outdatedDevices.length === 1
+      ? `${summaryLabel} · ${outdatedDevices[0].deviceName}`
+      : `${summaryLabel} · ${outdatedDevices.length} devices`;
+
+  const tooltip =
+    outdatedDevices.length === 1
+      ? outdatedDevices[0].info.tooltip
+      : `${
+          isLocalReady
+            ? 'Newer local ROM ready'
+            : 'Newer version available on RetroGameTalk'
+        } for ${outdatedDevices.length} devices: ${outdatedDevices
+          .map((d) => {
+            const stateNote = d.info.readyToUpgradeLocal ? 'ready' : 'on RGT';
+            return `${d.deviceName} (installed ${formatShortUpdateDate(d.installedAt)}, ${stateNote})`;
+          })
+          .join(' · ')}`;
+
+  return {
+    state: isLocalReady ? 'update_ready_local' : 'update_available_remote',
+    hasUpdate: true,
+    readyToUpgradeLocal: isLocalReady,
+    needsLocalDownload: !isLocalReady,
+    installedAt: representative.installedAt,
+    latestLocalDownloadedAt: representative.info.latestLocalDownloadedAt,
+    remoteUpdatedAt: item.remoteUpdatedAt,
+    newerLocalFile: representative.info.newerLocalFile,
+    summaryLabel,
+    tooltip,
+    perDevice,
+    outdatedDevices,
+    scopedDeviceId: null,
+    badgeLabel,
+  };
+}
+

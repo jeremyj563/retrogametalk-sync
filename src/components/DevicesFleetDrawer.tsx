@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   Archive,
   ArchiveRestore,
+  ArrowUpCircle,
   Check,
   FolderPlus,
   HardDrive,
@@ -35,6 +36,7 @@ interface DevicesFleetDrawerProps {
   open: boolean;
   installer: BulkStorageInstallerController;
   onBrowseDeviceInCatalog: (deviceId: string) => void;
+  onBrowseDeviceUpdatesInCatalog?: (deviceId: string) => void;
   onClose: () => void;
 }
 
@@ -52,6 +54,7 @@ export function DevicesFleetDrawer({
   open,
   installer,
   onBrowseDeviceInCatalog,
+  onBrowseDeviceUpdatesInCatalog,
   onClose,
 }: DevicesFleetDrawerProps) {
   const [rendered, setRendered] = useState(open);
@@ -575,6 +578,25 @@ export function DevicesFleetDrawer({
                             <span>
                               {profile.installedCount.toLocaleString()} installed
                             </span>
+                            {(profile.outdatedCount ?? 0) > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span
+                                  title={
+                                    (profile.outdatedLocalReadyCount ?? 0) > 0
+                                      ? `${profile.outdatedLocalReadyCount} local ROM update${profile.outdatedLocalReadyCount === 1 ? '' : 's'} ready to stream (${profile.outdatedCount} total outdated on ${profile.name})`
+                                      : `${profile.outdatedCount} installed game${profile.outdatedCount === 1 ? '' : 's'} on ${profile.name} updated on RetroGameTalk`
+                                  }
+                                  className="inline-flex items-center gap-1 text-crt-amber font-medium tabular-nums"
+                                >
+                                  <ArrowUpCircle className="h-3 w-3 shrink-0" />
+                                  <span>
+                                    {(profile.outdatedCount ?? 0).toLocaleString()} update
+                                    {profile.outdatedCount === 1 ? '' : 's'}
+                                  </span>
+                                </span>
+                              </>
+                            )}
                             <span aria-hidden="true">·</span>
                             {profile.markerVerifiedAt ? (
                               <span
@@ -761,6 +783,21 @@ export function DevicesFleetDrawer({
                           <Library className="h-3 w-3 shrink-0" />
                           <span>Browse Installed</span>
                         </button>
+
+                        {(profile.outdatedCount ?? 0) > 0 && onBrowseDeviceUpdatesInCatalog && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onBrowseDeviceUpdatesInCatalog(profile.id);
+                              onClose();
+                            }}
+                            title={`Open Catalog filtered to ${profile.outdatedCount} outdated game${profile.outdatedCount === 1 ? '' : 's'} on ${profile.name} (works offline)`}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-crt-amber/50 bg-crt-amber/10 text-crt-amber hover:bg-crt-amber/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+                          >
+                            <ArrowUpCircle className="h-3 w-3 shrink-0" />
+                            <span>View Updates ({profile.outdatedCount})</span>
+                          </button>
+                        )}
 
                         {!profile.isArchived && (
                           <button

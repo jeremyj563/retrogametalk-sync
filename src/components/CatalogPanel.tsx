@@ -78,7 +78,7 @@ import {
   formatSyncRuleScopeSummary,
   resolveTargetConsoleScope,
 } from '../shared/syncRuleMatcher';
-import { classifyInstalledUpdateState } from '../shared/deviceInstallUpdates';
+import { classifyMultiDeviceUpdateState } from '../shared/deviceInstallUpdates';
 import {
   findItemInstallForDevice,
   formatInstalledDevicesBadge,
@@ -1558,23 +1558,31 @@ export function CatalogPanel({
   );
 
   const knownItemMetaMap = useMemo(() => {
+    const resolvePreviousFilename = (item: RepositoryItemRecord): string | null => {
+      const mountedInstall = findItemInstallForDevice(
+        item,
+        activeDeviceProfile?.id ?? null,
+        effectiveMountedDeviceName,
+      );
+      return mountedInstall ? mountedInstall.installedFilename : item.installedFilename;
+    };
     const map = new Map<number, BulkInstallKnownItemMeta>();
     for (const item of items) {
       map.set(item.id, {
         title: item.title,
         systemName: item.systemName,
-        previousInstalledFilename: item.installedFilename,
+        previousInstalledFilename: resolvePreviousFilename(item),
       });
     }
     if (activeDetailItem && !map.has(activeDetailItem.id)) {
       map.set(activeDetailItem.id, {
         title: activeDetailItem.title,
         systemName: activeDetailItem.systemName,
-        previousInstalledFilename: activeDetailItem.installedFilename,
+        previousInstalledFilename: resolvePreviousFilename(activeDetailItem),
       });
     }
     return map;
-  }, [items, activeDetailItem]);
+  }, [items, activeDetailItem, activeDeviceProfile?.id, effectiveMountedDeviceName]);
 
   const effectiveStatusById = useMemo(() => {
     const map = new Map<number, ItemStatus>(selectedStatusById);
@@ -1677,7 +1685,10 @@ export function CatalogPanel({
   const handleUpgradeIds = useCallback(
     (
       ids: number[],
-      itemHint?: Pick<RepositoryItemRecord, 'id' | 'title' | 'systemName' | 'installedFilename'>,
+      itemHint?: Pick<
+        RepositoryItemRecord,
+        'id' | 'title' | 'systemName' | 'installedFileId' | 'installedFilename' | 'installedAt' | 'installedDeviceLabel' | 'deviceInstalls'
+      >,
     ) => {
       if (ids.length === 0) return;
       if (installer.isBusy && !installer.canAppendToQueue) {
@@ -1688,10 +1699,17 @@ export function CatalogPanel({
       }
       const metaMap = new Map(knownItemMetaMap);
       if (itemHint) {
+        const mountedInstall = findItemInstallForDevice(
+          itemHint,
+          activeDeviceProfile?.id ?? null,
+          effectiveMountedDeviceName,
+        );
         metaMap.set(itemHint.id, {
           title: itemHint.title,
           systemName: itemHint.systemName,
-          previousInstalledFilename: itemHint.installedFilename,
+          previousInstalledFilename: mountedInstall
+            ? mountedInstall.installedFilename
+            : itemHint.installedFilename,
         });
       }
       if (sdRootHandle || fsSupport.supported) {
@@ -1700,7 +1718,15 @@ export function CatalogPanel({
         void installer.openReviewQueue(ids, currentSmartFilterContext, metaMap);
       }
     },
-    [installer, knownItemMetaMap, sdRootHandle, fsSupport.supported, currentSmartFilterContext],
+    [
+      installer,
+      knownItemMetaMap,
+      sdRootHandle,
+      fsSupport.supported,
+      currentSmartFilterContext,
+      activeDeviceProfile?.id,
+      effectiveMountedDeviceName,
+    ],
   );
 
   const handleUpgradeItem = useCallback(
@@ -5822,7 +5848,16 @@ export function CatalogPanel({
                       installerIsBusy: installer.isBusy,
                     });
                     const installedDevicesBadge = formatInstalledDevicesBadge(item);
-                    const updateInfo = classifyInstalledUpdateState(item);
+                    const updateInfo = classifyMultiDeviceUpdateState(item, {
+                      deviceId: effectiveDeviceId,
+                    });
+                    const mountedUpdateInfo =
+                      effectiveMountedDeviceName && activeDeviceProfile?.id
+                        ? classifyMultiDeviceUpdateState(item, {
+                            deviceId: activeDeviceProfile.id,
+                          })
+                        : updateInfo;
+                    const displayUpdateLabel = updateInfo.badgeLabel || updateInfo.summaryLabel;
                     const isOtherInstallBusy =
                       installer.isBusy && !installer.canAppendToQueue && !itemInstall.isActive;
                     const canQueueMoreHere = installer.canAppendToQueue && !itemInstall.isActive;
@@ -6145,11 +6180,11 @@ export function CatalogPanel({
                                       {installedDevicesBadge.label}
                                     </span>
                                   </div>
-                                  {updateInfo.hasUpdate && updateInfo.summaryLabel && (
+                                  {updateInfo.hasUpdate && displayUpdateLabel && (
                                     <div className="flex items-center gap-1 text-[11px] text-crt-amber font-medium">
                                       <ArrowUpCircle className="h-3 w-3 shrink-0" />
-                                      <span className="truncate max-w-[140px]">
-                                        {updateInfo.summaryLabel}
+                                      <span className="truncate max-w-[180px]">
+                                        {displayUpdateLabel}
                                       </span>
                                     </div>
                                   )}
@@ -6258,9 +6293,9 @@ export function CatalogPanel({
                                     type="button"
                                     disabled={isOtherInstallBusy}
                                     title={
-                                      updateInfo.readyToUpgradeLocal
-                                        ? !canQueueMoreHere && updateInfo.tooltip
-                                          ? updateInfo.tooltip
+                                      mountedUpdateInfo.readyToUpgradeLocal
+                                        ? !canQueueMoreHere && mountedUpdateInfo.tooltip
+                                          ? mountedUpdateInfo.tooltip
                                           : formatQuickInstallTooltip({
                                               mountedDeviceName: effectiveMountedDeviceName,
                                               isReinstall: isReinstallOnMounted,
@@ -6278,14 +6313,14 @@ export function CatalogPanel({
                                           })
                                     }
                                     onClick={() =>
-                                      updateInfo.readyToUpgradeLocal
+                                      mountedUpdateInfo.readyToUpgradeLocal
                                         ? handleUpgradeItem(item)
                                         : handleQuickInstallItem(item)
                                     }
                                     className={`inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border rounded transition-colors disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer tabular-nums ${
                                       itemInstall.isActive
                                         ? 'border-crt-phosphor bg-crt-phosphor/15 text-crt-phosphor'
-                                        : updateInfo.readyToUpgradeLocal
+                                        : mountedUpdateInfo.readyToUpgradeLocal
                                           ? 'border-crt-amber/70 bg-crt-amber/12 text-crt-amber hover:bg-crt-amber/20'
                                           : isReinstallOnMounted
                                             ? 'border-crt-border text-crt-muted hover:border-crt-phosphor hover:text-crt-phosphor'
@@ -6294,7 +6329,7 @@ export function CatalogPanel({
                                   >
                                     {itemInstall.isActive ? (
                                       <Loader2 className="h-3 w-3 animate-spin shrink-0" />
-                                    ) : updateInfo.readyToUpgradeLocal ? (
+                                    ) : mountedUpdateInfo.readyToUpgradeLocal ? (
                                       <ArrowUpCircle className="h-3 w-3 shrink-0" />
                                     ) : (
                                       <HardDrive className="h-3 w-3 shrink-0" />
@@ -6304,13 +6339,13 @@ export function CatalogPanel({
                                         ? `${itemInstall.percent}%`
                                         : itemInstall.stage === 'queued'
                                           ? 'Queued'
-                                          : updateInfo.readyToUpgradeLocal
+                                          : mountedUpdateInfo.readyToUpgradeLocal
                                             ? 'Updating'
                                             : 'Installing'
                                       : formatQuickInstallLabel({
                                           mountedDeviceName: effectiveMountedDeviceName,
                                           isReinstall: isReinstallOnMounted,
-                                          isUpdateAvailable: updateInfo.readyToUpgradeLocal,
+                                          isUpdateAvailable: mountedUpdateInfo.readyToUpgradeLocal,
                                           compact: true,
                                         })}
                                   </button>
@@ -6419,7 +6454,16 @@ export function CatalogPanel({
                     installerIsBusy: installer.isBusy,
                   });
                   const installedDevicesBadge = formatInstalledDevicesBadge(item);
-                  const updateInfo = classifyInstalledUpdateState(item);
+                  const updateInfo = classifyMultiDeviceUpdateState(item, {
+                    deviceId: effectiveDeviceId,
+                  });
+                  const mountedUpdateInfo =
+                    effectiveMountedDeviceName && activeDeviceProfile?.id
+                      ? classifyMultiDeviceUpdateState(item, {
+                          deviceId: activeDeviceProfile.id,
+                        })
+                      : updateInfo;
+                  const displayUpdateLabel = updateInfo.badgeLabel || updateInfo.summaryLabel;
                   const isOtherInstallBusy =
                     installer.isBusy && !installer.canAppendToQueue && !itemInstall.isActive;
                   const canQueueMoreHere = installer.canAppendToQueue && !itemInstall.isActive;
@@ -6680,10 +6724,10 @@ export function CatalogPanel({
                                 <HardDrive className="h-3 w-3 text-crt-phosphor shrink-0" />
                                 <span className="truncate">{installedDevicesBadge.label}</span>
                               </p>
-                              {updateInfo.hasUpdate && updateInfo.summaryLabel && (
+                              {updateInfo.hasUpdate && displayUpdateLabel && (
                                 <p className="flex items-center gap-1 font-mono text-[11px] text-crt-amber font-medium truncate">
                                   <ArrowUpCircle className="h-3 w-3 shrink-0" />
-                                  <span className="truncate">{updateInfo.summaryLabel}</span>
+                                  <span className="truncate">{displayUpdateLabel}</span>
                                 </p>
                               )}
                             </div>
@@ -6822,9 +6866,9 @@ export function CatalogPanel({
                                 type="button"
                                 disabled={isOtherInstallBusy}
                                 title={
-                                  updateInfo.readyToUpgradeLocal
-                                    ? !canQueueMoreHere && updateInfo.tooltip
-                                      ? updateInfo.tooltip
+                                  mountedUpdateInfo.readyToUpgradeLocal
+                                    ? !canQueueMoreHere && mountedUpdateInfo.tooltip
+                                      ? mountedUpdateInfo.tooltip
                                       : formatQuickInstallTooltip({
                                           mountedDeviceName: effectiveMountedDeviceName,
                                           isReinstall: isReinstallOnMounted,
@@ -6843,21 +6887,21 @@ export function CatalogPanel({
                                 }
                                 onClick={(e) => {
                                   e.stopPropagation();
-                                  if (updateInfo.readyToUpgradeLocal) {
+                                  if (mountedUpdateInfo.readyToUpgradeLocal) {
                                     handleUpgradeItem(item);
                                   } else {
                                     handleQuickInstallItem(item);
                                   }
                                 }}
                                 className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border rounded transition-colors shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
-                                  updateInfo.readyToUpgradeLocal
+                                  mountedUpdateInfo.readyToUpgradeLocal
                                     ? 'border-crt-amber/70 bg-crt-amber/12 text-crt-amber hover:bg-crt-amber/20'
                                     : isReinstallOnMounted
                                       ? 'border-crt-border text-crt-muted hover:border-crt-phosphor hover:text-crt-phosphor'
                                       : 'border-crt-phosphor/60 text-crt-phosphor hover:bg-crt-phosphor/10'
                                 }`}
                               >
-                                {updateInfo.readyToUpgradeLocal ? (
+                                {mountedUpdateInfo.readyToUpgradeLocal ? (
                                   <ArrowUpCircle className="h-3 w-3 shrink-0" />
                                 ) : (
                                   <HardDrive className="h-3 w-3 shrink-0" />
@@ -6865,7 +6909,7 @@ export function CatalogPanel({
                                 {formatQuickInstallLabel({
                                   mountedDeviceName: effectiveMountedDeviceName,
                                   isReinstall: isReinstallOnMounted,
-                                  isUpdateAvailable: updateInfo.readyToUpgradeLocal,
+                                  isUpdateAvailable: mountedUpdateInfo.readyToUpgradeLocal,
                                   compact: true,
                                 })}
                               </button>

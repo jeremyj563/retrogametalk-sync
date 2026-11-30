@@ -967,6 +967,23 @@ export default function App() {
     },
   });
 
+  // Keep per-device outdated counts synchronized when syncs, downloads, or installs mutate server totals
+  const deviceUpdateSyncKey = status
+    ? `${status.totals.outdatedInstalledItems}:${status.totals.outdatedLocalReadyItems}:${status.totals.installedItems}:${status.totals.downloadedItems}`
+    : null;
+  const prevDeviceUpdateSyncKeyRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!deviceUpdateSyncKey) return;
+    if (prevDeviceUpdateSyncKeyRef.current === null) {
+      prevDeviceUpdateSyncKeyRef.current = deviceUpdateSyncKey;
+      return;
+    }
+    if (prevDeviceUpdateSyncKeyRef.current !== deviceUpdateSyncKey) {
+      prevDeviceUpdateSyncKeyRef.current = deviceUpdateSyncKey;
+      void bulkInstaller.refreshDeviceProfiles();
+    }
+  }, [deviceUpdateSyncKey, bulkInstaller.refreshDeviceProfiles]);
+
   const loadPreflightSummary = useCallback(async () => {
     try {
       const res = await fetch('/api/sync/preflight');
@@ -1682,16 +1699,20 @@ export default function App() {
     [requestSectionChange],
   );
 
-  const handleViewOutdatedInCatalog = useCallback(() => {
-    setCatalogPresetIntent((prev) => ({
-      syncRulesOnly: false,
-      downloadedFilter: 'all',
-      installedFilter: 'outdated',
-      statuses: [],
-      nonce: (prev?.nonce ?? 0) + 1,
-    }));
-    requestSectionChange('catalog');
-  }, [requestSectionChange]);
+  const handleViewOutdatedInCatalog = useCallback(
+    (deviceId?: string | null) => {
+      setCatalogPresetIntent((prev) => ({
+        syncRulesOnly: false,
+        downloadedFilter: 'all',
+        installedFilter: 'outdated',
+        statuses: [],
+        deviceId: deviceId ? deviceId : 'any',
+        nonce: (prev?.nonce ?? 0) + 1,
+      }));
+      requestSectionChange('catalog');
+    },
+    [requestSectionChange],
+  );
 
   const handleViewQueuedInCatalog = useCallback(() => {
     setCatalogPresetIntent((prev) => ({
@@ -1734,7 +1755,7 @@ export default function App() {
         return;
       }
       if (parsed.data.localReadyIds.length === 0) {
-        handleViewOutdatedInCatalog();
+        handleViewOutdatedInCatalog(activeDeviceId ?? null);
         return;
       }
       const metaMap = new Map<
@@ -2497,6 +2518,9 @@ export default function App() {
             nonce: Date.now(),
           });
           requestSectionChange('catalog');
+        }}
+        onBrowseDeviceUpdatesInCatalog={(deviceId) => {
+          handleViewOutdatedInCatalog(deviceId);
         }}
         onClose={() => setDevicesDrawerOpen(false)}
       />

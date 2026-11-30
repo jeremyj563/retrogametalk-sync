@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.50.0] - 2026-11-29
+
+- Upgraded **Multi-Device Game Update Tracking** so updating one export device never hides pending updates still needed on other devices:
+  - **Per-Device & Active-Fleet Detection (`deviceInstallUpdates.ts`, `db.ts`, `server.ts`)**: Added `classifyMultiDeviceUpdateState` and upgraded global update queries to evaluate every non-archived device's install record independently (instead of only checking the single most-recent install rollup), enriched device profiles with batched `outdatedCount` / `outdatedLocalReadyCount` totals, included `outdatedDeviceIds` / `outdatedDeviceNames` in `/api/items/outdated`, and broadcast live SSE refreshes when archiving or restoring devices.
+  - **Contextual Sidebar, Catalog Badges, Game Details & Devices Drawer (`StorageDeviceSidebarDock.tsx`, `CatalogPanel.tsx`, `GameDetailDrawer.tsx`, `DevicesFleetDrawer.tsx`, `App.tsx`)**: Scoped the Sidebar drive bay update banner to the currently mounted device when connected (with active-fleet totals in standby), surfaced outdated device names directly on Catalog **Any Device** badges while scoping quick-upgrade buttons and replaced-filename lookups to the mounted device, added per-device `Update ready` / `Update on RGT` / `Up to date` indicators in Game Details, and added inline per-device update tallies plus one-click **View Updates** shortcuts in the Storage Devices drawer.
+
 ## [1.49.2] - 2026-11-29
 
 - Fixed exported ROM filenames receiving unwanted `(2)` / `(3)` suffixes on multi-region or multi-archive releases (such as `SONICXA-v0.6-2025-sonicxa-u.7z`, `-e.7z`, `-j.7z`):

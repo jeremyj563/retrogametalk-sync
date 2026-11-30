@@ -361,6 +361,8 @@ export interface StorageDeviceProfile {
   romNaming: DeviceRomNamingOverrides | null;
   lastMountedAt: string | null;
   installedCount: number;
+  outdatedCount?: number;
+  outdatedLocalReadyCount?: number;
   createdAt: string;
   updatedAt: string;
 }
@@ -372,6 +374,7 @@ export interface ReleaseDeviceInstallRecord {
   volumeLabel: string;
   iconKey?: DeviceIconKey;
   colorKey?: DeviceColorKey;
+  isArchived?: boolean;
   installedAt: string;
   installedFileId: number | null;
   installedFilename: string | null;
@@ -452,6 +455,8 @@ export interface OutdatedInstalledItemSummary {
   installedFilename: string | null;
   latestLocalDownloadedAt: string | null;
   remoteUpdatedAt: string | null;
+  outdatedDeviceIds?: string[];
+  outdatedDeviceNames?: string[];
 }
 
 export interface OutdatedInstalledSummary {

@@ -1432,7 +1432,12 @@ async function bootstrap() {
         res.status(404).json({ error: 'Device profile not found' });
         return;
       }
-      if (patch.name !== undefined || patch.iconKey !== undefined || patch.colorKey !== undefined) {
+      if (
+        patch.name !== undefined ||
+        patch.iconKey !== undefined ||
+        patch.colorKey !== undefined ||
+        patch.isArchived !== undefined
+      ) {
         orchestrator.notifyInstalledStateChanged();
       }
       res.json({ device });
