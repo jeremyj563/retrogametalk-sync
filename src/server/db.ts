@@ -17,6 +17,8 @@ import {
   normalizeUserRating,
   normalizeVoteCount,
   parseCompactCount,
+  type RatingsSyncCursorMap,
+  type SystemRatingsSyncCursor,
 } from '../shared/catalogRating.ts';
 import { normalizeComparableReleaseUrl } from './rgtClient.ts';
 import {
@@ -385,6 +387,53 @@ export function saveQueueRecoveryState(
   const normalized = normalizePersistedQueueRecoveryState(state);
   setRuntimeStateJson(QUEUE_RECOVERY_STATE_KEY, normalized, targetDb, now);
   return normalized;
+}
+
+const RATINGS_SYNC_STATE_KEY = 'ratings_sync_state';
+
+export function getSystemRatingsSyncState(
+  targetDb: Database.Database = getDb(),
+): RatingsSyncCursorMap {
+  const raw = getRuntimeStateJson<Record<string, unknown>>(RATINGS_SYNC_STATE_KEY, targetDb);
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return {};
+  }
+  const clean: RatingsSyncCursorMap = {};
+  for (const [slug, val] of Object.entries(raw)) {
+    if (!val || typeof val !== 'object' || Array.isArray(val)) continue;
+    const rec = val as Record<string, unknown>;
+    if (typeof rec.lastSyncedAt !== 'string' || !rec.lastSyncedAt.trim()) continue;
+    const canonical = (canonicalizeSystemSlug(slug) || slug.trim()).toLowerCase();
+    if (!canonical) continue;
+    clean[canonical] = {
+      lastSyncedAt: rec.lastSyncedAt,
+      ratedCount: typeof rec.ratedCount === 'number' && Number.isFinite(rec.ratedCount) ? rec.ratedCount : undefined,
+      updatedCount:
+        typeof rec.updatedCount === 'number' && Number.isFinite(rec.updatedCount) ? rec.updatedCount : undefined,
+      usedFallback: Boolean(rec.usedFallback),
+    };
+  }
+  return clean;
+}
+
+export function updateSystemRatingsSyncCursor(
+  systemSlug: string,
+  cursor: SystemRatingsSyncCursor,
+  targetDb: Database.Database = getDb(),
+  now: string = new Date().toISOString(),
+): RatingsSyncCursorMap {
+  const canonical = (canonicalizeSystemSlug(systemSlug) || systemSlug.trim()).toLowerCase();
+  const current = getSystemRatingsSyncState(targetDb);
+  if (canonical) {
+    current[canonical] = {
+      lastSyncedAt: cursor.lastSyncedAt || now,
+      ratedCount: cursor.ratedCount,
+      updatedCount: cursor.updatedCount,
+      usedFallback: Boolean(cursor.usedFallback),
+    };
+    setRuntimeStateJson(RATINGS_SYNC_STATE_KEY, current, targetDb, now);
+  }
+  return current;
 }
 
 export function wasLastDownloadRunStoppedByUser(

@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.51.0] - 2026-11-29
+
+- Made **RetroGameTalk Users Score syncing automatic by default**:
+  - **Automatic Background Freshness & Chaining (`catalogRating.ts`, `db.ts`, `orchestrator.ts`)**: Persisted per-console Users Score sync cursors (`ratings_sync_state`), added priority-ordered automatic planning (`planRatingsSyncTargets`) that skips fresh consoles (<24h) while backfilling never-synced, fallback-only, and stale consoles, and automatically triggers polite background score syncs after catalog indexing, on startup/authentication/console-filter updates, and on a 6-hour background freshness check while yielding automatically to active ROM downloads and catalog indexing.
+  - **Streamlined Catalog UI (`CatalogPanel.tsx`, `RatingFilterDropdown.tsx`)**: Removed the redundant standalone **Sync Scores** button from the Catalog bar (preserving live progress and **Pause Scores** while syncing), and updated the Score filter dropdown footer to indicate automatic syncing with a compact on-demand **Refresh** button.
+
 ## [1.50.1] - 2026-11-29
 
 - Fixed exported `.chd` filenames losing the end of bracketed version tags (e.g., `[Homebrew v0.6]` being truncated to `[Homebrew v0.chd`):

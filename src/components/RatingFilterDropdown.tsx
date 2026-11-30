@@ -307,8 +307,8 @@ export function RatingFilterDropdown({
               {isSyncing && ratingsSync
                 ? `Syncing ${ratingsSync.currentSystem || ''} (${ratingsSync.ratedCount.toLocaleString()} rated)`
                 : counts
-                  ? `${counts.rated.toLocaleString()} / ${counts.total.toLocaleString()} rated`
-                  : 'Sync from RGT'}
+                  ? `${counts.rated.toLocaleString()} / ${counts.total.toLocaleString()} rated · Auto`
+                  : 'Auto-synced from RGT'}
             </span>
             {isSyncing && onStopRatingsSync ? (
               <button
@@ -325,11 +325,11 @@ export function RatingFilterDropdown({
                 type="button"
                 disabled={syncBusy}
                 onClick={() => void onStartRatingsSync('filtered')}
-                title="Fetch latest Users Scores from RetroGameTalk for cataloged consoles"
-                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-crt-amber/55 bg-crt-amber/10 text-crt-amber hover:bg-crt-amber/18 transition-colors shrink-0 cursor-pointer disabled:opacity-50"
+                title="Users Scores sync automatically in the background (refreshed every 24h). Click to refresh immediately."
+                className="inline-flex items-center gap-1 px-2 py-1 rounded border border-crt-border text-crt-muted hover:text-crt-amber hover:border-crt-amber/55 hover:bg-crt-amber/10 transition-colors shrink-0 cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`h-3 w-3 ${syncBusy ? 'animate-spin' : ''}`} />
-                Sync Scores
+                Refresh
               </button>
             ) : null}
           </div>

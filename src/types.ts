@@ -89,6 +89,7 @@ export interface CatalogIndexerStatus {
 
 export interface RatingsSyncStatus {
   active: boolean;
+  auto?: boolean;
   scope: 'filtered' | 'full' | null;
   currentSystem: string | null;
   systemsCompleted: number;

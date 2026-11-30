@@ -4782,14 +4782,11 @@ export function CatalogPanel({
                 targetSystems.length > 0 && unindexedTargetCount === 0;
               const canUpdateTargets = Boolean(onStartCatalogIndex) && targetSystems.length > 0;
               const ratingsSync = status.ratingsSync;
-              const canSyncRatings =
-                Boolean(onStartRatingsSync) && status.totals.totalCatalogItems > 0;
               const isOpen =
                 indexer.active ||
                 Boolean(ratingsSync?.active) ||
                 indexer.remainingUnindexedSystems > 0 ||
-                canUpdateTargets ||
-                canSyncRatings;
+                canUpdateTargets;
               const freshnessTooltip = `Fresh = catalog metadata checked against RetroGameTalk within 12h (${targetFreshness.fresh.length}/${targetSystems.length}). Stale = last checked >12h ago (${staleTargetCount}).${
                 targetFreshness.oldestIndexedAt
                   ? ` Oldest target check: ${new Date(targetFreshness.oldestIndexedAt).toLocaleString()}.`
@@ -5031,29 +5028,11 @@ export function CatalogPanel({
                                 setRatingsSyncBusy(false);
                               }
                             }}
-                            title="Pause Users Score sync (already fetched ratings stay saved)"
+                            title="Pause automatic Users Score sync (already fetched ratings stay saved)"
                             className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono border border-crt-amber/55 text-crt-amber hover:bg-crt-amber/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                           >
                             <Pause className="h-3 w-3" />
                             Pause Scores
-                          </button>
-                        ) : canSyncRatings && onStartRatingsSync ? (
-                          <button
-                            type="button"
-                            disabled={ratingsSyncBusy}
-                            onClick={async () => {
-                              setRatingsSyncBusy(true);
-                              try {
-                                await onStartRatingsSync('filtered');
-                              } finally {
-                                setRatingsSyncBusy(false);
-                              }
-                            }}
-                            title="Sync RetroGameTalk Users Scores (out of 5.0 stars) for cataloged target consoles so you can filter and sort by rating"
-                            className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono border border-transparent text-crt-muted hover:text-crt-amber hover:bg-crt-amber/10 hover:border-crt-amber/40 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                          >
-                            <Star className={`h-3 w-3 shrink-0 ${ratingsSyncBusy ? 'animate-spin' : ''}`} />
-                            Sync Scores
                           </button>
                         ) : null}
                         {(!indexer.active || indexer.scope === 'filtered') &&

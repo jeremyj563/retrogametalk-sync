@@ -4,12 +4,15 @@ import os from 'node:os';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import {
+  DEFAULT_RATINGS_STALE_MS,
+  findSystemRatingsSyncCursor,
   formatRatingFilterButtonLabel,
   formatUserRating,
   normalizeCatalogRatingMode,
   normalizeMinRatingFilter,
   normalizeUserRating,
   parseCompactCount,
+  planRatingsSyncTargets,
 } from '../src/shared/catalogRating.ts';
 import { AdaptiveRateLimiter } from '../src/server/rateLimiter.ts';
 import type { ReleaseMetadata } from '../src/server/types.ts';
@@ -383,3 +386,81 @@ test('SQLite v32 batchUpdateReleaseRatings, voted_rank Most Voted sorting, tenth
   assert.equal(reindexed.votedRank, 3);
   assert.equal(reindexed.metadata?.userRating, 4.9);
 });
+
+test('planRatingsSyncTargets selects never-synced, fallback-upgrade, and stale consoles in auto mode and all in manual mode', () => {
+  const nowMs = Date.parse('2026-11-29T20:00:00Z');
+  const freshIso = new Date(nowMs - 2 * 60 * 60 * 1000).toISOString(); // 2h ago
+  const staleOlderIso = new Date(nowMs - 48 * 60 * 60 * 1000).toISOString(); // 48h ago
+  const staleNewerIso = new Date(nowMs - 26 * 60 * 60 * 1000).toISOString(); // 26h ago
+
+  const state = {
+    snes: { lastSyncedAt: freshIso, ratedCount: 120, usedFallback: false },
+    psx: { lastSyncedAt: freshIso, ratedCount: 24, usedFallback: true },
+    nes: { lastSyncedAt: staleNewerIso, ratedCount: 90, usedFallback: false },
+    gba: { lastSyncedAt: staleOlderIso, ratedCount: 80, usedFallback: false },
+  };
+
+  // Auto mode (authenticated): never-synced ('n64') first, then fallback upgrade ('psx'), then oldest stale ('gba', 'nes'); skips fresh ('snes')
+  const autoPlan = planRatingsSyncTargets({
+    candidateTargets: ['snes', 'nes', 'n64', 'psx', 'gba', 'snes'],
+    ratingsSyncState: state,
+    auto: true,
+    isAuthenticated: true,
+    nowMs,
+    staleMs: DEFAULT_RATINGS_STALE_MS,
+  });
+  assert.deepEqual(autoPlan.targets, ['n64', 'psx', 'gba', 'nes']);
+  assert.equal(autoPlan.neverSyncedCount, 1);
+  assert.equal(autoPlan.fallbackUpgradeCount, 1);
+  assert.equal(autoPlan.staleCount, 2);
+  assert.equal(autoPlan.freshCount, 1);
+
+  // Auto mode when NOT authenticated: does not re-queue fresh fallback console
+  const unauthPlan = planRatingsSyncTargets({
+    candidateTargets: ['snes', 'psx'],
+    ratingsSyncState: state,
+    auto: true,
+    isAuthenticated: false,
+    nowMs,
+  });
+  assert.deepEqual(unauthPlan.targets, []);
+  assert.equal(unauthPlan.freshCount, 2);
+
+  // Manual mode refreshes all deduped targets regardless of freshness
+  const manualPlan = planRatingsSyncTargets({
+    candidateTargets: ['snes', 'psx', 'n64'],
+    ratingsSyncState: state,
+    auto: false,
+    isAuthenticated: true,
+    nowMs,
+  });
+  assert.deepEqual(manualPlan.targets, ['snes', 'psx', 'n64']);
+});
+
+test('SQLite runtime_state persists per-console ratings sync cursors across reads', () => {
+  assert.deepEqual(dbMod.getSystemRatingsSyncState(), {});
+
+  const ts = '2026-11-29T20:15:00.000Z';
+  dbMod.updateSystemRatingsSyncCursor('snes-rom', {
+    lastSyncedAt: ts,
+    ratedCount: 412,
+    updatedCount: 412,
+    usedFallback: false,
+  });
+  dbMod.updateSystemRatingsSyncCursor('gcn-iso', {
+    lastSyncedAt: ts,
+    ratedCount: 24,
+    updatedCount: 24,
+    usedFallback: true,
+  });
+
+  const persisted = dbMod.getSystemRatingsSyncState();
+  const snesCursor = findSystemRatingsSyncCursor(persisted, 'snes-rom');
+  const gamecubeCursor = findSystemRatingsSyncCursor(persisted, 'gamecube');
+  assert.equal(snesCursor?.lastSyncedAt, ts);
+  assert.equal(snesCursor?.ratedCount, 412);
+  assert.equal(snesCursor?.usedFallback, false);
+  assert.equal(gamecubeCursor?.lastSyncedAt, ts);
+  assert.equal(gamecubeCursor?.usedFallback, true);
+});
+
