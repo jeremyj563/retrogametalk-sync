@@ -4,6 +4,11 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.51.1] - 2026-11-29
+
+- Fixed Sega CD (`sega_cd_isos`), Sega Saturn (`sega_saturn_isos`), and other optical disc consoles with plural or underscore RGT slugs skipping `.chd` conversion during device export:
+  - **Expanded Disc System Slug Canonicalization (`discExport.ts`)**: Added plural/underscore RGT slug aliases (`sega_cd_isos`, `sega_saturn_isos`, `dreamcast-isos`, `dc-iso`, `ps2-isos`, `psp-roms`, `pc-engine-cd`, etc.) plus automatic `-iso`/`-isos`/`-rom`/`-roms` media-suffix fallback in `canonicalizeDiscSystemSlug` so every enabled optical console converts cleanly to `.chd`.
+
 ## [1.51.0] - 2026-11-29
 
 - Made **RetroGameTalk Users Score syncing automatic by default**:

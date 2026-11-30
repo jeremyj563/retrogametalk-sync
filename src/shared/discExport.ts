@@ -318,40 +318,107 @@ const CHD_CONVERTIBLE_EXTENSIONS = new Set(['.cue', '.gdi', '.toc', '.iso']);
 const DVD_FIRST_SYSTEMS = new Set(['ps2-iso', 'ps2', 'playstation-2', 'psp-iso', 'psp']);
 
 const SYSTEM_ALIAS_MAP: Record<string, string> = {
+  // PlayStation (PS1)
   psx: 'psx-iso',
   ps1: 'psx-iso',
   'psx-iso': 'psx-iso',
+  'psx-isos': 'psx-iso',
+  'ps1-iso': 'psx-iso',
+  'ps1-isos': 'psx-iso',
   playstation: 'psx-iso',
+  'playstation-1': 'psx-iso',
+  // Sega CD / Mega-CD
   'sega-cd': 'sega-cd-iso',
   'sega-cd-iso': 'sega-cd-iso',
+  'sega-cd-isos': 'sega-cd-iso',
   segacd: 'sega-cd-iso',
   'mega-cd': 'sega-cd-iso',
+  'mega-cd-iso': 'sega-cd-iso',
+  'mega-cd-isos': 'sega-cd-iso',
+  megacd: 'sega-cd-iso',
+  // Sega Saturn
   saturn: 'saturn-iso',
   'saturn-iso': 'saturn-iso',
+  'saturn-isos': 'saturn-iso',
   'sega-saturn': 'saturn-iso',
+  'sega-saturn-iso': 'saturn-iso',
+  'sega-saturn-isos': 'saturn-iso',
+  segasaturn: 'saturn-iso',
+  // PC Engine CD / TurboGrafx-CD
   'pce-cd': 'pce-cd-iso',
   'pce-cd-iso': 'pce-cd-iso',
+  'pce-cd-isos': 'pce-cd-iso',
   pcecd: 'pce-cd-iso',
+  'pc-engine-cd': 'pce-cd-iso',
+  'pc-engine-cd-iso': 'pce-cd-iso',
+  'pc-engine-cd-isos': 'pce-cd-iso',
+  pcenginecd: 'pce-cd-iso',
   'turbografx-cd': 'pce-cd-iso',
+  'turbografx-cd-iso': 'pce-cd-iso',
+  'turbografx-cd-isos': 'pce-cd-iso',
+  turbografxcd: 'pce-cd-iso',
+  'tg-cd': 'pce-cd-iso',
+  tgcd: 'pce-cd-iso',
+  // Sega Dreamcast
   dreamcast: 'dreamcast-iso',
   'dreamcast-iso': 'dreamcast-iso',
+  'dreamcast-isos': 'dreamcast-iso',
+  'sega-dreamcast': 'dreamcast-iso',
+  'sega-dreamcast-iso': 'dreamcast-iso',
+  'sega-dreamcast-isos': 'dreamcast-iso',
   dc: 'dreamcast-iso',
+  'dc-iso': 'dreamcast-iso',
+  'dc-isos': 'dreamcast-iso',
+  // PlayStation 2 (PS2)
   ps2: 'ps2-iso',
   'ps2-iso': 'ps2-iso',
+  'ps2-isos': 'ps2-iso',
   'playstation-2': 'ps2-iso',
+  // Neo Geo CD
   'neo-geo-cd': 'neo-geo-cd',
+  'neo-geo-cd-iso': 'neo-geo-cd',
+  'neo-geo-cd-isos': 'neo-geo-cd',
+  'neogeo-cd': 'neo-geo-cd',
   neogeocd: 'neo-geo-cd',
+  neocd: 'neo-geo-cd',
+  // 3DO
   '3do': '3do-iso',
   '3do-iso': '3do-iso',
+  '3do-isos': '3do-iso',
+  'panasonic-3do': '3do-iso',
+  // Amiga CD32
   'amiga-cd32': 'amiga-cd32',
+  'amiga-cd32-iso': 'amiga-cd32',
+  'amiga-cd32-isos': 'amiga-cd32',
+  'commodore-amiga-cd32': 'amiga-cd32',
+  amigacd32: 'amiga-cd32',
   cd32: 'amiga-cd32',
+  // NEC PC-FX
   'pc-fx': 'pc-fx',
+  'pc-fx-iso': 'pc-fx',
+  'pc-fx-isos': 'pc-fx',
+  'nec-pc-fx': 'pc-fx',
   pcfx: 'pc-fx',
+  // Philips CD-i
   'cd-i': 'cd-i',
+  'cd-i-iso': 'cd-i',
+  'cd-i-isos': 'cd-i',
   cdi: 'cd-i',
+  'philips-cdi': 'cd-i',
+  'philips-cd-i': 'cd-i',
+  // Atari Jaguar CD
   'jaguar-cd': 'jaguar-cd',
+  'jaguar-cd-iso': 'jaguar-cd',
+  'jaguar-cd-isos': 'jaguar-cd',
+  'atari-jaguar-cd': 'jaguar-cd',
+  jaguarcd: 'jaguar-cd',
+  // PlayStation Portable (PSP)
   psp: 'psp-iso',
   'psp-iso': 'psp-iso',
+  'psp-isos': 'psp-iso',
+  'psp-roms': 'psp-iso',
+  'psp-rom': 'psp-iso',
+  'playstation-portable': 'psp-iso',
 };
 
 export function canonicalizeDiscSystemSlug(systemName: string): string {
@@ -360,7 +427,12 @@ export function canonicalizeDiscSystemSlug(systemName: string): string {
     .toLowerCase()
     .replace(/[_\s]+/g, '-');
   if (!normalized) return '';
-  return SYSTEM_ALIAS_MAP[normalized] || normalized;
+  if (SYSTEM_ALIAS_MAP[normalized]) return SYSTEM_ALIAS_MAP[normalized];
+  const withoutMediaSuffix = normalized.replace(/-(?:isos?|roms?|games?|discs?)$/i, '');
+  if (withoutMediaSuffix && SYSTEM_ALIAS_MAP[withoutMediaSuffix]) {
+    return SYSTEM_ALIAS_MAP[withoutMediaSuffix];
+  }
+  return normalized;
 }
 
 export function createDefaultDiscExportConfig(): DiscExportConfig {

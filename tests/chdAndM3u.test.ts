@@ -947,3 +947,90 @@ test('extractDiscSequenceInfo and sanitizeFat32Filename preserve bracketed and n
   );
 });
 
+test('isDiscTargetEligibleForChd recognizes RGT plural and underscore disc console slugs (sega_cd_isos, sega_saturn_isos, etc.)', () => {
+  const defaultEnabledCfg = {
+    ...createDefaultDiscExportConfig(),
+    chdConvertEnabled: true,
+  };
+  const cueTarget = {
+    kind: 'disc_set' as const,
+    extension: '.cue',
+    sizeBytes: 16_200_000,
+    primaryEntry: 'Sonic MegaMix (USA) (Unl)/Sonic MegaMix (USA) (Unl).cue',
+  };
+
+  // Default-enabled optical consoles across real RGT WP CPT slugs and plural/underscore aliases
+  for (const slug of [
+    'sega_cd_isos',
+    'sega-cd-isos',
+    'sega-cd-iso',
+    'mega-cd',
+    'sega_saturn_isos',
+    'saturn-isos',
+    'dreamcast-isos',
+    'sega_dreamcast_isos',
+    'dc-iso',
+    'psx-iso',
+    'psx_isos',
+    'ps1-iso',
+    'ps2-isos',
+    'ps2_isos',
+    'pc-engine-cd',
+    'pc_engine_cd_isos',
+    'turbografx-cd',
+    'turbografx_cd_isos',
+  ]) {
+    assert.equal(
+      isDiscTargetEligibleForChd(slug, cueTarget, defaultEnabledCfg, true),
+      true,
+      `Expected ${slug} to be CHD-eligible with default disc consoles enabled`,
+    );
+  }
+
+  // Optional optical consoles when explicitly selected
+  const allEnabledCfg = {
+    ...defaultEnabledCfg,
+    chdEligibleSystems: [
+      ...defaultEnabledCfg.chdEligibleSystems,
+      'neo-geo-cd',
+      '3do-iso',
+      'amiga-cd32',
+      'pc-fx',
+      'cd-i',
+      'jaguar-cd',
+      'psp-iso',
+    ],
+  };
+  for (const slug of [
+    'neogeo_cd_isos',
+    'neocd',
+    '3do_isos',
+    'panasonic-3do',
+    'amiga_cd32_isos',
+    'nec-pc-fx',
+    'pcfx_isos',
+    'philips-cdi',
+    'cdi_isos',
+    'atari-jaguar-cd',
+    'psp_isos',
+    'psp-roms',
+  ]) {
+    assert.equal(
+      isDiscTargetEligibleForChd(slug, cueTarget, allEnabledCfg, true),
+      true,
+      `Expected optional disc console ${slug} to match when enabled`,
+    );
+  }
+
+  // PS2 / PSP DVD-first mode detection also works for plural/underscore aliases
+  assert.equal(
+    resolveChdConversionMode('ps2_isos', { kind: 'rom', extension: '.iso', sizeBytes: 1_500_000_000 }),
+    'dvd',
+  );
+  assert.equal(
+    resolveChdConversionMode('psp-roms', { kind: 'rom', extension: '.iso', sizeBytes: 400_000_000 }),
+    'cd',
+  );
+});
+
+
