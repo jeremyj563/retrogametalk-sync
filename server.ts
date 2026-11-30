@@ -1030,6 +1030,9 @@ async function bootstrap() {
         mode,
         filename,
         cacheMaxGb: ctx.cfg.discExportConfig?.chdCacheMaxGb ?? 0,
+        compressionPreset: ctx.cfg.discExportConfig?.chdCompressionPreset,
+        hunkSizePreset: ctx.cfg.discExportConfig?.chdHunkSizePreset,
+        numProcessors: ctx.cfg.discExportConfig?.chdNumProcessors,
       });
 
       res.status(job.status === 'done' ? 200 : 202).json({ job });

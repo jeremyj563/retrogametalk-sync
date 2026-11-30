@@ -6,7 +6,11 @@ import test from 'node:test';
 import yazl from 'yazl';
 import {
   DEFAULT_CHD_ELIGIBLE_SYSTEMS,
+  buildChdmanConversionArgs,
+  canonicalDiscExportConfigJson,
   createDefaultDiscExportConfig,
+  formatChdmanCommandPreview,
+  hasCustomChdAdvancedSettings,
   isDiscTargetEligibleForChd,
   normalizeDiscExportConfig,
   replaceExtensionWithChd,
@@ -106,7 +110,7 @@ function tick() {
     return;
   }
   fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-  fs.writeFileSync(outputPath, Buffer.from('MComprHD:' + subcommand + ':' + path.basename(inputPath)));
+  fs.writeFileSync(outputPath, Buffer.from('MComprHD:' + subcommand + ':' + path.basename(inputPath) + ':' + JSON.stringify(args)));
   process.stderr.write('\\nCompression complete ... final ratio = 54.2%\\n');
   process.exit(0);
 }
@@ -558,6 +562,9 @@ test('SQLite migration v34 persists discExportConfig and configBackup round-trip
         chdConvertEnabled: true,
         chdEligibleSystems: ['psx-iso', 'dreamcast-iso'],
         chdCacheMaxGb: 20,
+        chdCompressionPreset: 'fast_compat',
+        chdHunkSizePreset: 'large',
+        chdNumProcessors: 4,
         m3uPlaylistEnabled: true,
         m3uLayout: 'inline',
       },
@@ -565,10 +572,13 @@ test('SQLite migration v34 persists discExportConfig and configBackup round-trip
     assert.equal(updated.discExportConfig?.chdConvertEnabled, true);
     assert.deepEqual(updated.discExportConfig?.chdEligibleSystems, ['psx-iso', 'dreamcast-iso']);
     assert.equal(updated.discExportConfig?.chdCacheMaxGb, 20);
+    assert.equal(updated.discExportConfig?.chdCompressionPreset, 'fast_compat');
+    assert.equal(updated.discExportConfig?.chdHunkSizePreset, 'large');
+    assert.equal(updated.discExportConfig?.chdNumProcessors, 4);
     assert.equal(updated.discExportConfig?.m3uPlaylistEnabled, true);
     assert.equal(updated.discExportConfig?.m3uLayout, 'inline');
 
-    const snapshot = buildConfigBackupSnapshot(updated as ScraperConfigPublic, '1.48.0');
+    const snapshot = buildConfigBackupSnapshot(updated as ScraperConfigPublic, '1.49.0');
 
     const baselineConfig: ScraperConfigPublic = {
       ...updated,
@@ -579,6 +589,9 @@ test('SQLite migration v34 persists discExportConfig and configBackup round-trip
     assert.equal(parsed.valid, true);
     if (parsed.valid) {
       assert.equal(parsed.patch.discExportConfig?.chdConvertEnabled, true);
+      assert.equal(parsed.patch.discExportConfig?.chdCompressionPreset, 'fast_compat');
+      assert.equal(parsed.patch.discExportConfig?.chdHunkSizePreset, 'large');
+      assert.equal(parsed.patch.discExportConfig?.chdNumProcessors, 4);
       assert.equal(parsed.patch.discExportConfig?.m3uPlaylistEnabled, true);
       assert.equal(parsed.patch.discExportConfig?.m3uLayout, 'inline');
       assert.equal(parsed.patch.discExportConfig?.chdCacheMaxGb, 20);
@@ -634,4 +647,161 @@ test('resolveItemDeviceInstallState surfaces live converting_chd progress percen
   assert.equal(state.percent, 42);
   assert.equal(state.stageLabel, 'Converting to .chd (42%)…');
   assert.equal(state.fileSequenceLabel, 'File 1/3');
+});
+
+test('advanced CHD compression presets, hunk sizes, thread limits, CLI args, and cache keys behave safely and deterministically', async () => {
+  // 1. Defaults & sanitization reject arbitrary/malicious input strings and out-of-range thread counts
+  const defaults = createDefaultDiscExportConfig();
+  assert.equal(defaults.chdCompressionPreset, 'default');
+  assert.equal(defaults.chdHunkSizePreset, 'auto');
+  assert.equal(defaults.chdNumProcessors, 0);
+  assert.equal(hasCustomChdAdvancedSettings(defaults), false);
+
+  const sanitized = normalizeDiscExportConfig({
+    chdConvertEnabled: true,
+    chdCompressionPreset: 'cdlz; rm -rf /' as unknown as 'default',
+    chdHunkSizePreset: '999999' as unknown as 'auto',
+    chdNumProcessors: 999,
+  });
+  assert.equal(sanitized.chdCompressionPreset, 'default');
+  assert.equal(sanitized.chdHunkSizePreset, 'auto');
+  assert.equal(sanitized.chdNumProcessors, 32);
+  assert.equal(hasCustomChdAdvancedSettings(sanitized), true);
+
+  const negThreads = normalizeDiscExportConfig({ chdNumProcessors: -5 });
+  assert.equal(negThreads.chdNumProcessors, 0);
+
+  // 2. canonicalDiscExportConfigJson detects changes to compression preset, hunk size, and thread count
+  assert.notEqual(
+    canonicalDiscExportConfigJson(defaults),
+    canonicalDiscExportConfigJson({ ...defaults, chdCompressionPreset: 'fast_zstd' }),
+  );
+  assert.notEqual(
+    canonicalDiscExportConfigJson(defaults),
+    canonicalDiscExportConfigJson({ ...defaults, chdHunkSizePreset: 'small' }),
+  );
+  assert.notEqual(
+    canonicalDiscExportConfigJson(defaults),
+    canonicalDiscExportConfigJson({ ...defaults, chdNumProcessors: 4 }),
+  );
+
+  // 3. buildChdmanConversionArgs omits optional flags on defaults and maps CD vs DVD codecs & aligned hunk sizes
+  assert.deepEqual(
+    buildChdmanConversionArgs({
+      mode: 'cd',
+      inputPath: '/tmp/game.cue',
+      outputPath: '/tmp/game.chd',
+    }),
+    ['createcd', '-i', '/tmp/game.cue', '-o', '/tmp/game.chd', '--force'],
+  );
+
+  assert.deepEqual(
+    buildChdmanConversionArgs({
+      mode: 'cd',
+      inputPath: '/tmp/game.cue',
+      outputPath: '/tmp/game.chd',
+      compressionPreset: 'fast_compat',
+      hunkSizePreset: 'small',
+      numProcessors: 4,
+    }),
+    ['createcd', '-i', '/tmp/game.cue', '-o', '/tmp/game.chd', '--force', '-c', 'cdzl,cdfl', '-hs', '9792', '-np', '4'],
+  );
+
+  assert.deepEqual(
+    buildChdmanConversionArgs({
+      mode: 'dvd',
+      inputPath: '/tmp/game.iso',
+      outputPath: '/tmp/game.chd',
+      compressionPreset: 'fast_zstd',
+      hunkSizePreset: 'large',
+      numProcessors: 8,
+    }),
+    ['createdvd', '-i', '/tmp/game.iso', '-o', '/tmp/game.chd', '--force', '-c', 'zstd', '-hs', '16384', '-np', '8'],
+  );
+
+  assert.deepEqual(
+    buildChdmanConversionArgs({
+      mode: 'cd',
+      inputPath: '/tmp/game.cue',
+      outputPath: '/tmp/game.chd',
+      compressionPreset: 'uncompressed',
+    }),
+    ['createcd', '-i', '/tmp/game.cue', '-o', '/tmp/game.chd', '--force', '-c', 'none'],
+  );
+
+  assert.equal(
+    formatChdmanCommandPreview(
+      { chdCompressionPreset: 'max', chdHunkSizePreset: 'standard', chdNumProcessors: 2 },
+      'cd',
+    ),
+    'chdman createcd -i game.cue -o game.chd --force -c cdlz,cdfl -hs 19584 -np 2',
+  );
+
+  // 4. Cache key diverges when compression preset or hunk size changes, and stays backward-compatible on defaults
+  const baseKeyParams = {
+    archivePath: '/roms/psx/Game.zip',
+    archiveSizeBytes: 123456,
+    archiveMtimeMs: 1700000000000,
+    primaryEntry: 'Game.cue',
+    entryPaths: ['Game.cue', 'Game.bin'],
+    mode: 'cd' as const,
+  };
+  const keyImplicitDefault = computeChdCacheKey(baseKeyParams);
+  const keyExplicitDefault = computeChdCacheKey({
+    ...baseKeyParams,
+    compressionPreset: 'default',
+    hunkSizePreset: 'auto',
+  });
+  const keyFastZlib = computeChdCacheKey({
+    ...baseKeyParams,
+    compressionPreset: 'fast_compat',
+    hunkSizePreset: 'auto',
+  });
+  const keyLargeHunk = computeChdCacheKey({
+    ...baseKeyParams,
+    compressionPreset: 'default',
+    hunkSizePreset: 'large',
+  });
+  assert.equal(keyImplicitDefault, keyExplicitDefault);
+  assert.notEqual(keyImplicitDefault, keyFastZlib);
+  assert.notEqual(keyImplicitDefault, keyLargeHunk);
+  assert.notEqual(keyFastZlib, keyLargeHunk);
+
+  // 5. End-to-end check that convertArchiveDiscToChd passes validated -c, -hs, and -np flags to chdman
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgt-chd-adv-'));
+  try {
+    const zipPath = path.join(tmpDir, 'AdvTest.zip');
+    await createZipFixture(zipPath, [
+      {
+        name: 'AdvTest.cue',
+        content: 'FILE "AdvTest.bin" BINARY\n  TRACK 01 MODE2/2352\n    INDEX 01 00:00:00\n',
+      },
+      {
+        name: 'AdvTest.bin',
+        content: Buffer.alloc(1024, 0xcd),
+      },
+    ]);
+    const mockChdman = createMockChdmanScript(tmpDir, { delayMs: 5 });
+    const outChd = path.join(tmpDir, 'out', 'AdvTest.chd');
+
+    await convertArchiveDiscToChd({
+      archivePath: zipPath,
+      primaryEntry: 'AdvTest.cue',
+      entryPaths: ['AdvTest.cue', 'AdvTest.bin'],
+      mode: 'cd',
+      outputChdPath: outChd,
+      tempWorkspaceDir: path.join(tmpDir, 'work'),
+      compressionPreset: 'fast_compat',
+      hunkSizePreset: 'large',
+      numProcessors: 2,
+      chdmanBin: mockChdman,
+    });
+
+    const written = fs.readFileSync(outChd, 'utf8');
+    assert.ok(written.includes('"-c","cdzl,cdfl"'), `Expected -c cdzl,cdfl in ${written}`);
+    assert.ok(written.includes('"-hs","39168"'), `Expected -hs 39168 in ${written}`);
+    assert.ok(written.includes('"-np","2"'), `Expected -np 2 in ${written}`);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
 });

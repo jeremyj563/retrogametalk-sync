@@ -1,12 +1,19 @@
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { Response } from 'express';
 import {
+  buildChdmanConversionArgs,
+  normalizeChdCompressionPreset,
+  normalizeChdHunkSizePreset,
+  normalizeChdNumProcessors,
   replaceExtensionWithChd,
   type ChdCacheStats,
+  type ChdCompressionPreset,
   type ChdConversionMode,
+  type ChdHunkSizePreset,
   type ChdJobSnapshot,
   type ChdJobStatus,
   type RuntimeCapabilities,
@@ -200,11 +207,13 @@ export async function probeRuntimeCapabilities(
     probeArchiveExtractorCapabilities(),
   ]);
   const chdCache = getChdCacheStats(getChdCacheDir(dataDir), chdCacheMaxGb);
+  const cpuCount = Math.max(1, os.cpus().length || 1);
   const caps: RuntimeCapabilities = {
     chdman: Boolean(chdmanProbe.binPath),
     chdmanVersion: chdmanProbe.version,
     unrar: extractors.unrar,
     sevenZip: extractors.sevenZip,
+    cpuCount,
     chdCache,
   };
   cachedRuntimeCapabilities = caps;
@@ -216,9 +225,11 @@ export function getCachedRuntimeCapabilities(
   chdCacheMaxGb = 0,
 ): RuntimeCapabilities {
   const chdCache = getChdCacheStats(getChdCacheDir(dataDir), chdCacheMaxGb);
+  const cpuCount = Math.max(1, os.cpus().length || 1);
   if (cachedRuntimeCapabilities) {
     return {
       ...cachedRuntimeCapabilities,
+      cpuCount,
       chdCache,
     };
   }
@@ -227,12 +238,15 @@ export function getCachedRuntimeCapabilities(
     chdmanVersion: null,
     unrar: false,
     sevenZip: false,
+    cpuCount,
     chdCache,
   };
 }
 
 /**
- * Compute deterministic SHA-256 cache key for a specific archive target & conversion mode.
+ * Compute deterministic SHA-256 cache key for a specific archive target, conversion mode,
+ * and output-affecting compression settings (compression preset & hunk size).
+ * CPU thread count (`numProcessors`) is intentionally excluded because it does not alter output bytes.
  */
 export function computeChdCacheKey(params: {
   archivePath: string;
@@ -241,8 +255,12 @@ export function computeChdCacheKey(params: {
   primaryEntry: string;
   entryPaths: string[];
   mode: ChdConversionMode;
+  compressionPreset?: ChdCompressionPreset;
+  hunkSizePreset?: ChdHunkSizePreset;
 }): string {
-  const payload = JSON.stringify({
+  const compressionPreset = normalizeChdCompressionPreset(params.compressionPreset);
+  const hunkSizePreset = normalizeChdHunkSizePreset(params.hunkSizePreset);
+  const payloadObj: Record<string, unknown> = {
     v: 1,
     archivePath: path.resolve(params.archivePath),
     archiveSizeBytes: params.archiveSizeBytes,
@@ -250,7 +268,12 @@ export function computeChdCacheKey(params: {
     primaryEntry: params.primaryEntry,
     entryPaths: [...params.entryPaths].sort(),
     mode: params.mode,
-  });
+  };
+  if (compressionPreset !== 'default' || hunkSizePreset !== 'auto') {
+    payloadObj.compressionPreset = compressionPreset;
+    payloadObj.hunkSizePreset = hunkSizePreset;
+  }
+  const payload = JSON.stringify(payloadObj);
   return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
@@ -446,6 +469,9 @@ export interface ConvertArchiveToChdOptions {
   mode: ChdConversionMode;
   outputChdPath: string;
   tempWorkspaceDir: string;
+  compressionPreset?: ChdCompressionPreset;
+  hunkSizePreset?: ChdHunkSizePreset;
+  numProcessors?: number;
   chdmanBin?: string;
   signal?: AbortSignal;
   onPhase?: (phase: 'extracting' | 'converting', percent: number | null, detail?: string) => void;
@@ -507,7 +533,14 @@ export async function convertArchiveDiscToChd(
     }
 
     const subcommand = options.mode === 'dvd' ? 'createdvd' : 'createcd';
-    const args = [subcommand, '-i', primaryExtracted.absPath, '-o', outputTemp, '--force'];
+    const args = buildChdmanConversionArgs({
+      mode: options.mode,
+      inputPath: primaryExtracted.absPath,
+      outputPath: outputTemp,
+      compressionPreset: options.compressionPreset,
+      hunkSizePreset: options.hunkSizePreset,
+      numProcessors: options.numProcessors,
+    });
 
     options.onPhase?.('converting', 0, `Running chdman ${subcommand}…`);
 
@@ -707,6 +740,9 @@ export class ChdConversionManager {
     mode: ChdConversionMode;
     filename: string;
     cacheMaxGb: number;
+    compressionPreset?: ChdCompressionPreset;
+    hunkSizePreset?: ChdHunkSizePreset;
+    numProcessors?: number;
     chdmanBin?: string;
   }): Promise<ChdJobSnapshot> {
     this.cleanupStaleJobs();
@@ -716,6 +752,10 @@ export class ChdConversionManager {
       throw new Error('chdman is not installed in this runtime.');
     }
 
+    const compressionPreset = normalizeChdCompressionPreset(params.compressionPreset);
+    const hunkSizePreset = normalizeChdHunkSizePreset(params.hunkSizePreset);
+    const numProcessors = normalizeChdNumProcessors(params.numProcessors);
+
     const archiveStat = fs.statSync(params.archivePath);
     const cacheKey = computeChdCacheKey({
       archivePath: params.archivePath,
@@ -724,6 +764,8 @@ export class ChdConversionManager {
       primaryEntry: params.primaryEntry,
       entryPaths: params.entryPaths,
       mode: params.mode,
+      compressionPreset,
+      hunkSizePreset,
     });
 
     const dataDir = this.dataDirProvider();
@@ -849,6 +891,9 @@ export class ChdConversionManager {
           mode: params.mode,
           outputChdPath: outputPath,
           tempWorkspaceDir: workspaceDir,
+          compressionPreset,
+          hunkSizePreset,
+          numProcessors,
           chdmanBin: chdmanPath,
           signal: job.controller.signal,
           onPhase: (phase, percent, detail) => {
@@ -879,7 +924,7 @@ export class ChdConversionManager {
           'CHD',
           'info',
           `Converted "${safeOutputFilename}" to .chd (${params.mode})`,
-          `bytes=${result.outputBytes}, cached=${useCache}`,
+          `preset=${compressionPreset}, hunk=${hunkSizePreset}, threads=${numProcessors || 'auto'}, bytes=${result.outputBytes}, cached=${useCache}`,
         );
       } catch (err) {
         job.completedAtMs = Date.now();

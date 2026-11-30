@@ -1,19 +1,33 @@
 import { useState } from 'react';
 import {
+  AlertTriangle,
   Check,
   ChevronDown,
   ChevronUp,
+  Cpu,
   Disc3,
   FolderTree,
   HardDrive,
+  Layers,
   Loader2,
   RotateCcw,
+  SlidersHorizontal,
+  Terminal,
   Trash2,
 } from 'lucide-react';
 import {
   CHD_CACHE_PRESET_GB,
+  CHD_COMPRESSION_PRESET_OPTIONS,
+  CHD_CPU_THREAD_PRESETS,
+  CHD_HUNK_SIZE_PRESET_OPTIONS,
   DEFAULT_CHD_ELIGIBLE_SYSTEMS,
   DISC_CAPABLE_SYSTEM_OPTIONS,
+  formatChdmanCommandPreview,
+  getChdCompressionPresetOption,
+  getChdHunkSizePresetOption,
+  hasCustomChdAdvancedSettings,
+  type ChdCompressionPreset,
+  type ChdHunkSizePreset,
   type DiscExportConfig,
   type M3uLayoutMode,
   type RuntimeCapabilities,
@@ -36,12 +50,20 @@ export function DiscExportSettingsSection({
   const [expanded, setExpanded] = useState<boolean>(
     () => value.chdConvertEnabled || value.m3uPlaylistEnabled,
   );
+  const [advancedExpanded, setAdvancedExpanded] = useState<boolean>(() =>
+    hasCustomChdAdvancedSettings(value),
+  );
   const [clearingCache, setClearingCache] = useState(false);
   const [cacheNotice, setCacheNotice] = useState<string | null>(null);
   const [cacheError, setCacheError] = useState<string | null>(null);
 
   const chdmanAvailable = Boolean(capabilities?.chdman);
   const chdCache = capabilities?.chdCache ?? { fileCount: 0, totalBytes: 0, maxBytes: 0 };
+  const hostCpuCount = capabilities?.cpuCount;
+  const activeCompressionOpt = getChdCompressionPresetOption(value.chdCompressionPreset);
+  const activeHunkOpt = getChdHunkSizePresetOption(value.chdHunkSizePreset);
+  const hasCustomAdvanced = hasCustomChdAdvancedSettings(value);
+  const chdControlsDisabled = !chdmanAvailable || !value.chdConvertEnabled;
 
   const selectedSystemsSet = new Set(value.chdEligibleSystems);
 
@@ -62,6 +84,36 @@ export function DiscExportSettingsSection({
     onChange({
       ...value,
       chdEligibleSystems: [...DEFAULT_CHD_ELIGIBLE_SYSTEMS],
+    });
+  };
+
+  const handleResetAdvancedCompression = () => {
+    onChange({
+      ...value,
+      chdCompressionPreset: 'default',
+      chdHunkSizePreset: 'auto',
+      chdNumProcessors: 0,
+    });
+  };
+
+  const handleCompressionPresetChange = (preset: ChdCompressionPreset) => {
+    onChange({
+      ...value,
+      chdCompressionPreset: preset,
+    });
+  };
+
+  const handleHunkSizeChange = (preset: ChdHunkSizePreset) => {
+    onChange({
+      ...value,
+      chdHunkSizePreset: preset,
+    });
+  };
+
+  const handleNumProcessorsChange = (threads: number) => {
+    onChange({
+      ...value,
+      chdNumProcessors: Math.max(0, Math.min(32, Math.round(threads || 0))),
     });
   };
 
@@ -120,14 +172,27 @@ export function DiscExportSettingsSection({
         : './Final Fantasy VII (USA) (Disc 1)/Final Fantasy VII (USA) (Disc 1).cue';
   const sampleDiscLine2 = sampleDiscLine1.replace(/Disc 1/g, 'Disc 2');
 
+  const chdProfileSuffix =
+    value.chdCompressionPreset !== 'default' ? ` · ${activeCompressionOpt.shortLabel}` : '';
   const chdSummaryText = !chdmanAvailable
     ? 'CHD unavailable (no chdman)'
     : value.chdConvertEnabled
-      ? `CHD On (${value.chdEligibleSystems.length} console${value.chdEligibleSystems.length === 1 ? '' : 's'})`
+      ? `CHD On (${value.chdEligibleSystems.length} console${value.chdEligibleSystems.length === 1 ? '' : 's'}${chdProfileSuffix})`
       : 'CHD Off';
   const m3uSummaryText = value.m3uPlaylistEnabled
     ? `.m3u On (${value.m3uLayout === 'subfolder' ? '.multidisc/' : 'inline'})`
     : '.m3u Off';
+
+  const advancedSummaryText = [
+    activeCompressionOpt.shortLabel,
+    activeHunkOpt.id === 'auto' ? 'Auto hunk' : `${activeHunkOpt.shortLabel} hunk`,
+    value.chdNumProcessors > 0
+      ? `${value.chdNumProcessors} thread${value.chdNumProcessors === 1 ? '' : 's'}`
+      : 'Auto threads',
+  ].join(' · ');
+
+  const cdPreviewCmd = formatChdmanCommandPreview(value, 'cd');
+  const dvdPreviewCmd = formatChdmanCommandPreview(value, 'dvd');
 
   return (
     <section
@@ -347,6 +412,209 @@ export function DiscExportSettingsSection({
                   </button>
                 )}
               </div>
+            </div>
+
+            {/* Advanced Compression Settings Disclosure */}
+            <div
+              className={`pl-6 pt-3 border-t border-crt-border/70 space-y-3 ${
+                chdControlsDisabled ? 'opacity-60' : ''
+              }`}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <button
+                  type="button"
+                  aria-expanded={advancedExpanded}
+                  onClick={() => setAdvancedExpanded((prev) => !prev)}
+                  className="inline-flex items-center gap-2 text-left group cursor-pointer"
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-crt-phosphor shrink-0" />
+                  <span className="text-xs font-medium text-crt-text group-hover:text-crt-phosphor transition-colors">
+                    Advanced Compression Settings
+                  </span>
+                  <span className="font-mono text-[11px] text-crt-muted">
+                    · {advancedSummaryText}
+                  </span>
+                </button>
+
+                <div className="flex items-center gap-2">
+                  {hasCustomAdvanced && (
+                    <button
+                      type="button"
+                      disabled={chdControlsDisabled}
+                      onClick={handleResetAdvancedCompression}
+                      className="inline-flex items-center gap-1 text-[11px] font-mono text-crt-muted hover:text-crt-phosphor disabled:opacity-40 cursor-pointer disabled:cursor-not-allowed"
+                    >
+                      <RotateCcw className="h-3 w-3 shrink-0" />
+                      <span>Reset Advanced</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    aria-expanded={advancedExpanded}
+                    onClick={() => setAdvancedExpanded((prev) => !prev)}
+                    className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono border border-crt-border bg-crt-surface text-crt-muted hover:text-crt-phosphor hover:border-crt-phosphor/50 rounded transition-colors cursor-pointer"
+                  >
+                    <span>{advancedExpanded ? 'Hide' : 'Tune'}</span>
+                    {advancedExpanded ? (
+                      <ChevronUp className="h-3 w-3 shrink-0" />
+                    ) : (
+                      <ChevronDown className="h-3 w-3 shrink-0" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {advancedExpanded && (
+                <div className="space-y-4 pt-1">
+                  {/* Compression Profile Cards */}
+                  <div className="space-y-2">
+                    <div className="text-[11px] font-mono uppercase tracking-wider text-crt-muted">
+                      Compression Profile (<span className="text-crt-text">chdman -c</span>)
+                    </div>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                      {CHD_COMPRESSION_PRESET_OPTIONS.map((opt) => {
+                        const selected = value.chdCompressionPreset === opt.id;
+                        return (
+                          <label
+                            key={opt.id}
+                            className={`flex items-start gap-2.5 p-3 border rounded text-xs transition-colors ${
+                              selected
+                                ? 'border-crt-phosphor/60 bg-crt-phosphor/5 text-crt-text'
+                                : 'border-crt-border bg-crt-surface/60 text-crt-muted'
+                            } ${
+                              chdControlsDisabled
+                                ? 'cursor-not-allowed'
+                                : 'cursor-pointer hover:border-crt-border-strong'
+                            }`}
+                          >
+                            <input
+                              type="radio"
+                              name="chd-compression-preset"
+                              checked={selected}
+                              disabled={chdControlsDisabled}
+                              onChange={() => handleCompressionPresetChange(opt.id)}
+                              className="mt-0.5 accent-crt-phosphor shrink-0 cursor-pointer disabled:cursor-not-allowed"
+                            />
+                            <div className="space-y-1 min-w-0 flex-1">
+                              <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                <span className="font-medium text-crt-text">{opt.label}</span>
+                                <span className="font-mono text-[10px] text-crt-muted">
+                                  {opt.speedLabel} · {opt.sizeLabel}
+                                </span>
+                              </div>
+                              <p className="text-[11px] text-crt-muted leading-relaxed">
+                                {opt.description}
+                              </p>
+                            </div>
+                          </label>
+                        );
+                      })}
+                    </div>
+
+                    {activeCompressionOpt.compatibilityNote && (
+                      <div className="flex items-start gap-2 border border-crt-amber/40 bg-crt-amber/10 rounded px-3 py-2 text-[11px] text-crt-amber leading-relaxed">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
+                        <span>{activeCompressionOpt.compatibilityNote}</span>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Hunk Size & CPU Thread Limit */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                    {/* Hunk Size */}
+                    <div className="border border-crt-border bg-crt-surface/60 rounded p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="chd-hunk-size-select"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-crt-text"
+                        >
+                          <Layers className="h-3.5 w-3.5 text-crt-muted shrink-0" />
+                          <span>Hunk Size</span>
+                        </label>
+                        <span className="font-mono text-[10px] text-crt-muted">-hs</span>
+                      </div>
+                      <select
+                        id="chd-hunk-size-select"
+                        aria-label="CHD hunk size preset"
+                        disabled={chdControlsDisabled}
+                        value={value.chdHunkSizePreset}
+                        onChange={(e) => handleHunkSizeChange(e.target.value as ChdHunkSizePreset)}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono bg-crt-bg border border-crt-border rounded text-crt-text focus:outline-none focus:border-crt-phosphor disabled:opacity-50"
+                      >
+                        {CHD_HUNK_SIZE_PRESET_OPTIONS.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      <p className="text-[11px] text-crt-muted leading-relaxed">
+                        {activeHunkOpt.description}
+                      </p>
+                    </div>
+
+                    {/* CPU Thread Limit */}
+                    <div className="border border-crt-border bg-crt-surface/60 rounded p-3 space-y-2">
+                      <div className="flex items-center justify-between gap-2">
+                        <label
+                          htmlFor="chd-num-processors-select"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-crt-text"
+                        >
+                          <Cpu className="h-3.5 w-3.5 text-crt-muted shrink-0" />
+                          <span>CPU Thread Limit</span>
+                        </label>
+                        <span className="font-mono text-[10px] text-crt-muted">-np</span>
+                      </div>
+                      <select
+                        id="chd-num-processors-select"
+                        aria-label="CHD CPU thread limit"
+                        disabled={chdControlsDisabled}
+                        value={value.chdNumProcessors}
+                        onChange={(e) => handleNumProcessorsChange(Number(e.target.value))}
+                        className="w-full px-2.5 py-1.5 text-xs font-mono bg-crt-bg border border-crt-border rounded text-crt-text focus:outline-none focus:border-crt-phosphor disabled:opacity-50"
+                      >
+                        {CHD_CPU_THREAD_PRESETS.map((threads) => (
+                          <option key={threads} value={threads}>
+                            {threads === 0
+                              ? hostCpuCount
+                                ? `Auto (All ${hostCpuCount} core${hostCpuCount === 1 ? '' : 's'})`
+                                : 'Auto (All host cores)'
+                              : `${threads} thread${threads === 1 ? '' : 's'}`}
+                          </option>
+                        ))}
+                        {!CHD_CPU_THREAD_PRESETS.includes(value.chdNumProcessors) && (
+                          <option value={value.chdNumProcessors}>
+                            {value.chdNumProcessors} threads
+                          </option>
+                        )}
+                      </select>
+                      <p className="text-[11px] text-crt-muted leading-relaxed">
+                        Limits parallel compression workers so batch exports don&apos;t saturate your NAS or homelab CPU.
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Live chdman CLI Preview */}
+                  <div className="border border-crt-border bg-crt-surface/70 rounded p-3 space-y-1.5 font-mono text-[11px]">
+                    <div className="flex items-center justify-between gap-2 text-crt-muted text-[10px] uppercase tracking-wider">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Terminal className="h-3 w-3 shrink-0" />
+                        <span>Effective chdman Arguments</span>
+                      </span>
+                      <span className="normal-case text-[10px] text-crt-muted">
+                        Profile &amp; hunk changes automatically use a fresh cache key
+                      </span>
+                    </div>
+                    <div className="text-crt-phosphor break-all">
+                      <span className="text-crt-muted select-none">CD  </span>
+                      {cdPreviewCmd}
+                    </div>
+                    <div className="text-crt-phosphor/85 break-all">
+                      <span className="text-crt-muted select-none">DVD </span>
+                      {dvdPreviewCmd}
+                    </div>
+                  </div>
+                </div>
+              )}
             </div>
           </div>
 

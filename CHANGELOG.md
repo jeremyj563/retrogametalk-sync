@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.49.0] - 2026-11-29
+
+- Added **Advanced Compression Settings** to **Device Export → 03. Disc Images (.chd & .m3u)**:
+  - **Compression Profiles, Hunk Size & CPU Thread Limit (`discExport.ts`, `chdService.ts`, `server.ts`, `configBackup.ts`)**: Added strictly validated `chdman` compression presets (**Balanced / Default**, **Fast Universal Zlib**, **Ultra-Fast Zstd**, **Maximum LZMA**, and **Uncompressed**), CD/DVD-aligned hunk size presets (`-hs`: Auto, Small, Standard, Large), and configurable CPU thread caps (`-np`: Auto up to 32 threads) persisted in `disc_export_config_json` and JSON config backups.
+  - **Cache Key Isolation & Live CLI Preview (`chdService.ts`, `DiscExportSettingsSection.tsx`)**: Included compression profile and hunk size in the deterministic CHD LRU cache key (while preserving existing default cache hits and keeping thread count cache-neutral), exposed host CPU core counts in runtime capabilities, and added a collapsible **Advanced Compression Settings** panel with live `createcd` / `createdvd` command previews and one-click reset.
+
 ## [1.48.3] - 2026-11-29
 
 - Fixed stale mounted export devices and mounting/switching to a new device without needing to manually eject first:

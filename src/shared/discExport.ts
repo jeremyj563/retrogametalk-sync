@@ -1,10 +1,20 @@
 export type M3uLayoutMode = 'subfolder' | 'inline';
 export type ChdConversionMode = 'cd' | 'dvd';
+export type ChdCompressionPreset =
+  | 'default'
+  | 'fast_compat'
+  | 'fast_zstd'
+  | 'max'
+  | 'uncompressed';
+export type ChdHunkSizePreset = 'auto' | 'small' | 'standard' | 'large';
 
 export interface DiscExportConfig {
   chdConvertEnabled: boolean;
   chdEligibleSystems: string[];
   chdCacheMaxGb: number;
+  chdCompressionPreset: ChdCompressionPreset;
+  chdHunkSizePreset: ChdHunkSizePreset;
+  chdNumProcessors: number;
   m3uPlaylistEnabled: boolean;
   m3uLayout: M3uLayoutMode;
 }
@@ -20,6 +30,7 @@ export interface RuntimeCapabilities {
   chdmanVersion: string | null;
   unrar: boolean;
   sevenZip: boolean;
+  cpuCount?: number;
   chdCache: ChdCacheStats;
 }
 
@@ -69,6 +80,232 @@ export const DEFAULT_CHD_ELIGIBLE_SYSTEMS: readonly string[] = DISC_CAPABLE_SYST
   .map((opt) => opt.slug);
 
 export const CHD_CACHE_PRESET_GB: readonly number[] = [0, 5, 10, 20, 50];
+
+export interface ChdCompressionPresetOption {
+  id: ChdCompressionPreset;
+  label: string;
+  shortLabel: string;
+  description: string;
+  cdCodecs: string | null;
+  dvdCodecs: string | null;
+  speedLabel: string;
+  sizeLabel: string;
+  compatibilityNote?: string;
+}
+
+export const CHD_COMPRESSION_PRESET_OPTIONS: readonly ChdCompressionPresetOption[] = [
+  {
+    id: 'default',
+    label: 'Balanced (chdman Default)',
+    shortLabel: 'Balanced',
+    description:
+      'Uses chdman built-in lossless defaults (cdlz,cdzl,cdfl for CD · lzma,zlib,huff,flac for DVD). Best balance of compact size and 100% emulator compatibility.',
+    cdCodecs: null,
+    dvdCodecs: null,
+    speedLabel: 'Medium',
+    sizeLabel: 'Small',
+  },
+  {
+    id: 'fast_compat',
+    label: 'Fast (Universal Zlib)',
+    shortLabel: 'Fast Zlib',
+    description:
+      'Zlib data + FLAC audio (cdzl,cdfl for CD · zlib,huff for DVD). Roughly 2–4× faster than LZMA while staying compatible with every CHD v5 handheld core.',
+    cdCodecs: 'cdzl,cdfl',
+    dvdCodecs: 'zlib,huff',
+    speedLabel: 'Fast',
+    sizeLabel: 'Medium (~5–10% larger)',
+  },
+  {
+    id: 'fast_zstd',
+    label: 'Ultra-Fast (Zstd)',
+    shortLabel: 'Fast Zstd',
+    description:
+      'Zstandard data + FLAC audio (cdzs,cdfl for CD · zstd for DVD). Very fast compression with strong space savings.',
+    cdCodecs: 'cdzs,cdfl',
+    dvdCodecs: 'zstd',
+    speedLabel: 'Very Fast',
+    sizeLabel: 'Small',
+    compatibilityNote:
+      'Requires chdman 0.252+ and Zstd-capable emulators (DuckStation, PCSX2, Flycast, modern RetroArch). Older handheld libchdr cores may not open Zstd CHDs.',
+  },
+  {
+    id: 'max',
+    label: 'Maximum Compression (LZMA)',
+    shortLabel: 'Max LZMA',
+    description:
+      'Forces LZMA data compression (cdlz,cdfl for CD · lzma for DVD) for the smallest possible SD card footprint at the cost of slower CPU encoding.',
+    cdCodecs: 'cdlz,cdfl',
+    dvdCodecs: 'lzma',
+    speedLabel: 'Slow',
+    sizeLabel: 'Smallest',
+  },
+  {
+    id: 'uncompressed',
+    label: 'Uncompressed (Container Only)',
+    shortLabel: 'Uncompressed',
+    description:
+      'Passes -c none to wrap multi-track discs into a single .chd file almost instantaneously with minimal CPU use (full original disc size).',
+    cdCodecs: 'none',
+    dvdCodecs: 'none',
+    speedLabel: 'Instant',
+    sizeLabel: 'Full disc size',
+  },
+];
+
+export interface ChdHunkSizePresetOption {
+  id: ChdHunkSizePreset;
+  label: string;
+  shortLabel: string;
+  description: string;
+  cdBytes: number | null;
+  dvdBytes: number | null;
+}
+
+export const CHD_HUNK_SIZE_PRESET_OPTIONS: readonly ChdHunkSizePresetOption[] = [
+  {
+    id: 'auto',
+    label: 'Auto (chdman Default)',
+    shortLabel: 'Auto',
+    description: 'Lets chdman choose its native hunk size (19,584 B / 8 CD frames · 4,096 B DVD).',
+    cdBytes: null,
+    dvdBytes: null,
+  },
+  {
+    id: 'small',
+    label: 'Small (4 CD frames / 4 KB DVD)',
+    shortLabel: 'Small',
+    description: '9,792 B for CD · 4,096 B for DVD. Slightly lower RAM and faster random seeks on low-memory handhelds.',
+    cdBytes: 9792,
+    dvdBytes: 4096,
+  },
+  {
+    id: 'standard',
+    label: 'Standard (8 CD frames / 8 KB DVD)',
+    shortLabel: 'Standard',
+    description: '19,584 B for CD · 8,192 B for DVD. Balanced seek speed and compression ratio.',
+    cdBytes: 19584,
+    dvdBytes: 8192,
+  },
+  {
+    id: 'large',
+    label: 'Large (16 CD frames / 16 KB DVD)',
+    shortLabel: 'Large',
+    description: '39,168 B for CD · 16,384 B for DVD. Slightly tighter compression on sequential disc tracks.',
+    cdBytes: 39168,
+    dvdBytes: 16384,
+  },
+];
+
+export const CHD_CPU_THREAD_PRESETS: readonly number[] = [0, 1, 2, 4, 6, 8, 12, 16];
+export const MAX_CHD_NUM_PROCESSORS = 32;
+
+const VALID_CHD_COMPRESSION_PRESETS = new Set<ChdCompressionPreset>(
+  CHD_COMPRESSION_PRESET_OPTIONS.map((opt) => opt.id),
+);
+const VALID_CHD_HUNK_SIZE_PRESETS = new Set<ChdHunkSizePreset>(
+  CHD_HUNK_SIZE_PRESET_OPTIONS.map((opt) => opt.id),
+);
+
+export function normalizeChdCompressionPreset(raw: unknown): ChdCompressionPreset {
+  return typeof raw === 'string' && VALID_CHD_COMPRESSION_PRESETS.has(raw as ChdCompressionPreset)
+    ? (raw as ChdCompressionPreset)
+    : 'default';
+}
+
+export function normalizeChdHunkSizePreset(raw: unknown): ChdHunkSizePreset {
+  return typeof raw === 'string' && VALID_CHD_HUNK_SIZE_PRESETS.has(raw as ChdHunkSizePreset)
+    ? (raw as ChdHunkSizePreset)
+    : 'auto';
+}
+
+export function normalizeChdNumProcessors(raw: unknown): number {
+  if (typeof raw === 'number' && Number.isFinite(raw)) {
+    return Math.max(0, Math.min(MAX_CHD_NUM_PROCESSORS, Math.round(raw)));
+  }
+  return 0;
+}
+
+export function getChdCompressionPresetOption(
+  preset: ChdCompressionPreset | undefined,
+): ChdCompressionPresetOption {
+  const normalized = normalizeChdCompressionPreset(preset);
+  return (
+    CHD_COMPRESSION_PRESET_OPTIONS.find((opt) => opt.id === normalized) ||
+    CHD_COMPRESSION_PRESET_OPTIONS[0]
+  );
+}
+
+export function getChdHunkSizePresetOption(
+  preset: ChdHunkSizePreset | undefined,
+): ChdHunkSizePresetOption {
+  const normalized = normalizeChdHunkSizePreset(preset);
+  return (
+    CHD_HUNK_SIZE_PRESET_OPTIONS.find((opt) => opt.id === normalized) ||
+    CHD_HUNK_SIZE_PRESET_OPTIONS[0]
+  );
+}
+
+export function hasCustomChdAdvancedSettings(
+  config: Pick<DiscExportConfig, 'chdCompressionPreset' | 'chdHunkSizePreset' | 'chdNumProcessors'>,
+): boolean {
+  return (
+    normalizeChdCompressionPreset(config.chdCompressionPreset) !== 'default' ||
+    normalizeChdHunkSizePreset(config.chdHunkSizePreset) !== 'auto' ||
+    normalizeChdNumProcessors(config.chdNumProcessors) > 0
+  );
+}
+
+/**
+ * Build strictly allowlisted `chdman` CLI arguments for `createcd` / `createdvd`.
+ * Never interpolates arbitrary user text into flags; all codecs, hunk sizes, and thread counts
+ * are derived from bounded, validated presets.
+ */
+export function buildChdmanConversionArgs(params: {
+  mode: ChdConversionMode;
+  inputPath: string;
+  outputPath: string;
+  compressionPreset?: ChdCompressionPreset;
+  hunkSizePreset?: ChdHunkSizePreset;
+  numProcessors?: number;
+}): string[] {
+  const subcommand = params.mode === 'dvd' ? 'createdvd' : 'createcd';
+  const args: string[] = [subcommand, '-i', params.inputPath, '-o', params.outputPath, '--force'];
+
+  const presetOpt = getChdCompressionPresetOption(params.compressionPreset);
+  const codecs = params.mode === 'dvd' ? presetOpt.dvdCodecs : presetOpt.cdCodecs;
+  if (codecs) {
+    args.push('-c', codecs);
+  }
+
+  const hunkOpt = getChdHunkSizePresetOption(params.hunkSizePreset);
+  const hunkBytes = params.mode === 'dvd' ? hunkOpt.dvdBytes : hunkOpt.cdBytes;
+  if (hunkBytes !== null) {
+    args.push('-hs', String(hunkBytes));
+  }
+
+  const threads = normalizeChdNumProcessors(params.numProcessors);
+  if (threads > 0) {
+    args.push('-np', String(threads));
+  }
+
+  return args;
+}
+
+export function formatChdmanCommandPreview(
+  config: Pick<DiscExportConfig, 'chdCompressionPreset' | 'chdHunkSizePreset' | 'chdNumProcessors'>,
+  mode: ChdConversionMode,
+): string {
+  const args = buildChdmanConversionArgs({
+    mode,
+    inputPath: mode === 'dvd' ? 'game.iso' : 'game.cue',
+    outputPath: 'game.chd',
+    compressionPreset: config.chdCompressionPreset,
+    hunkSizePreset: config.chdHunkSizePreset,
+    numProcessors: config.chdNumProcessors,
+  });
+  return `chdman ${args.join(' ')}`;
+}
 
 /**
  * Threshold above which a raw `.iso` is assumed to be a DVD image (`chdman createdvd`)
@@ -131,6 +368,9 @@ export function createDefaultDiscExportConfig(): DiscExportConfig {
     chdConvertEnabled: false,
     chdEligibleSystems: [...DEFAULT_CHD_ELIGIBLE_SYSTEMS],
     chdCacheMaxGb: 0,
+    chdCompressionPreset: 'default',
+    chdHunkSizePreset: 'auto',
+    chdNumProcessors: 0,
     m3uPlaylistEnabled: false,
     m3uLayout: 'subfolder',
   };
@@ -152,6 +392,10 @@ export function normalizeDiscExportConfig(raw: unknown): DiscExportConfig {
     chdCacheMaxGb = Math.max(0, Math.min(500, Math.round(obj.chdCacheMaxGb)));
   }
 
+  const chdCompressionPreset = normalizeChdCompressionPreset(obj.chdCompressionPreset);
+  const chdHunkSizePreset = normalizeChdHunkSizePreset(obj.chdHunkSizePreset);
+  const chdNumProcessors = normalizeChdNumProcessors(obj.chdNumProcessors);
+
   let chdEligibleSystems = [...DEFAULT_CHD_ELIGIBLE_SYSTEMS];
   if (Array.isArray(obj.chdEligibleSystems)) {
     const cleaned: string[] = [];
@@ -169,6 +413,9 @@ export function normalizeDiscExportConfig(raw: unknown): DiscExportConfig {
     chdConvertEnabled,
     chdEligibleSystems,
     chdCacheMaxGb,
+    chdCompressionPreset,
+    chdHunkSizePreset,
+    chdNumProcessors,
     m3uPlaylistEnabled,
     m3uLayout,
   };
@@ -180,6 +427,9 @@ export function canonicalDiscExportConfigJson(raw: unknown): string {
     chdConvertEnabled: normalized.chdConvertEnabled,
     chdEligibleSystems: [...normalized.chdEligibleSystems].sort(),
     chdCacheMaxGb: normalized.chdCacheMaxGb,
+    chdCompressionPreset: normalized.chdCompressionPreset,
+    chdHunkSizePreset: normalized.chdHunkSizePreset,
+    chdNumProcessors: normalized.chdNumProcessors,
     m3uPlaylistEnabled: normalized.m3uPlaylistEnabled,
     m3uLayout: normalized.m3uLayout,
   });

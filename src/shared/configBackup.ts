@@ -802,8 +802,14 @@ export function parseAndValidateConfigBackup(
     if (s.deviceExport.discExportConfig !== undefined) {
       const curDisc = normalizeDiscExportConfig(currentConfig.discExportConfig);
       const nextDisc = normalizeDiscExportConfig(s.deviceExport.discExportConfig);
-      const describeDisc = (d: DiscExportConfig) =>
-        `CHD ${d.chdConvertEnabled ? 'On' : 'Off'} · M3U ${d.m3uPlaylistEnabled ? d.m3uLayout : 'Off'}`;
+      const describeDisc = (d: DiscExportConfig) => {
+        const chdDetail = d.chdConvertEnabled
+          ? d.chdCompressionPreset !== 'default' || d.chdHunkSizePreset !== 'auto' || d.chdNumProcessors > 0
+            ? `On (${d.chdCompressionPreset}${d.chdHunkSizePreset !== 'auto' ? `/${d.chdHunkSizePreset}` : ''}${d.chdNumProcessors > 0 ? `/${d.chdNumProcessors}t` : ''})`
+            : 'On'
+          : 'Off';
+        return `CHD ${chdDetail} · M3U ${d.m3uPlaylistEnabled ? d.m3uLayout : 'Off'}`;
+      };
       maybeApply({
         field: 'discExportConfig',
         section: 'Device Export',
