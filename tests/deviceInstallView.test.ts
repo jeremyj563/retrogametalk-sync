@@ -6,6 +6,7 @@ import {
   type ExportQueueRow,
 } from '../src/hooks/useBulkStorageInstaller.ts';
 import { formatInstallSelectedTooltip } from '../src/shared/catalogSelection.ts';
+import { createDefaultDiscExportConfig } from '../src/shared/discExport.ts';
 import {
   DEFAULT_ROM_TYPE_SUBFOLDERS,
   type StorageFolderMappingConfig,
@@ -864,6 +865,95 @@ test('groupInstallRowsByGame flags duplicate destination filenames among selecte
     distinctGames[0].selectedOptions.some((o) => o.hasDuplicateDestination),
     false,
   );
+});
+
+test('groupInstallRowsByGame previews CHD-eligible disc_set targets as flat .chd files and flags legacy disc folders for replacement', () => {
+  const flatSegaCdConfig: StorageFolderMappingConfig = {
+    typeSubfoldersEnabled: false,
+    globalTypeSubfolders: { ...DEFAULT_ROM_TYPE_SUBFOLDERS },
+    systemFolders: { sega_cd_isos: 'roms/sega-cd' },
+    systemTypeOverrides: {},
+  };
+
+  const discTarget = makeTarget({
+    id: 'disc-1',
+    kind: 'disc_set',
+    displayName: 'Sonic MegaMix (USA) (Unl).cue',
+    suggestedFilename: 'Sonic MegaMix (USA) [Hack]',
+    suggestedArchiveName: 'Sonic MegaMix (USA) [Hack].zip',
+    primaryEntry: 'Sonic MegaMix (USA) (Unl)/Sonic MegaMix (USA) (Unl).cue',
+    entryPaths: [
+      'Sonic MegaMix (USA) (Unl)/Sonic MegaMix (USA) (Unl).cue',
+      'Sonic MegaMix (USA) (Unl)/Sonic MegaMix (USA) (Unl).bin',
+    ],
+    extension: '.cue',
+    sizeBytes: 16_200_000,
+    detectedVersion: null,
+    roleBadge: 'Hack',
+  });
+
+  const segaRow = makeRow({
+    rowKey: '99-901',
+    itemId: 99,
+    fileId: 901,
+    title: 'Sonic MegaMix',
+    systemName: 'sega_cd_isos',
+    releaseTags: ['Hack'],
+    sourceFilename: 'Sonic MegaMix (USA) (Unl).7z',
+    fileRole: 'Hack',
+    targets: [discTarget],
+    selectedTargetIds: ['disc-1'],
+    recommendedTargetIds: ['disc-1'],
+    outputNamesByTargetId: { 'disc-1': 'Sonic MegaMix (USA) [Hack]' },
+  });
+
+  const existingFolderScan: SdScanFolderResult = {
+    exactNames: new Set(),
+    exactNamesLower: new Map(),
+    entries: [],
+  };
+  registerWrittenEntryInScan(existingFolderScan, 'Sonic MegaMix (USA) [Hack]', 'directory');
+
+  const chdEnabledGames = groupInstallRowsByGame({
+    rows: [segaRow],
+    storageConfig: flatSegaCdConfig,
+    filterContext: {},
+    folderScans: { 'roms/sega-cd': existingFolderScan },
+    deviceName: 'NSL_512GB',
+    discExportConfig: { ...createDefaultDiscExportConfig(), chdConvertEnabled: true },
+    chdmanAvailable: true,
+  });
+
+  const chdOpt = chdEnabledGames[0].selectedOptions[0];
+  assert.equal(chdOpt.willConvertToChd, true);
+  assert.equal(chdOpt.isDiscSetFolder, false);
+  assert.equal(chdOpt.effectiveOutputName, 'Sonic MegaMix (USA) [Hack].chd');
+  assert.equal(
+    chdOpt.fullDestinationPath,
+    'NSL_512GB/roms/sega-cd/Sonic MegaMix (USA) [Hack].chd',
+  );
+  assert.equal(chdOpt.deviceStatus, 'upgrade');
+  assert.equal(chdOpt.replacesEntryName, 'Sonic MegaMix (USA) [Hack]');
+
+  // When CHD is disabled, disc_set falls back to per-game folder preview
+  const rawDiscGames = groupInstallRowsByGame({
+    rows: [segaRow],
+    storageConfig: flatSegaCdConfig,
+    filterContext: {},
+    folderScans: { 'roms/sega-cd': existingFolderScan },
+    deviceName: 'NSL_512GB',
+    discExportConfig: { ...createDefaultDiscExportConfig(), chdConvertEnabled: false },
+    chdmanAvailable: true,
+  });
+
+  const rawOpt = rawDiscGames[0].selectedOptions[0];
+  assert.equal(rawOpt.willConvertToChd, false);
+  assert.equal(rawOpt.isDiscSetFolder, true);
+  assert.equal(
+    rawOpt.fullDestinationPath,
+    'NSL_512GB/roms/sega-cd/Sonic MegaMix (USA) [Hack]/',
+  );
+  assert.equal(rawOpt.deviceStatus, 'installed');
 });
 
 

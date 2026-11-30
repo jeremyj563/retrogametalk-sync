@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.51.2] - 2026-11-29
+
+- Fixed Sega CD (`sega_cd_isos`) and other optical disc consoles placing converted `.chd` files inside per-game subfolders (e.g., `roms/sega-cd/Sonic MegaMix (USA) [Hack]/Sonic MegaMix (USA) [Hack].chd`) when prior `.cue`/`.bin` game directories existed on the device:
+  - **Auto-Configure Subfolder Guard (`storageAutoConfig.ts`)**: Hardened `classifyRomTypeSubfolderName` so inner bracketed/parenthetical ROM release tags (`(USA)`, `[Hack]`, `[T-En]`, `[Homebrew]`, `(Beta)`, `(Demo)`, `[Undub]`, etc.) on extracted game directories are never misclassified as ROM-type category subfolders during device scanning.
+  - **CHD-Aware Review Modal Previews (`deviceInstallView.ts`, `SdCardExportModal.tsx`, `useBulkStorageInstaller.ts`)**: Updated Review & Install path previews and on-card upgrade matching to display CHD-eligible `disc_set` targets as flat `.chd` files (instead of trailing-slash folders) and flag superseded legacy `.cue`/`.bin` game folders for automatic replacement.
+
 ## [1.51.1] - 2026-11-29
 
 - Fixed Sega CD (`sega_cd_isos`), Sega Saturn (`sega_saturn_isos`), and other optical disc consoles with plural or underscore RGT slugs skipping `.chd` conversion during device export:

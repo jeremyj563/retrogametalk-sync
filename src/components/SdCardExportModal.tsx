@@ -51,6 +51,7 @@ type BatchFilterTab = 'all' | 'versions' | 'installed';
 
 export function SdCardExportModal({
   installer,
+  config,
   onEditFolderMappings,
 }: SdCardExportModalProps) {
   const {
@@ -121,8 +122,18 @@ export function SdCardExportModal({
       filterContext: job.filterContext,
       folderScans,
       deviceName,
+      discExportConfig: config.discExportConfig,
+      chdmanAvailable: installer.chdmanAvailable,
     });
-  }, [job, rows, storageConfig, folderScans, deviceName]);
+  }, [
+    job,
+    rows,
+    storageConfig,
+    folderScans,
+    deviceName,
+    config.discExportConfig,
+    installer.chdmanAvailable,
+  ]);
 
   const destinationSummary = useMemo(() => summarizeDestinationFolders(games), [games]);
 
@@ -415,9 +426,9 @@ export function SdCardExportModal({
             <div className="min-w-0 font-mono text-xs truncate" title={opt.fullDestinationPath}>
               <span className="text-crt-muted">{folderPrefix}</span>
               <span className="text-crt-text font-medium">
-                {opt.target.kind === 'disc_set'
-                  ? `${opt.outputName.replace(/\.zip$/i, '')}/`
-                  : opt.outputName}
+                {opt.isDiscSetFolder
+                  ? `${opt.effectiveOutputName.replace(/\.zip$/i, '')}/`
+                  : opt.effectiveOutputName}
               </span>
             </div>
             {!isBusy && !isFinished && (
@@ -954,9 +965,9 @@ export function SdCardExportModal({
                                       {formatDevicePath(deviceName, primaryOpt.targetFolder)}
                                     </span>
                                     <span className="text-crt-text">
-                                      {primaryOpt.target.kind === 'disc_set'
-                                        ? `${primaryOpt.outputName.replace(/\.zip$/i, '')}/`
-                                        : primaryOpt.outputName}
+                                      {primaryOpt.isDiscSetFolder
+                                        ? `${primaryOpt.effectiveOutputName.replace(/\.zip$/i, '')}/`
+                                        : primaryOpt.effectiveOutputName}
                                     </span>
                                   </>
                                 ) : null}

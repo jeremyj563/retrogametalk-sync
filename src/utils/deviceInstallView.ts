@@ -17,7 +17,16 @@ import {
   type StorageFolderMappingConfig,
 } from '../shared/storageFolderMappings';
 import { findItemInstallForDevice } from '../shared/deviceProfiles';
-import type { PlayableExportTarget, ReleaseDeviceInstallRecord } from '../types';
+import {
+  isDiscTargetEligibleForChd,
+  normalizeDiscExportConfig,
+  replaceExtensionWithChd,
+} from '../shared/discExport';
+import type {
+  DiscExportConfig,
+  PlayableExportTarget,
+  ReleaseDeviceInstallRecord,
+} from '../types';
 import { formatBytes } from './format';
 import { findUpgradeCandidateOnCard, type SdScanFolderResult } from './sdCardFs';
 
@@ -32,6 +41,9 @@ export interface GroupedInstallOption {
   fileRole: string | null;
   target: PlayableExportTarget;
   outputName: string;
+  effectiveOutputName: string;
+  willConvertToChd: boolean;
+  isDiscSetFolder: boolean;
   targetFolder: string;
   fullDestinationPath: string;
   categoryLabel: string;
@@ -197,8 +209,19 @@ export function groupInstallRowsByGame(params: {
   filterContext: SmartRomFilterContext;
   folderScans: Record<string, SdScanFolderResult>;
   deviceName: string | null;
+  discExportConfig?: DiscExportConfig | null;
+  chdmanAvailable?: boolean;
 }): GroupedInstallGame[] {
-  const { rows, storageConfig, filterContext, folderScans, deviceName } = params;
+  const {
+    rows,
+    storageConfig,
+    filterContext,
+    folderScans,
+    deviceName,
+    discExportConfig,
+    chdmanAvailable = false,
+  } = params;
+  const normalizedDiscCfg = discExportConfig ? normalizeDiscExportConfig(discExportConfig) : null;
 
   const orderedItemIds: number[] = [];
   const rowsByItem = new Map<number, ExportQueueRow[]>();
@@ -224,8 +247,15 @@ export function groupInstallRowsByGame(params: {
       for (const target of row.targets) {
         const meta = resolveRowTargetCategoryAndFolder(row, target, storageConfig, filterContext);
         const outputName = row.outputNamesByTargetId[target.id] ?? target.suggestedFilename;
+        const willConvertToChd = normalizedDiscCfg
+          ? isDiscTargetEligibleForChd(row.systemName, target, normalizedDiscCfg, chdmanAvailable)
+          : false;
+        const isDiscSetFolder = target.kind === 'disc_set' && !willConvertToChd;
+        const effectiveOutputName = willConvertToChd
+          ? replaceExtensionWithChd(outputName)
+          : outputName;
         const scan = folderScans[meta.folder];
-        const cardCheck = findUpgradeCandidateOnCard(outputName, scan);
+        const cardCheck = findUpgradeCandidateOnCard(effectiveOutputName, scan);
         const version = parseOptionBestVersion(row, target);
         const discNumber = extractDiscNumber(`${target.displayName} ${row.sourceFilename}`);
         const deviceStatus: OptionDeviceStatus = cardCheck.exactMatch
@@ -244,12 +274,15 @@ export function groupInstallRowsByGame(params: {
           fileRole: row.fileRole && row.fileRole !== 'ROM' ? row.fileRole : null,
           target,
           outputName,
+          effectiveOutputName,
+          willConvertToChd,
+          isDiscSetFolder,
           targetFolder: meta.folder,
           fullDestinationPath: formatDevicePath(
             deviceName,
             meta.folder,
-            outputName,
-            target.kind === 'disc_set',
+            effectiveOutputName,
+            isDiscSetFolder,
           ),
           categoryLabel: getStorageRomCategoryShortLabel(meta.category),
           versionLabel: target.detectedVersion || version.rawLabel,
@@ -322,7 +355,9 @@ export function groupInstallRowsByGame(params: {
   const destinationCounts = new Map<string, number>();
   const getDestinationKey = (opt: GroupedInstallOption): string | null => {
     const cleanName = (
-      opt.target.kind === 'disc_set' ? opt.outputName.replace(/\.zip$/i, '') : opt.outputName
+      opt.isDiscSetFolder
+        ? opt.effectiveOutputName.replace(/\.zip$/i, '')
+        : opt.effectiveOutputName
     )
       .trim()
       .toLowerCase();

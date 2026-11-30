@@ -823,20 +823,48 @@ export function applySubfolderNameConvention(
 }
 
 /**
+ * Matches standard ROM release metadata tags in parentheses/brackets (regions, disc numbers,
+ * revisions, versions, dump flags, or role badges) so game directories like
+ * "Sonic MegaMix (USA) [Hack]" or "Hack (USA)" are never misclassified as ROM-type subfolders.
+ */
+const ROM_RELEASE_TAG_RE =
+  /\((?:usa|u|us|eur|europe|e|eu|jpn|japan|j|jp|world|w|unl|unlicensed|proto|prototype|beta|demo|sample|rev\s*[a-z0-9.]+|v\d+(?:\.\d+)*|disc\s*\d+|disk\s*\d+|cd\s*\d+|track\s*\d+|side\s*[a-z0-9]+|(?:usa|europe|japan|world)(?:\s*,\s*(?:usa|europe|japan|world))+|en(?:,[a-z]{2})+)\)|\[(?:hack(?:\s+[^]]*)?|homebrew(?:\s+[^]]*)?|t-?en(?:\s+[^]]*)?|trans(?:lation)?(?:\s+[^]]*)?|undub(?:\s+[^]]*)?|port(?:\s+[^]]*)?|unl|unlicensed|bootleg|proto|demo|beta|msu-?1|v\d+(?:\.\d+)*|b\d*|!|h\d*|f\d*|o\d*|p\d*|t[+-][^]]*)\]/i;
+
+/**
  * Classifies an immediate child directory name inside a console folder as a known
  * StorageRomCategoryKey (e.g., "ROM Hacks" -> "hack", "!trans" -> "translations").
+ * Intentionally avoids extracting inner bracketed/parenthetical tags from multi-word names
+ * so extracted disc game folders like "Sonic MegaMix (USA) [Hack]" are never mistaken for
+ * ROM-type category subfolders.
  */
 export function classifyRomTypeSubfolderName(folderName: string): StorageRomCategoryKey | null {
-  const tokens = extractFolderCandidateTokens(folderName);
+  const candidates = new Set<string>();
+  const addCandidate = (raw: string) => {
+    const tok = normalizeFolderToken(raw);
+    if (tok) candidates.add(tok);
+  };
+
+  // 1. Direct normalized folder name (handles "ROM Hacks", "!hacks", "[Translations]", "01 - Hacks")
+  addCandidate(folderName);
+
+  // 2. Core after stripping sorting prefixes/wrappers (handles "z_hacks", "00 - Hacks", "! (Homebrew)")
   const { core } = splitSubfolderAffix(folderName);
   if (core && core !== folderName) {
-    for (const coreTok of extractFolderCandidateTokens(core)) {
-      if (!tokens.includes(coreTok)) {
-        tokens.push(coreTok);
-      }
+    addCandidate(core);
+  }
+
+  // 3. Outer text with trailing qualifier parens/brackets stripped (handles "Translations (EN)",
+  //    "Hacks (Sega CD)", "[01] Translations (EN)"), guarded against ROM release metadata tags.
+  if (!ROM_RELEASE_TAG_RE.test(folderName)) {
+    const outerFromRaw = folderName.replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').trim();
+    if (outerFromRaw) addCandidate(outerFromRaw);
+    if (core && core !== folderName) {
+      const outerFromCore = core.replace(/\([^)]*\)|\[[^\]]*\]/g, ' ').trim();
+      if (outerFromCore) addCandidate(outerFromCore);
     }
   }
-  for (const token of tokens) {
+
+  for (const token of candidates) {
     const direct = SUBFOLDER_TOKEN_TO_CATEGORY.get(token);
     if (direct) return direct;
   }

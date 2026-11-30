@@ -4532,6 +4532,7 @@ export function useBulkStorageInstaller({
     autoConfigChosenPaths,
     autoConfigIncludeSubfolders,
     effectiveStorageFolderConfig,
+    chdmanAvailable: Boolean(capabilities?.chdman),
     rescanAutoConfigure: () => {
       if (sdRootHandleRef.current) {
         return runDeviceAutoConfigure(sdRootHandleRef.current, mountSeqRef.current);

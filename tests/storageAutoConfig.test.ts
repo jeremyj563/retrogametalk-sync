@@ -580,3 +580,59 @@ test('inferDeviceConventions extracts dominant sorting prefixes/wrappers while e
   assert.equal(seqRes.conventions.inferredSubfolderSuffix, '');
 });
 
+test('never misclassifies extracted disc game folders with ROM release tags as ROM-type subfolders', () => {
+  // Game folders containing bracketed/parenthetical release tags must NEVER match category subfolders
+  assert.equal(classifyRomTypeSubfolderName('Sonic MegaMix (USA) [Hack]'), null);
+  assert.equal(classifyRomTypeSubfolderName('Sonic MegaMix (USA) (Unl)'), null);
+  assert.equal(classifyRomTypeSubfolderName('Policenauts (Japan) [T-En]'), null);
+  assert.equal(classifyRomTypeSubfolderName('Policenauts (Japan) [T-En] (Disc 1)'), null);
+  assert.equal(classifyRomTypeSubfolderName('Snatcher (USA) (Beta)'), null);
+  assert.equal(classifyRomTypeSubfolderName('Keio Flying Squadron (USA) (Demo)'), null);
+  assert.equal(classifyRomTypeSubfolderName('Lunar - Eternal Blue (USA) [Undub]'), null);
+  assert.equal(classifyRomTypeSubfolderName('Pier Solar (World) [Homebrew]'), null);
+  assert.equal(classifyRomTypeSubfolderName('Doom (USA) [Port]'), null);
+  assert.equal(classifyRomTypeSubfolderName('Hack (USA)'), null);
+  assert.equal(classifyRomTypeSubfolderName('Demo (Japan) (Disc 1)'), null);
+  assert.equal(classifyRomTypeSubfolderName('Random Misc Folder (Hack)'), null);
+
+  // Legitimate ROM-type subfolders with descriptive qualifiers or wrappers still classify cleanly
+  assert.equal(classifyRomTypeSubfolderName('Translations (EN)'), 'translations');
+  assert.equal(classifyRomTypeSubfolderName('Hacks (Sega CD)'), 'hack');
+  assert.equal(classifyRomTypeSubfolderName('[01] Translations (EN)'), 'translations');
+  assert.equal(classifyRomTypeSubfolderName('[Hacks]'), 'hack');
+  assert.equal(classifyRomTypeSubfolderName('!hacks'), 'hack');
+
+  // End-to-end auto-config scan: prior .cue/.bin game directories inside roms/sega-cd/ must NOT
+  // hijack sega_cd_isos hack/translation routing when exporting .chd images
+  const segaCdTree: ScannedDirNode[] = [
+    node('', { name: 'NSL_512GB', childDirs: ['roms'] }),
+    node('roms', { childDirs: ['sega-cd', 'psx'] }),
+    node('roms/sega-cd', {
+      childDirs: ['Sonic MegaMix (USA) [Hack]', 'Policenauts (Japan) [T-En]'],
+      sampleExtensions: ['chd'],
+      fileCount: 2,
+    }),
+    node('roms/sega-cd/Sonic MegaMix (USA) [Hack]', {
+      sampleExtensions: ['bin', 'cue'],
+      fileCount: 2,
+    }),
+    node('roms/sega-cd/Policenauts (Japan) [T-En]', {
+      sampleExtensions: ['bin', 'cue'],
+      fileCount: 2,
+    }),
+    node('roms/psx', { sampleExtensions: ['chd'], fileCount: 10 }),
+  ];
+
+  const scan = discoverStorageFolderMappings(segaCdTree, {
+    rootLabel: 'NSL_512GB',
+    preferredSlugs: ['sega_cd_isos', 'psx-iso'],
+  });
+  const segaCd = scan.matches.find((m) => m.canonicalSlug === 'sega_cd_isos');
+  assert.ok(segaCd);
+  assert.equal(segaCd.recommendedPath, 'roms/sega-cd');
+  assert.deepEqual(segaCd.detectedTypeSubfolders, {});
+  assert.equal(scan.conventions.hasInferredTypeSubfolders, false);
+  assert.deepEqual(scan.conventions.inferredTypeSubfolders, {});
+});
+
+
