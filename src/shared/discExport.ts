@@ -494,13 +494,14 @@ export function resolveChdConversionMode(
   return 'cd';
 }
 
+const CHD_REPLACEABLE_EXT_RE =
+  /\.(?:cue|gdi|toc|iso|bin|img|mdf|mds|ccd|nrg|cdi|pbp|cso|ciso|dax|jso|rvz|gcz|wia|wbfs|ecm|zip|7z|rar|tar\.(?:gz|bz2|xz)|gz|xz|bz2|chd)$/i;
+
 export function replaceExtensionWithChd(filename: string): string {
   const trimmed = String(filename || '').trim();
   if (!trimmed) return 'disc.chd';
   if (/\.chd$/i.test(trimmed)) return trimmed;
-  const dotIdx = trimmed.lastIndexOf('.');
-  if (dotIdx > 0 && trimmed.length - dotIdx <= 6) {
-    return `${trimmed.slice(0, dotIdx)}.chd`;
-  }
-  return `${trimmed}.chd`;
+  const stripped = trimmed.replace(CHD_REPLACEABLE_EXT_RE, '');
+  return `${stripped || 'disc'}.chd`;
 }
+

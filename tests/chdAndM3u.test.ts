@@ -38,6 +38,7 @@ import {
   parseAndValidateConfigBackup,
 } from '../src/shared/configBackup.ts';
 import { createDefaultStorageFolderConfig } from '../src/shared/storageFolderMappings.ts';
+import { sanitizeFat32Filename } from '../src/shared/romNaming.ts';
 import { resolveItemDeviceInstallState } from '../src/utils/deviceInstallView.ts';
 import {
   computeRowTransferProgress,
@@ -884,3 +885,65 @@ test('computeRowTransferProgress uses compressed .chd size instead of original u
   assert.equal(onlyDisc2.totalBytes, 300_000_000);
   assert.equal(onlyDisc2.percent, 50);
 });
+
+test('replaceExtensionWithChd preserves version dots inside brackets, parens, and bare version suffixes', () => {
+  // Exact regression case: disc_set suggestedFilename has no extension and ends in [Homebrew v0.6]
+  assert.equal(
+    replaceExtensionWithChd('Sonic The Hedgehog XA (Japan) [Homebrew v0.6]'),
+    'Sonic The Hedgehog XA (Japan) [Homebrew v0.6].chd',
+  );
+  assert.equal(
+    replaceExtensionWithChd('Game (USA) [v1.04]'),
+    'Game (USA) [v1.04].chd',
+  );
+  assert.equal(
+    replaceExtensionWithChd('Game (USA) (Rev 1.1)'),
+    'Game (USA) (Rev 1.1).chd',
+  );
+  assert.equal(
+    replaceExtensionWithChd('Sonic XA v0.6'),
+    'Sonic XA v0.6.chd',
+  );
+  assert.equal(
+    replaceExtensionWithChd('Sonic XA v0.6b'),
+    'Sonic XA v0.6b.chd',
+  );
+  // Real disc / archive extensions are still cleanly replaced with .chd
+  assert.equal(
+    replaceExtensionWithChd('Sonic The Hedgehog XA (Japan) [Homebrew v0.6].cue'),
+    'Sonic The Hedgehog XA (Japan) [Homebrew v0.6].chd',
+  );
+  assert.equal(
+    replaceExtensionWithChd('Game [v1.2].7z'),
+    'Game [v1.2].chd',
+  );
+  assert.equal(
+    replaceExtensionWithChd('Mr. Driller (USA).iso'),
+    'Mr. Driller (USA).chd',
+  );
+  assert.equal(
+    replaceExtensionWithChd('Sonic The Hedgehog XA (Japan) [Homebrew v0.6].chd'),
+    'Sonic The Hedgehog XA (Japan) [Homebrew v0.6].chd',
+  );
+});
+
+test('extractDiscSequenceInfo and sanitizeFat32Filename preserve bracketed and numeric version suffixes', () => {
+  const discInfo = extractDiscSequenceInfo('Policenauts (Japan) (Disc 1) [T-En v1.0]');
+  assert.ok(discInfo);
+  assert.equal(discInfo.discNumber, 1);
+  assert.equal(discInfo.baseTitle, 'Policenauts (Japan) [T-En v1.0]');
+
+  assert.equal(
+    sanitizeFat32Filename('Sonic XA v0.6', 0, true),
+    'Sonic XA v0.6',
+  );
+  assert.equal(
+    sanitizeFat32Filename('Sonic The Hedgehog XA (Japan) [Homebrew v0.6].chd', 0, true),
+    'Sonic The Hedgehog XA (Japan) [Homebrew v0.6].chd',
+  );
+  assert.equal(
+    sanitizeFat32Filename('Sonic The Hedgehog XA (Japan) [Homebrew v0.6].chd', 36, true),
+    'Sonic The Hedgehog XA (Japan) [H.chd',
+  );
+});
+

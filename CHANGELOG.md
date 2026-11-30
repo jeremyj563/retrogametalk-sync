@@ -4,6 +4,11 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.50.1] - 2026-11-29
+
+- Fixed exported `.chd` filenames losing the end of bracketed version tags (e.g., `[Homebrew v0.6]` being truncated to `[Homebrew v0.chd`):
+  - **Known-Extension Replacement (`discExport.ts`, `multiDiscPlaylist.ts`, `romNaming.ts`, `useBulkStorageInstaller.ts`)**: Updated `replaceExtensionWithChd` to strip only genuine disc/archive extensions instead of slicing at the last dot within 6 characters, hardened `stripFileExtension` and `sanitizeFat32Filename` against version dots inside brackets or bare numeric suffixes (`.6`, `.0]`, `.04]`), and ensured `.chd` extension normalization runs before FAT32 max-length sanitization.
+
 ## [1.50.0] - 2026-11-29
 
 - Upgraded **Multi-Device Game Update Tracking** so updating one export device never hides pending updates still needed on other devices:

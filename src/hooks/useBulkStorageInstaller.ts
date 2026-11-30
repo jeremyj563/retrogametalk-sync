@@ -361,11 +361,18 @@ function buildMultiDiscBatchPlan(params: {
         params.chdmanAvailable,
       );
       const rawDesiredName = (row.outputNamesByTargetId[targetId] || target.suggestedFilename).trim();
-      const baseName = sanitizeFat32
-        ? sanitizeFat32Filename(rawDesiredName, maxFilenameLen, target.kind !== 'disc_set' || willConvertToChd)
+      const desiredWithFinalExt = willConvertToChd
+        ? replaceExtensionWithChd(rawDesiredName)
         : rawDesiredName;
+      const baseName = sanitizeFat32
+        ? sanitizeFat32Filename(
+            desiredWithFinalExt,
+            maxFilenameLen,
+            target.kind !== 'disc_set' || willConvertToChd,
+          )
+        : desiredWithFinalExt;
 
-      let outputFilename = willConvertToChd ? replaceExtensionWithChd(baseName) : baseName;
+      let outputFilename = baseName;
       let isDiscSetFolder = false;
       let discSetFolderName: string | undefined;
 
@@ -2563,14 +2570,16 @@ export function useBulkStorageInstaller({
         );
 
         const rawDesiredName = (row.outputNamesByTargetId[targetId] || target.suggestedFilename).trim();
-        const baseFinalName = sanitizeFat32
+        const desiredWithFinalExt = willConvertToChd
+          ? replaceExtensionWithChd(rawDesiredName)
+          : rawDesiredName;
+        const finalName = sanitizeFat32
           ? sanitizeFat32Filename(
-              rawDesiredName,
+              desiredWithFinalExt,
               maxFilenameLen,
               target.kind !== 'disc_set' || willConvertToChd,
             )
-          : rawDesiredName;
-        const finalName = willConvertToChd ? replaceExtensionWithChd(baseFinalName) : baseFinalName;
+          : desiredWithFinalExt;
         const leafWrittenName =
           target.kind === 'disc_set' && !willConvertToChd
             ? finalName.replace(/\.zip$/i, '')

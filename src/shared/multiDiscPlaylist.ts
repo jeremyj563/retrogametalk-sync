@@ -68,11 +68,8 @@ function stripFileExtension(name: string): string {
   if (!trimmed) return '';
   const withoutTar = trimmed.replace(/\.(tar\.(?:gz|bz2|xz))$/i, '');
   if (withoutTar !== trimmed) return withoutTar;
-  const lastDot = trimmed.lastIndexOf('.');
-  if (lastDot > 0 && trimmed.length - lastDot <= 6) {
-    return trimmed.slice(0, lastDot);
-  }
-  return trimmed;
+  const match = trimmed.match(/^(.+)\.(?=[^.]*[a-z])[a-z0-9]{1,6}$/i);
+  return match ? match[1] : trimmed;
 }
 
 /**

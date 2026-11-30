@@ -948,7 +948,7 @@ function cleanTitleBase(rawTitle: string): string {
 }
 
 export function sanitizeFat32Filename(raw: string, maxLen = 0, hasExtension = true): string {
-  const extMatch = hasExtension ? raw.match(/^(.*)(\.[a-z0-9]{1,8})$/i) : null;
+  const extMatch = hasExtension ? raw.match(/^(.+)(\.(?=[^.]*[a-z])[a-z0-9]{1,8})$/i) : null;
   const hasExt = Boolean(extMatch);
   let base = extMatch ? extMatch[1] : raw;
   const ext = extMatch ? extMatch[2] : '';
