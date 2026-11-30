@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.48.3] - 2026-11-29
+
+- Fixed stale mounted export devices and mounting/switching to a new device without needing to manually eject first:
+  - **Live Filesystem Handle Verification (`sdCardFs.ts`, `useBulkStorageInstaller.ts`, `DevicesFleetDrawer.tsx`)**: Added an O(1) directory accessibility probe (`verifyDirectoryHandleAccessible`) run during boot auto-reconnect, manual reconnect, root auto-configure scans, window focus/visibility return, and opening the Storage Devices drawer so physically unplugged or stale handles cleanly transition back to Standby instead of falsely appearing Mounted.
+  - **Clean Device Switch & Registration Lifecycle (`useBulkStorageInstaller.ts`, `IdentifyDeviceModal.tsx`, `deviceProfiles.ts`)**: Detached previous live or stale device state with mount/fetch sequence guards before registering or linking a newly picked device, prevented stale `GET /api/devices` responses or aborted auto-configure scans from clobbering newly added devices, surfaced registration errors inside `IdentifyDeviceModal` instead of silently closing on failure, and prevented unmarked new cards at reused mount points or generic folder names (`ROMS`, `SDCARD`) from silently hijacking or defaulting to an existing device profile.
+
 ## [1.48.2] - 2026-11-29
 
 - Fixed Catalog filter dropdown counts showing unfiltered global catalog totals instead of reflecting the currently selected filters:

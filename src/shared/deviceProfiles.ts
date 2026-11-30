@@ -350,6 +350,59 @@ export function resolveSuggestedDeviceIdentity(input: {
 }
 
 /**
+ * Determines whether a newly picked directory handle that lacks `.rgt-device.json`
+ * may be auto-matched to an existing saved profile via Chromium's `isSameEntry()`.
+ *
+ * Only returns true when the matched profile still exists, is active (not archived),
+ * and was NEVER successfully stamped with `.rgt-device.json` (e.g. read-only cards).
+ * If a profile WAS previously stamped, an unmarked card at the same OS mount path
+ * (e.g. `E:\`, `/Volumes/SDCARD`, `/Volumes/NO NAME`) is almost certainly a different
+ * physical card and must go through IdentifyDeviceModal instead of hijacking the old profile.
+ */
+export function shouldAutoMatchStoredHandleWithoutMarker(
+  matchedProfile: Pick<StorageDeviceProfile, 'id' | 'isArchived' | 'markerVerifiedAt'> | null | undefined,
+): boolean {
+  if (!matchedProfile) return false;
+  if (matchedProfile.isArchived) return false;
+  if (matchedProfile.markerVerifiedAt) return false;
+  return true;
+}
+
+/**
+ * Chooses the initial tab (`'new'` vs `'link'`) and preselected link target for
+ * IdentifyDeviceModal. Avoids auto-selecting `'link'` when the picked folder name is
+ * generic (`ROMS`, `SDCARD`, `NO NAME`, `E:`) or when the unstamped match is the
+ * currently mounted/active device the user is switching away from.
+ */
+export function resolveInitialIdentifyDeviceMode(input: {
+  matchingVolumeProfiles: readonly StorageDeviceProfile[];
+  allProfiles: readonly StorageDeviceProfile[];
+  isGenericFolderName: boolean;
+  activeDeviceId?: string | null;
+}): { mode: 'new' | 'link'; selectedLinkId: string } {
+  const activeId = (input.activeDeviceId || '').trim() || null;
+  const unstampedMatch = input.matchingVolumeProfiles.find(
+    (p) => !p.markerVerifiedAt && !p.isArchived && (!activeId || p.id !== activeId),
+  );
+  const anyVolumeMatch =
+    input.matchingVolumeProfiles.find((p) => !activeId || p.id !== activeId) ||
+    input.matchingVolumeProfiles[0] ||
+    null;
+
+  if (unstampedMatch && !input.isGenericFolderName) {
+    return {
+      mode: 'link',
+      selectedLinkId: unstampedMatch.id,
+    };
+  }
+
+  return {
+    mode: 'new',
+    selectedLinkId: anyVolumeMatch?.id || input.allProfiles[0]?.id || '',
+  };
+}
+
+/**
  * Parses and strictly validates an untrusted `.rgt-device.json` marker file read from removable media.
  * Rejects oversized payloads, non-objects, unknown schema versions, and unsafe device IDs.
  */

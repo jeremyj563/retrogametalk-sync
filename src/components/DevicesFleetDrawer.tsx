@@ -138,7 +138,8 @@ export function DevicesFleetDrawer({
   useEffect(() => {
     if (!open) return;
     void installer.refreshDeviceProfiles();
-  }, [open, installer.refreshDeviceProfiles]);
+    void installer.verifyActiveHandleLiveness({ force: true });
+  }, [open, installer.refreshDeviceProfiles, installer.verifyActiveHandleLiveness]);
 
   useEffect(() => {
     if (!open) return;
@@ -367,7 +368,13 @@ export function DevicesFleetDrawer({
             <button
               type="button"
               disabled={!support.supported || isBusy}
-              onClick={() => void installer.promptMountSdCard()}
+              onClick={async () => {
+                const mounted = await installer.promptMountSdCard();
+                if (mounted) {
+                  setSearch('');
+                  setTab('active');
+                }
+              }}
               title={
                 support.supported
                   ? 'Mount a new SD card or storage folder'
@@ -474,7 +481,13 @@ export function DevicesFleetDrawer({
               <button
                 type="button"
                 disabled={!support.supported}
-                onClick={() => void installer.promptMountSdCard()}
+                onClick={async () => {
+                  const mounted = await installer.promptMountSdCard();
+                  if (mounted) {
+                    setSearch('');
+                    setTab('active');
+                  }
+                }}
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold bg-crt-phosphor text-crt-bg rounded hover:brightness-110 transition-all cursor-pointer disabled:opacity-45"
               >
                 <FolderPlus className="h-3.5 w-3.5" />

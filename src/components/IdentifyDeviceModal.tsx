@@ -12,7 +12,10 @@ import {
   X,
 } from 'lucide-react';
 import type { BulkStorageInstallerController } from '../hooks/useBulkStorageInstaller';
-import { sortDeviceProfilesForFleet } from '../shared/deviceProfiles';
+import {
+  resolveInitialIdentifyDeviceMode,
+  sortDeviceProfilesForFleet,
+} from '../shared/deviceProfiles';
 import type { DeviceColorKey, DeviceIconKey } from '../types';
 import {
   DEVICE_COLOR_OPTIONS,
@@ -53,17 +56,14 @@ export function IdentifyDeviceModal({ installer }: IdentifyDeviceModalProps) {
     setLinkSearch('');
     setError(null);
 
-    const unstampedMatch = pending.matchingVolumeProfiles.find(
-      (p) => !p.markerVerifiedAt && !p.isArchived,
-    );
-    const anyVolumeMatch = pending.matchingVolumeProfiles[0] || null;
-    if (unstampedMatch) {
-      setMode('link');
-      setSelectedLinkId(unstampedMatch.id);
-    } else {
-      setMode('new');
-      setSelectedLinkId(anyVolumeMatch?.id || allProfiles[0]?.id || '');
-    }
+    const initial = resolveInitialIdentifyDeviceMode({
+      matchingVolumeProfiles: pending.matchingVolumeProfiles,
+      allProfiles,
+      isGenericFolderName: pending.isGenericFolderName,
+      activeDeviceId: installer.activeDeviceProfile?.id ?? null,
+    });
+    setMode(initial.mode);
+    setSelectedLinkId(initial.selectedLinkId);
     // Intentionally initialize only when a new pending mount arrives so typing isn't reset
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [pending]);
@@ -117,12 +117,15 @@ export function IdentifyDeviceModal({ installer }: IdentifyDeviceModalProps) {
       return;
     }
     setError(null);
-    await installer.confirmNewDeviceIdentification({
+    const result = await installer.confirmNewDeviceIdentification({
       name: trimmed,
       iconKey,
       colorKey,
       isPinned,
     });
+    if (!result.profile && result.error) {
+      setError(result.error);
+    }
   };
 
   const handleSubmitLink = async () => {
@@ -131,7 +134,10 @@ export function IdentifyDeviceModal({ installer }: IdentifyDeviceModalProps) {
       return;
     }
     setError(null);
-    await installer.confirmLinkDeviceIdentification(selectedLinkId);
+    const result = await installer.confirmLinkDeviceIdentification(selectedLinkId);
+    if (!result.profile && result.error) {
+      setError(result.error);
+    }
   };
 
   return (

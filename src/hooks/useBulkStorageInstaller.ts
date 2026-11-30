@@ -5,6 +5,7 @@ import {
   generateUuidDeviceProfileId,
   mergeProfileFolderConfig,
   resolveSuggestedDeviceIdentity,
+  shouldAutoMatchStoredHandleWithoutMarker,
   sortDeviceProfilesForFleet,
   type DeviceUninstallTargetRecord,
 } from '../shared/deviceProfiles';
@@ -79,6 +80,7 @@ import {
   scanTargetFolder,
   streamHttpPayloadToSdFile,
   unregisterEntryInScan,
+  verifyDirectoryHandleAccessible,
   writeDeviceMarkerToSdCard,
   writeTextFileToSdCard,
   type SdDirectoryHandle,
@@ -836,6 +838,11 @@ export function useBulkStorageInstaller({
   );
 
   const jobSeqRef = useRef(0);
+  const mountSeqRef = useRef(0);
+  const profilesFetchSeqRef = useRef(0);
+  const rememberedHandlesSeqRef = useRef(0);
+  const livenessProbeInFlightRef = useRef(false);
+  const lastLivenessCheckAtRef = useRef(0);
   const abortControllerRef = useRef<AbortController | null>(null);
   const activeRunRef = useRef<ActiveRunControl | null>(null);
   const autoConfigAbortRef = useRef<AbortController | null>(null);
@@ -880,7 +887,10 @@ export function useBulkStorageInstaller({
   }, []);
 
   const runDeviceAutoConfigure = useCallback(
-    (rootHandle: SdDirectoryHandle): Promise<DeviceAutoConfigResult | null> => {
+    (
+      rootHandle: SdDirectoryHandle,
+      expectedMountSeq?: number,
+    ): Promise<DeviceAutoConfigResult | null> => {
       autoConfigAbortRef.current?.abort();
       const abortController = new AbortController();
       autoConfigAbortRef.current = abortController;
@@ -898,12 +908,17 @@ export function useBulkStorageInstaller({
           const nodes = await scanStorageDirectoryTree(rootHandle, {
             signal: abortController.signal,
             onProgress: (prog) => {
-              if (!abortController.signal.aborted) {
+              if (!abortController.signal.aborted && autoConfigAbortRef.current === abortController) {
                 setAutoConfigProgress(prog);
               }
             },
           });
-          if (abortController.signal.aborted) return null;
+          if (
+            abortController.signal.aborted ||
+            (expectedMountSeq !== undefined && expectedMountSeq !== mountSeqRef.current)
+          ) {
+            return null;
+          }
 
           const durationMs = Math.max(
             1,
@@ -927,7 +942,12 @@ export function useBulkStorageInstaller({
             preferredSlugs,
             durationMs,
           });
-          if (abortController.signal.aborted) return null;
+          if (
+            abortController.signal.aborted ||
+            (expectedMountSeq !== undefined && expectedMountSeq !== mountSeqRef.current)
+          ) {
+            return null;
+          }
 
           const initialChosen: Record<string, string> = {};
           for (const match of result.matches) {
@@ -951,8 +971,47 @@ export function useBulkStorageInstaller({
           return result;
         } catch (err) {
           if (isAbortError(err) || abortController.signal.aborted) {
-            setAutoConfigPhase('idle');
+            // Only reset phase if no newer scan replaced this aborted scan
+            if (autoConfigAbortRef.current === abortController) {
+              setAutoConfigPhase('idle');
+            }
             return null;
+          }
+          if (expectedMountSeq !== undefined && expectedMountSeq !== mountSeqRef.current) {
+            return null;
+          }
+          // If the root handle became unreachable (unplugged/stale), detach cleanly instead of leaving a dead device Mounted
+          const errName = (err as { name?: string } | null)?.name || '';
+          if (
+            sdRootHandleRef.current === rootHandle &&
+            (errName === 'NotFoundError' ||
+              errName === 'NotAllowedError' ||
+              errName === 'InvalidStateError' ||
+              errName === 'SecurityError')
+          ) {
+            const probe = await verifyDirectoryHandleAccessible(rootHandle);
+            if (
+              !probe.accessible &&
+              sdRootHandleRef.current === rootHandle &&
+              (expectedMountSeq === undefined || expectedMountSeq === mountSeqRef.current)
+            ) {
+              const staleLabel = activeDeviceProfileRef.current?.name || rootHandle.name || 'Storage Device';
+              mountSeqRef.current += 1;
+              sdRootHandleRef.current = null;
+              setSdRootHandle(null);
+              activeDeviceProfileRef.current = null;
+              setActiveDeviceProfile(null);
+              setFolderScans({});
+              setMarkerWriteNotice(null);
+              clearAutoConfigState();
+              effectiveStorageFolderConfigRef.current = composeEffectiveStorageFolderConfig(
+                configRef.current?.storageFolderConfig,
+                null,
+              );
+              setMountError(`"${staleLabel}" is no longer accessible and was disconnected.`);
+              emitSdDebug(`Auto-disconnected stale storage device "${staleLabel}" during scan`, probe.error, true);
+              return null;
+            }
           }
           const msg = err instanceof Error ? err.message : String(err);
           emitSdDebug('Automatic device auto-configure failed', msg, true);
@@ -970,34 +1029,46 @@ export function useBulkStorageInstaller({
       autoConfigPromiseRef.current = scanPromise;
       return scanPromise;
     },
-    [emitSdDebug],
+    [clearAutoConfigState, emitSdDebug],
   );
 
   const refreshDeviceProfiles = useCallback(async (): Promise<StorageDeviceProfile[]> => {
+    const fetchSeq = ++profilesFetchSeqRef.current;
     try {
       const res = await fetch('/api/devices');
       const parsed = await readJsonSafely<{ devices?: StorageDeviceProfile[] }>(res);
       if (parsed.ok && Array.isArray(parsed.data?.devices)) {
         const list = parsed.data.devices;
-        setDeviceProfiles(list);
+        // Ignore stale GET responses superseded by a newer mutation or fetch
+        if (fetchSeq !== profilesFetchSeqRef.current) {
+          return deviceProfilesRef.current;
+        }
         const currentActive = activeDeviceProfileRef.current;
+        const sorted = sortDeviceProfilesForFleet(list, currentActive?.id ?? null);
+        deviceProfilesRef.current = sorted;
+        setDeviceProfiles(sorted);
         if (currentActive) {
-          const updatedActive = list.find((d) => d.id === currentActive.id) || null;
+          const updatedActive = sorted.find((d) => d.id === currentActive.id) || null;
           if (updatedActive) {
             activeDeviceProfileRef.current = updatedActive;
             setActiveDeviceProfile(updatedActive);
           }
         }
-        return list;
+        return sorted;
       }
     } catch {
       // Non-fatal
     }
-    return [];
+    return deviceProfilesRef.current;
   }, []);
 
   const refreshRememberedHandles = useCallback(async (): Promise<StoredDeviceHandleRecord[]> => {
+    const seq = ++rememberedHandlesSeqRef.current;
     const handles = await listStoredDeviceHandles();
+    if (seq !== rememberedHandlesSeqRef.current) {
+      return rememberedHandlesRef.current;
+    }
+    rememberedHandlesRef.current = handles;
     setRememberedHandles(handles);
     return handles;
   }, []);
@@ -1014,8 +1085,11 @@ export function useBulkStorageInstaller({
         isPinned?: boolean;
         ensureMarker?: boolean;
         existingMarkerVerifiedAt?: string | null;
+        expectedMountSeq?: number;
       },
-    ): Promise<StorageDeviceProfile | null> => {
+    ): Promise<{ profile: StorageDeviceProfile | null; error?: string }> => {
+      const isCurrentMount = () =>
+        options?.expectedMountSeq === undefined || options.expectedMountSeq === mountSeqRef.current;
       try {
         let markerVerifiedAt: string | null | undefined = options?.existingMarkerVerifiedAt;
         const volumeLabel = handle.name || 'Storage Device';
@@ -1030,6 +1104,7 @@ export function useBulkStorageInstaller({
             name: options.name || existingProfile?.name || volumeLabel,
             createdAt: existingProfile?.createdAt || null,
           });
+          if (!isCurrentMount()) return { profile: null };
           if (stampRes.ok) {
             markerVerifiedAt = stampRes.updatedAt;
             setMarkerWriteNotice(null);
@@ -1065,62 +1140,76 @@ export function useBulkStorageInstaller({
             markerVerifiedAt: markerVerifiedAt !== undefined ? markerVerifiedAt : undefined,
           }),
         });
-        const parsed = await readJsonSafely<{ device?: StorageDeviceProfile }>(res);
-        if (parsed.ok && parsed.data?.device) {
-          let profile = parsed.data.device;
+        const parsed = await readJsonSafely<{ device?: StorageDeviceProfile; error?: string }>(res);
+        if (!parsed.ok || !parsed.data?.device) {
+          const errMsg =
+            parsed.errorMessage || `Failed to save storage device profile (HTTP ${res.status}).`;
+          emitSdDebug(`Failed registering storage device "${volumeLabel}"`, errMsg, true);
+          return { profile: null, error: errMsg };
+        }
 
-          // If we didn't have an ID prior to POST (legacy path), stamp now and record markerVerifiedAt
-          if (options?.ensureMarker && !targetIdForPreStamp) {
-            const stampRes = await writeDeviceMarkerToSdCard(handle, {
-              deviceId: profile.id,
-              name: profile.name,
-              createdAt: profile.createdAt,
+        let profile = parsed.data.device;
+
+        // If we didn't have an ID prior to POST (legacy path), stamp now and record markerVerifiedAt
+        if (options?.ensureMarker && !targetIdForPreStamp && isCurrentMount()) {
+          const stampRes = await writeDeviceMarkerToSdCard(handle, {
+            deviceId: profile.id,
+            name: profile.name,
+            createdAt: profile.createdAt,
+          });
+          if (stampRes.ok && stampRes.updatedAt) {
+            if (isCurrentMount()) setMarkerWriteNotice(null);
+            const patchRes = await fetch(`/api/devices/${encodeURIComponent(profile.id)}`, {
+              method: 'PATCH',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'rgt-sync',
+              },
+              body: JSON.stringify({ markerVerifiedAt: stampRes.updatedAt }),
             });
-            if (stampRes.ok && stampRes.updatedAt) {
-              setMarkerWriteNotice(null);
-              const patchRes = await fetch(`/api/devices/${encodeURIComponent(profile.id)}`, {
-                method: 'PATCH',
-                headers: {
-                  'Content-Type': 'application/json',
-                  'X-Requested-With': 'rgt-sync',
-                },
-                body: JSON.stringify({ markerVerifiedAt: stampRes.updatedAt }),
-              });
-              const patchParsed = await readJsonSafely<{ device?: StorageDeviceProfile }>(patchRes);
-              if (patchParsed.ok && patchParsed.data?.device) {
-                profile = patchParsed.data.device;
-              }
-            } else if (!stampRes.ok) {
-              setMarkerWriteNotice(
-                stampRes.readOnly
-                  ? `"${profile.name}" appears read-only — device ID linked locally in this browser.`
-                  : `Could not stamp .rgt-device.json on "${profile.name}" — linked locally in this browser.`,
-              );
+            const patchParsed = await readJsonSafely<{ device?: StorageDeviceProfile }>(patchRes);
+            if (patchParsed.ok && patchParsed.data?.device) {
+              profile = patchParsed.data.device;
             }
+          } else if (!stampRes.ok && isCurrentMount()) {
+            setMarkerWriteNotice(
+              stampRes.readOnly
+                ? `"${profile.name}" appears read-only — device ID linked locally in this browser.`
+                : `Could not stamp .rgt-device.json on "${profile.name}" — linked locally in this browser.`,
+            );
           }
+        }
 
+        const stillCurrent = isCurrentMount();
+        // Bump fetch sequence so any older in-flight GET /api/devices cannot clobber this newly saved device
+        profilesFetchSeqRef.current += 1;
+        if (stillCurrent) {
           activeDeviceProfileRef.current = profile;
           setActiveDeviceProfile(profile);
-          setDeviceProfiles((prev) =>
-            sortDeviceProfilesForFleet(
-              [profile, ...prev.filter((d) => d.id !== profile.id)],
-              profile.id,
-            ),
-          );
-          await saveStoredDeviceHandle({
-            deviceId: profile.id,
-            volumeName: handle.name || profile.volumeLabel,
-            profileName: profile.name,
-            handle,
-            lastMountedAt: new Date().toISOString(),
-          });
-          await refreshRememberedHandles();
-          return profile;
         }
-      } catch {
-        // Non-fatal fallback
+        setDeviceProfiles((prev) => {
+          const next = sortDeviceProfilesForFleet(
+            [profile, ...prev.filter((d) => d.id !== profile.id)],
+            stillCurrent ? profile.id : activeDeviceProfileRef.current?.id ?? null,
+          );
+          deviceProfilesRef.current = next;
+          return next;
+        });
+
+        await saveStoredDeviceHandle({
+          deviceId: profile.id,
+          volumeName: handle.name || profile.volumeLabel,
+          profileName: profile.name,
+          handle,
+          lastMountedAt: new Date().toISOString(),
+        });
+        await refreshRememberedHandles();
+        return { profile };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        emitSdDebug('Unexpected error registering storage device profile', errMsg, true);
+        return { profile: null, error: errMsg || 'Failed to save storage device profile.' };
       }
-      return null;
     },
     [emitSdDebug, refreshRememberedHandles],
   );
@@ -1139,13 +1228,14 @@ export function useBulkStorageInstaller({
         existingMarkerVerifiedAt?: string | null;
       },
     ) => {
+      const mountSeq = ++mountSeqRef.current;
       sdRootHandleRef.current = handle;
       setSdRootHandle(handle);
       setFolderScans({});
+      setMarkerWriteNotice(null);
       if (!handle) {
         activeDeviceProfileRef.current = null;
         setActiveDeviceProfile(null);
-        setMarkerWriteNotice(null);
         clearAutoConfigState();
         effectiveStorageFolderConfigRef.current = composeEffectiveStorageFolderConfig(
           configRef.current?.storageFolderConfig,
@@ -1153,16 +1243,103 @@ export function useBulkStorageInstaller({
         );
         return;
       }
+
+      // Cleanly detach any prior active device state when switching to a different device
+      setMountError(null);
+      clearAutoConfigState();
+      if (!preferredDeviceId || activeDeviceProfileRef.current?.id !== preferredDeviceId) {
+        activeDeviceProfileRef.current = null;
+        setActiveDeviceProfile(null);
+        effectiveStorageFolderConfigRef.current = composeEffectiveStorageFolderConfig(
+          configRef.current?.storageFolderConfig,
+          null,
+        );
+      }
+
       void resolveOrRegisterDeviceProfile(handle, {
         preferredDeviceId,
         ...options,
+        expectedMountSeq: mountSeq,
+      }).then((result) => {
+        if (!result.profile && result.error && mountSeq === mountSeqRef.current) {
+          sdRootHandleRef.current = null;
+          setSdRootHandle(null);
+          activeDeviceProfileRef.current = null;
+          setActiveDeviceProfile(null);
+          clearAutoConfigState();
+          setMountError(result.error);
+        }
       });
-      void runDeviceAutoConfigure(handle);
+      void runDeviceAutoConfigure(handle, mountSeq);
     },
     [clearAutoConfigState, resolveOrRegisterDeviceProfile, runDeviceAutoConfigure],
   );
 
-  // Boot check: fetch saved device profiles and attempt silent reconnect if browser permission is already granted
+  const verifyActiveHandleLiveness = useCallback(
+    async (options?: { force?: boolean; silent?: boolean }): Promise<boolean> => {
+      const handle = sdRootHandleRef.current;
+      if (!handle) return false;
+      // Never interrupt an active install/inspection transfer
+      const activePhase = jobRef.current?.phase;
+      if (activePhase === 'inspecting' || activePhase === 'running' || activePhase === 'canceling') {
+        return true;
+      }
+      const now = Date.now();
+      if (livenessProbeInFlightRef.current) return true;
+      if (!options?.force && now - lastLivenessCheckAtRef.current < 2000) {
+        return true;
+      }
+      livenessProbeInFlightRef.current = true;
+      lastLivenessCheckAtRef.current = now;
+      const mountSeq = mountSeqRef.current;
+      const deviceLabel = activeDeviceProfileRef.current?.name || handle.name || 'Storage Device';
+      try {
+        const perm = await checkHandlePermission(handle, 'readwrite');
+        if (mountSeq !== mountSeqRef.current || sdRootHandleRef.current !== handle) {
+          return true;
+        }
+        const permRevoked = perm === 'denied' || perm === 'prompt';
+        const probe = permRevoked
+          ? { accessible: false, reason: 'permission_denied' as const, error: 'Permission revoked.' }
+          : await verifyDirectoryHandleAccessible(handle);
+        if (mountSeq !== mountSeqRef.current || sdRootHandleRef.current !== handle) {
+          return true;
+        }
+        if (!probe.accessible) {
+          emitSdDebug(
+            `Detected stale/disconnected storage handle for "${deviceLabel}" (${probe.reason || 'unavailable'})`,
+            probe.error,
+          );
+          applyMountedHandle(null);
+          if (!options?.silent) {
+            setMountError(`"${deviceLabel}" is no longer accessible and was disconnected.`);
+          }
+          return false;
+        }
+        return true;
+      } finally {
+        livenessProbeInFlightRef.current = false;
+      }
+    },
+    [applyMountedHandle, emitSdDebug],
+  );
+
+  // Re-verify mounted storage handle liveness when returning to the browser tab/window
+  useEffect(() => {
+    if (!sdRootHandle || typeof window === 'undefined') return;
+    const handleCheck = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      void verifyActiveHandleLiveness();
+    };
+    window.addEventListener('focus', handleCheck);
+    document.addEventListener('visibilitychange', handleCheck);
+    return () => {
+      window.removeEventListener('focus', handleCheck);
+      document.removeEventListener('visibilitychange', handleCheck);
+    };
+  }, [sdRootHandle, verifyActiveHandleLiveness]);
+
+  // Boot check: fetch saved device profiles and attempt silent reconnect only when permission is granted AND directory is actually accessible
   const bootCheckedRef = useRef(false);
   useEffect(() => {
     if (bootCheckedRef.current) return;
@@ -1182,21 +1359,33 @@ export function useBulkStorageInstaller({
         return p && p.name !== h.profileName ? { ...h, profileName: p.name } : h;
       });
       if (!cancelled) {
+        rememberedHandlesRef.current = syncedHandles;
         setRememberedHandles(syncedHandles);
       }
 
       const mostRecent = syncedHandles[0];
       if (!mostRecent) return;
       const perm = await checkHandlePermission(mostRecent.handle, 'readwrite');
-      if (!cancelled && perm === 'granted' && !sdRootHandleRef.current) {
-        const markerRes = await readDeviceMarkerFromSdCard(mostRecent.handle);
-        const resolvedId = markerRes.found && markerRes.marker ? markerRes.marker.deviceId : mostRecent.deviceId;
-        emitSdDebug(`Auto-reconnected remembered device "${mostRecent.profileName}"`);
-        applyMountedHandle(mostRecent.handle, resolvedId, {
-          ensureMarker: !markerRes.found,
-          existingMarkerVerifiedAt: markerRes.found ? new Date().toISOString() : undefined,
-        });
+      if (cancelled || perm !== 'granted' || sdRootHandleRef.current) return;
+
+      const probe = await verifyDirectoryHandleAccessible(mostRecent.handle);
+      if (cancelled || sdRootHandleRef.current) return;
+      if (!probe.accessible) {
+        emitSdDebug(
+          `Skipped auto-reconnecting "${mostRecent.profileName}" because storage folder is currently unavailable (${probe.reason || 'unmounted'})`,
+          probe.error,
+        );
+        return;
       }
+
+      const markerRes = await readDeviceMarkerFromSdCard(mostRecent.handle);
+      if (cancelled || sdRootHandleRef.current) return;
+      const resolvedId = markerRes.found && markerRes.marker ? markerRes.marker.deviceId : mostRecent.deviceId;
+      emitSdDebug(`Auto-reconnected remembered device "${mostRecent.profileName}"`);
+      applyMountedHandle(mostRecent.handle, resolvedId, {
+        ensureMarker: !markerRes.found,
+        existingMarkerVerifiedAt: markerRes.found ? new Date().toISOString() : undefined,
+      });
     })();
     return () => {
       cancelled = true;
@@ -1222,6 +1411,17 @@ export function useBulkStorageInstaller({
             ? 'granted'
             : await requestHandlePermission(target.handle, 'readwrite');
         if (perm === 'granted') {
+          const probe = await verifyDirectoryHandleAccessible(target.handle);
+          if (!probe.accessible) {
+            emitSdDebug(
+              `Reconnect probe failed for "${target.profileName}" (${probe.reason || 'unavailable'})`,
+              probe.error,
+            );
+            setMountError(
+              `"${target.profileName}" is not currently connected or its folder is unavailable. Plug the device in or click Mount Device to re-select its folder.`,
+            );
+            return false;
+          }
           const markerRes = await readDeviceMarkerFromSdCard(target.handle);
           const resolvedId =
             markerRes.found && markerRes.marker ? markerRes.marker.deviceId : target.deviceId;
@@ -1266,12 +1466,15 @@ export function useBulkStorageInstaller({
         throw new Error(parsed.errorMessage || 'Failed to rename device profile');
       }
       const updated = parsed.data.device;
-      setDeviceProfiles((prev) =>
-        sortDeviceProfilesForFleet(
+      profilesFetchSeqRef.current += 1;
+      setDeviceProfiles((prev) => {
+        const next = sortDeviceProfilesForFleet(
           prev.map((d) => (d.id === updated.id ? updated : d)),
           activeDeviceProfileRef.current?.id ?? null,
-        ),
-      );
+        );
+        deviceProfilesRef.current = next;
+        return next;
+      });
       if (activeDeviceProfileRef.current?.id === updated.id) {
         activeDeviceProfileRef.current = updated;
         setActiveDeviceProfile(updated);
@@ -1318,12 +1521,15 @@ export function useBulkStorageInstaller({
         throw new Error(parsed.errorMessage || 'Failed to save device profile settings');
       }
       const updated = parsed.data.device;
-      setDeviceProfiles((prev) =>
-        sortDeviceProfilesForFleet(
+      profilesFetchSeqRef.current += 1;
+      setDeviceProfiles((prev) => {
+        const next = sortDeviceProfilesForFleet(
           prev.map((d) => (d.id === updated.id ? updated : d)),
           activeDeviceProfileRef.current?.id ?? null,
-        ),
-      );
+        );
+        deviceProfilesRef.current = next;
+        return next;
+      });
       if (activeDeviceProfileRef.current?.id === updated.id) {
         activeDeviceProfileRef.current = updated;
         setActiveDeviceProfile(updated);
@@ -1381,7 +1587,12 @@ export function useBulkStorageInstaller({
       });
       if (!res.ok) return false;
       await removeStoredDeviceHandle(deviceId);
-      setDeviceProfiles((prev) => prev.filter((d) => d.id !== deviceId));
+      profilesFetchSeqRef.current += 1;
+      setDeviceProfiles((prev) => {
+        const next = prev.filter((d) => d.id !== deviceId);
+        deviceProfilesRef.current = next;
+        return next;
+      });
       if (activeDeviceProfileRef.current?.id === deviceId) {
         applyMountedHandle(null);
       }
@@ -1397,17 +1608,35 @@ export function useBulkStorageInstaller({
       iconKey: DeviceIconKey;
       colorKey: DeviceColorKey;
       isPinned: boolean;
-    }): Promise<StorageDeviceProfile | null> => {
+    }): Promise<{ profile: StorageDeviceProfile | null; error?: string }> => {
       const pending = pendingDeviceIdentification;
-      if (!pending) return null;
+      if (!pending) return { profile: null, error: 'No pending storage device to register.' };
       const cleanName = input.name.trim().slice(0, 80) || pending.volumeLabel;
       setIdentifyingDeviceBusy(true);
+      setMountError(null);
+      setMarkerWriteNotice(null);
       try {
-        const newId = generateUuidDeviceProfileId();
-        sdRootHandleRef.current = pending.handle;
-        setSdRootHandle(pending.handle);
+        const probe = await verifyDirectoryHandleAccessible(pending.handle);
+        if (!probe.accessible) {
+          return {
+            profile: null,
+            error: `Selected folder "${pending.volumeLabel}" is no longer accessible (${probe.error || 'disconnected'}). Reconnect the device and try again.`,
+          };
+        }
+
+        // Cleanly detach any previously mounted (live or stale) device state before creating & mounting the new device
+        const mountSeq = ++mountSeqRef.current;
+        clearAutoConfigState();
+        activeDeviceProfileRef.current = null;
+        setActiveDeviceProfile(null);
         setFolderScans({});
-        const profile = await resolveOrRegisterDeviceProfile(pending.handle, {
+        effectiveStorageFolderConfigRef.current = composeEffectiveStorageFolderConfig(
+          configRef.current?.storageFolderConfig,
+          null,
+        );
+
+        const newId = generateUuidDeviceProfileId();
+        const result = await resolveOrRegisterDeviceProfile(pending.handle, {
           preferredDeviceId: newId,
           createNew: true,
           name: cleanName,
@@ -1415,48 +1644,114 @@ export function useBulkStorageInstaller({
           colorKey: input.colorKey,
           isPinned: input.isPinned,
           ensureMarker: true,
+          expectedMountSeq: mountSeq,
         });
-        void runDeviceAutoConfigure(pending.handle);
+
+        if (!result.profile) {
+          if (mountSeq === mountSeqRef.current) {
+            sdRootHandleRef.current = null;
+            setSdRootHandle(null);
+          }
+          return {
+            profile: null,
+            error: result.error || 'Could not save the new storage device profile. Please try again.',
+          };
+        }
+
+        if (mountSeq === mountSeqRef.current) {
+          sdRootHandleRef.current = pending.handle;
+          setSdRootHandle(pending.handle);
+          void runDeviceAutoConfigure(pending.handle, mountSeq);
+        }
         setPendingDeviceIdentification(null);
-        emitSdDebug(`Registered & mounted new storage device "${cleanName}" (${newId})`);
+        emitSdDebug(`Registered & mounted new storage device "${cleanName}" (${result.profile.id})`);
         const resolver = pendingMountResolverRef.current;
         pendingMountResolverRef.current = null;
         resolver?.(pending.handle);
-        return profile;
+        return { profile: result.profile };
       } finally {
         setIdentifyingDeviceBusy(false);
       }
     },
-    [emitSdDebug, pendingDeviceIdentification, resolveOrRegisterDeviceProfile, runDeviceAutoConfigure],
+    [
+      clearAutoConfigState,
+      emitSdDebug,
+      pendingDeviceIdentification,
+      resolveOrRegisterDeviceProfile,
+      runDeviceAutoConfigure,
+    ],
   );
 
   const confirmLinkDeviceIdentification = useCallback(
-    async (existingDeviceId: string): Promise<StorageDeviceProfile | null> => {
+    async (
+      existingDeviceId: string,
+    ): Promise<{ profile: StorageDeviceProfile | null; error?: string }> => {
       const pending = pendingDeviceIdentification;
-      if (!pending) return null;
+      if (!pending) return { profile: null, error: 'No pending storage device to link.' };
       setIdentifyingDeviceBusy(true);
+      setMountError(null);
+      setMarkerWriteNotice(null);
       try {
-        sdRootHandleRef.current = pending.handle;
-        setSdRootHandle(pending.handle);
+        const probe = await verifyDirectoryHandleAccessible(pending.handle);
+        if (!probe.accessible) {
+          return {
+            profile: null,
+            error: `Selected folder "${pending.volumeLabel}" is no longer accessible (${probe.error || 'disconnected'}). Reconnect the device and try again.`,
+          };
+        }
+
+        // Cleanly detach any previously mounted (live or stale) device state before linking
+        const mountSeq = ++mountSeqRef.current;
+        clearAutoConfigState();
+        activeDeviceProfileRef.current = null;
+        setActiveDeviceProfile(null);
         setFolderScans({});
-        const profile = await resolveOrRegisterDeviceProfile(pending.handle, {
+        effectiveStorageFolderConfigRef.current = composeEffectiveStorageFolderConfig(
+          configRef.current?.storageFolderConfig,
+          null,
+        );
+
+        const result = await resolveOrRegisterDeviceProfile(pending.handle, {
           preferredDeviceId: existingDeviceId,
           ensureMarker: true,
+          expectedMountSeq: mountSeq,
         });
-        void runDeviceAutoConfigure(pending.handle);
+
+        if (!result.profile) {
+          if (mountSeq === mountSeqRef.current) {
+            sdRootHandleRef.current = null;
+            setSdRootHandle(null);
+          }
+          return {
+            profile: null,
+            error: result.error || 'Could not link storage device profile. Please try again.',
+          };
+        }
+
+        if (mountSeq === mountSeqRef.current) {
+          sdRootHandleRef.current = pending.handle;
+          setSdRootHandle(pending.handle);
+          void runDeviceAutoConfigure(pending.handle, mountSeq);
+        }
         setPendingDeviceIdentification(null);
         emitSdDebug(
-          `Linked storage folder "${pending.volumeLabel}" to existing device profile "${profile?.name || existingDeviceId}"`,
+          `Linked storage folder "${pending.volumeLabel}" to existing device profile "${result.profile.name || existingDeviceId}"`,
         );
         const resolver = pendingMountResolverRef.current;
         pendingMountResolverRef.current = null;
         resolver?.(pending.handle);
-        return profile;
+        return { profile: result.profile };
       } finally {
         setIdentifyingDeviceBusy(false);
       }
     },
-    [emitSdDebug, pendingDeviceIdentification, resolveOrRegisterDeviceProfile, runDeviceAutoConfigure],
+    [
+      clearAutoConfigState,
+      emitSdDebug,
+      pendingDeviceIdentification,
+      resolveOrRegisterDeviceProfile,
+      runDeviceAutoConfigure,
+    ],
   );
 
   const cancelDeviceIdentification = useCallback(() => {
@@ -1476,8 +1771,18 @@ export function useBulkStorageInstaller({
       return null;
     }
     try {
+      // Must invoke showDirectoryPicker directly inside the user gesture before any awaits
       const handle = await pickSdCardRootDirectory();
       const volumeLabel = handle.name || 'Storage Device';
+
+      // Verify the newly selected handle is actually readable
+      const probe = await verifyDirectoryHandleAccessible(handle);
+      if (!probe.accessible) {
+        setMountError(
+          `Selected folder "${volumeLabel}" could not be read (${probe.error || 'unavailable'}). Check the storage device and try again.`,
+        );
+        return null;
+      }
 
       // 1. Primary Identity: Check card-resident `.rgt-device.json` marker
       const markerRes = await readDeviceMarkerFromSdCard(handle);
@@ -1494,28 +1799,37 @@ export function useBulkStorageInstaller({
       }
 
       // 2. Secondary Identity: Compare picked handle via `isSameEntry()` against stored browser handles
-      const currentHandles =
+      const [latestProfiles, currentHandles] = await Promise.all([
+        refreshDeviceProfiles(),
         rememberedHandlesRef.current.length > 0
-          ? rememberedHandlesRef.current
-          : await refreshRememberedHandles();
+          ? Promise.resolve(rememberedHandlesRef.current)
+          : refreshRememberedHandles(),
+      ]);
       const matchedHandle = await findMatchingStoredDeviceHandle(handle, currentHandles);
       if (matchedHandle) {
-        emitSdDebug(
-          `Identified storage device "${volumeLabel}" via browser handle match (${matchedHandle.deviceId}); stamping .rgt-device.json`,
-        );
-        applyMountedHandle(handle, matchedHandle.deviceId, {
-          ensureMarker: true,
-        });
-        return handle;
+        const matchedProfile = latestProfiles.find((p) => p.id === matchedHandle.deviceId) || null;
+        if (!matchedProfile) {
+          // Prune orphaned IndexedDB handle whose server profile no longer exists
+          void removeStoredDeviceHandle(matchedHandle.deviceId).then(() =>
+            refreshRememberedHandles(),
+          );
+        } else if (shouldAutoMatchStoredHandleWithoutMarker(matchedProfile)) {
+          emitSdDebug(
+            `Identified storage device "${volumeLabel}" via browser handle match (${matchedHandle.deviceId}); stamping .rgt-device.json`,
+          );
+          applyMountedHandle(handle, matchedHandle.deviceId, {
+            ensureMarker: true,
+          });
+          return handle;
+        } else {
+          emitSdDebug(
+            `Skipped auto-linking unmarked "${volumeLabel}" to previously stamped profile "${matchedProfile.name}" — prompting IdentifyDeviceModal`,
+          );
+        }
       }
 
       // 3. Unmarked & Unrecognized Folder: Probe root for card/firmware label hints & open Identify/Link Modal
-      const [latestProfiles, probeHints] = await Promise.all([
-        deviceProfilesRef.current.length > 0
-          ? Promise.resolve(deviceProfilesRef.current)
-          : refreshDeviceProfiles(),
-        probeDeviceIdentityHintsFromSdCard(handle),
-      ]);
+      const probeHints = await probeDeviceIdentityHintsFromSdCard(handle);
       const resolvedIdentity = resolveSuggestedDeviceIdentity({
         volumeLabel,
         probeHints,
@@ -4044,6 +4358,7 @@ export function useBulkStorageInstaller({
     lastRememberedHandle,
     reconnectingDeviceId,
     reconnectStoredDevice,
+    verifyActiveHandleLiveness,
     refreshDeviceProfiles,
     renameDeviceProfile,
     saveDeviceProfileSettings,
@@ -4062,7 +4377,7 @@ export function useBulkStorageInstaller({
     effectiveStorageFolderConfig,
     rescanAutoConfigure: () => {
       if (sdRootHandleRef.current) {
-        return runDeviceAutoConfigure(sdRootHandleRef.current);
+        return runDeviceAutoConfigure(sdRootHandleRef.current, mountSeqRef.current);
       }
       return Promise.resolve(null);
     },

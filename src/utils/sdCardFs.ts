@@ -139,6 +139,75 @@ export async function pickSdCardRootDirectory(): Promise<SdDirectoryHandle> {
   return win.showDirectoryPicker({ mode: 'readwrite', id: 'rgt-sync-sd-card' });
 }
 
+export interface VerifyDirectoryHandleResult {
+  accessible: boolean;
+  reason?: 'missing_handle' | 'not_found' | 'permission_denied' | 'invalid_state' | 'error';
+  error?: string;
+}
+
+/**
+ * Performs a fast O(1) filesystem liveness probe on a FileSystemDirectoryHandle by advancing
+ * its async directory iterator by at most one entry and immediately closing the iterator.
+ * Detects physically ejected SD cards, unmounted USB volumes, deleted directories, and
+ * revoked permissions even when Chromium's cached `queryPermission()` still reports `'granted'`.
+ */
+export async function verifyDirectoryHandleAccessible(
+  rootHandle: SdDirectoryHandle | null | undefined,
+): Promise<VerifyDirectoryHandleResult> {
+  if (!rootHandle || typeof rootHandle.values !== 'function') {
+    return {
+      accessible: false,
+      reason: 'missing_handle',
+      error: 'No directory handle available.',
+    };
+  }
+
+  let iter: AsyncIterator<SdDirectoryHandle | SdFileHandle> | null = null;
+  try {
+    const iterable = rootHandle.values();
+    iter = iterable[Symbol.asyncIterator]();
+    await iter.next();
+    return { accessible: true };
+  } catch (err) {
+    const errName = (err as { name?: string } | null)?.name || '';
+    const msg = err instanceof Error ? err.message : String(err);
+    if (errName === 'NotFoundError') {
+      return {
+        accessible: false,
+        reason: 'not_found',
+        error: msg || 'Storage directory is no longer available.',
+      };
+    }
+    if (errName === 'NotAllowedError' || errName === 'SecurityError') {
+      return {
+        accessible: false,
+        reason: 'permission_denied',
+        error: msg || 'Storage directory permission was revoked.',
+      };
+    }
+    if (errName === 'InvalidStateError') {
+      return {
+        accessible: false,
+        reason: 'invalid_state',
+        error: msg || 'Storage directory handle is stale.',
+      };
+    }
+    return {
+      accessible: false,
+      reason: 'error',
+      error: msg || 'Storage directory could not be read.',
+    };
+  } finally {
+    if (iter && typeof iter.return === 'function') {
+      try {
+        await iter.return();
+      } catch {
+        // Ignore cleanup errors on already-broken iterators
+      }
+    }
+  }
+}
+
 function isNotFoundError(err: unknown): boolean {
   if (!err) return false;
   if (err instanceof DOMException && err.name === 'NotFoundError') return true;
@@ -562,6 +631,8 @@ export async function scanStorageDirectoryTree(
       }
     } catch (err) {
       if (isAbortError(err)) throw err;
+      // Propagate root-level read errors so callers detect ejected/stale handles instead of reporting fake empty defaults
+      if (current.depth === 0) throw err;
       // Skip unreadable subdirectories cleanly while continuing scan
     }
 

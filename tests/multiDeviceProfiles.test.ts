@@ -18,6 +18,7 @@ import {
   parseAutorunInfLabel,
   parseDeviceMarkerJson,
   parseHostnameFromConf,
+  resolveInitialIdentifyDeviceMode,
   resolveSuggestedDeviceIdentity,
   sanitizeDeviceColorKey,
   sanitizeDeviceIconKey,
@@ -25,6 +26,7 @@ import {
   sanitizeInstalledPathsList,
   sanitizeInstalledRelativePath,
   serializeDeviceMarkerJson,
+  shouldAutoMatchStoredHandleWithoutMarker,
   sortDeviceProfilesForFleet,
 } from '../src/shared/deviceProfiles.ts';
 import {
@@ -49,7 +51,9 @@ import {
   readDeviceMarkerFromSdCard,
   removeRelativePathFromSdCard,
   removeStemFallbackFromSdCard,
+  scanStorageDirectoryTree,
   scanTargetFolder,
+  verifyDirectoryHandleAccessible,
   writeDeviceMarkerToSdCard,
   type SdDirectoryHandle,
   type SdFileHandle,
@@ -1524,6 +1528,176 @@ test('executeDeviceUninstallBatch refuses to silently wipe bulk DB records when 
   assert.equal(cachedOutcome.clearedIds.length, 40);
   assert.equal(transValuesCalls, 1, `Expected SFC/trans to be scanned once, scanned ${transValuesCalls} times`);
 });
+
+test('verifyDirectoryHandleAccessible performs O(1) probe and detects stale/unmounted handles', async () => {
+  // 1. Missing/null handle
+  const missingRes = await verifyDirectoryHandleAccessible(null);
+  assert.equal(missingRes.accessible, false);
+  assert.equal(missingRes.reason, 'missing_handle');
+
+  // 2. Empty accessible directory
+  const emptyDir = createMockDirectoryHandle('EMPTY_SD', {});
+  const emptyRes = await verifyDirectoryHandleAccessible(emptyDir);
+  assert.equal(emptyRes.accessible, true);
+
+  // 3. Large directory: reads at most 1 entry and closes iterator immediately
+  let entriesRead = 0;
+  let iteratorClosed = false;
+  const largeDir: SdDirectoryHandle = {
+    ...createMockDirectoryHandle('BIG_SD', {}),
+    values() {
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              entriesRead += 1;
+              return {
+                done: false,
+                value: makeMockFileHandle(`rom_${entriesRead}.sfc`, ''),
+              };
+            },
+            async return() {
+              iteratorClosed = true;
+              return { done: true, value: undefined };
+            },
+          };
+        },
+      };
+    },
+  };
+  const largeRes = await verifyDirectoryHandleAccessible(largeDir);
+  assert.equal(largeRes.accessible, true);
+  assert.equal(entriesRead, 1);
+  assert.equal(iteratorClosed, true);
+
+  // 4. Unplugged / vanished volume (NotFoundError)
+  const makeFailingHandle = (errName: string, message: string): SdDirectoryHandle => ({
+    ...createMockDirectoryHandle('STALE_SD', {}),
+    values() {
+      return {
+        [Symbol.asyncIterator]() {
+          return {
+            async next() {
+              const err = new Error(message);
+              err.name = errName;
+              throw err;
+            },
+          };
+        },
+      };
+    },
+  });
+
+  const notFoundRes = await verifyDirectoryHandleAccessible(
+    makeFailingHandle('NotFoundError', 'A requested file or directory could not be found'),
+  );
+  assert.equal(notFoundRes.accessible, false);
+  assert.equal(notFoundRes.reason, 'not_found');
+
+  const deniedRes = await verifyDirectoryHandleAccessible(
+    makeFailingHandle('NotAllowedError', 'Permission denied'),
+  );
+  assert.equal(deniedRes.accessible, false);
+  assert.equal(deniedRes.reason, 'permission_denied');
+
+  const staleRes = await verifyDirectoryHandleAccessible(
+    makeFailingHandle('InvalidStateError', 'Handle is no longer valid'),
+  );
+  assert.equal(staleRes.accessible, false);
+  assert.equal(staleRes.reason, 'invalid_state');
+
+  // 5. scanStorageDirectoryTree propagates root-level (depth 0) read failure instead of reporting fake empty defaults
+  await assert.rejects(
+    () =>
+      scanStorageDirectoryTree(
+        makeFailingHandle('NotFoundError', 'Unplugged SD card root'),
+      ),
+    (err: unknown) => (err as { name?: string })?.name === 'NotFoundError',
+  );
+});
+
+test('shouldAutoMatchStoredHandleWithoutMarker prevents stamped profiles from hijacking unmarked cards at the same mount point', () => {
+  // Active unstamped (e.g. read-only) card can safely auto-match via isSameEntry
+  assert.equal(
+    shouldAutoMatchStoredHandleWithoutMarker({
+      id: 'dev_ro',
+      isArchived: false,
+      markerVerifiedAt: null,
+    }),
+    true,
+  );
+
+  // Previously stamped profile MUST NOT auto-match an unmarked new card mounted at the same OS path
+  assert.equal(
+    shouldAutoMatchStoredHandleWithoutMarker({
+      id: 'dev_stamped',
+      isArchived: false,
+      markerVerifiedAt: '2026-11-29T12:00:00.000Z',
+    }),
+    false,
+  );
+
+  // Archived or missing/deleted profile MUST NOT auto-match
+  assert.equal(
+    shouldAutoMatchStoredHandleWithoutMarker({
+      id: 'dev_arch',
+      isArchived: true,
+      markerVerifiedAt: null,
+    }),
+    false,
+  );
+  assert.equal(shouldAutoMatchStoredHandleWithoutMarker(null), false);
+  assert.equal(shouldAutoMatchStoredHandleWithoutMarker(undefined), false);
+});
+
+test('resolveInitialIdentifyDeviceMode defaults to New Device for generic folders or active device switches', () => {
+  const makeProfile = (overrides: Partial<StorageDeviceProfile>): StorageDeviceProfile => ({
+    id: 'dev_1',
+    name: 'Miyoo Mini+',
+    volumeLabel: 'ROMS',
+    iconKey: 'vertical',
+    colorKey: 'phosphor',
+    isPinned: false,
+    isArchived: false,
+    markerVerifiedAt: null,
+    folderConfig: null,
+    romNaming: null,
+    lastMountedAt: '2026-11-29T10:00:00.000Z',
+    installedCount: 12,
+    createdAt: '2026-11-20T10:00:00.000Z',
+    updatedAt: '2026-11-29T10:00:00.000Z',
+    ...overrides,
+  });
+
+  // Generic folder name ("ROMS") with unstamped existing profile -> default to 'new', not 'link'
+  const genericChoice = resolveInitialIdentifyDeviceMode({
+    matchingVolumeProfiles: [makeProfile({ id: 'dev_a', volumeLabel: 'ROMS', markerVerifiedAt: null })],
+    allProfiles: [makeProfile({ id: 'dev_a', volumeLabel: 'ROMS', markerVerifiedAt: null })],
+    isGenericFolderName: true,
+    activeDeviceId: null,
+  });
+  assert.equal(genericChoice.mode, 'new');
+
+  // Switching away from currently active unstamped profile -> default to 'new', not 'link' to self
+  const activeSwitchChoice = resolveInitialIdentifyDeviceMode({
+    matchingVolumeProfiles: [makeProfile({ id: 'dev_active', volumeLabel: 'ANBERNIC_SD', markerVerifiedAt: null })],
+    allProfiles: [makeProfile({ id: 'dev_active', volumeLabel: 'ANBERNIC_SD', markerVerifiedAt: null })],
+    isGenericFolderName: false,
+    activeDeviceId: 'dev_active',
+  });
+  assert.equal(activeSwitchChoice.mode, 'new');
+
+  // Non-generic volume matching an offline unstamped legacy profile -> safely defaults to 'link'
+  const legacyLinkChoice = resolveInitialIdentifyDeviceMode({
+    matchingVolumeProfiles: [makeProfile({ id: 'dev_legacy', volumeLabel: 'MIYOO_256GB', markerVerifiedAt: null })],
+    allProfiles: [makeProfile({ id: 'dev_legacy', volumeLabel: 'MIYOO_256GB', markerVerifiedAt: null })],
+    isGenericFolderName: false,
+    activeDeviceId: 'dev_other',
+  });
+  assert.equal(legacyLinkChoice.mode, 'link');
+  assert.equal(legacyLinkChoice.selectedLinkId, 'dev_legacy');
+});
+
 
 
 
