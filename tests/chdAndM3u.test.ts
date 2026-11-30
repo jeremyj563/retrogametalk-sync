@@ -39,7 +39,10 @@ import {
 } from '../src/shared/configBackup.ts';
 import { createDefaultStorageFolderConfig } from '../src/shared/storageFolderMappings.ts';
 import { resolveItemDeviceInstallState } from '../src/utils/deviceInstallView.ts';
-import type { BulkInstallJobState } from '../src/hooks/useBulkStorageInstaller.ts';
+import {
+  computeRowTransferProgress,
+  type BulkInstallJobState,
+} from '../src/hooks/useBulkStorageInstaller.ts';
 import type { ScraperConfigPublic } from '../src/server/types.ts';
 
 function createZipFixture(
@@ -804,4 +807,80 @@ test('advanced CHD compression presets, hunk sizes, thread limits, CLI args, and
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('computeRowTransferProgress uses compressed .chd size instead of original uncompressed disc size', () => {
+  // Single-disc CHD: starts unknown (null) during conversion, then switches to exact compressed outputBytes (320 MB)
+  const singleMap = new Map<string, number | null>([['disc-1', null]]);
+  const converting = computeRowTransferProgress({
+    rowBytesCompleted: 0,
+    targetExpectedBytes: singleMap,
+    currentFileBytes: 0,
+    currentFileTotalBytes: null,
+    overridePercent: 60,
+  });
+  assert.equal(converting.percent, 60);
+  assert.equal(converting.totalBytes, null);
+
+  // chdman completes with 320 MB compressed output (vs 650 MB original .cue/.bin)
+  singleMap.set('disc-1', 320_000_000);
+  const halfWritten = computeRowTransferProgress({
+    rowBytesCompleted: 0,
+    targetExpectedBytes: singleMap,
+    currentFileBytes: 160_000_000,
+    currentFileTotalBytes: 320_000_000,
+  });
+  assert.equal(halfWritten.bytesWritten, 160_000_000);
+  assert.equal(halfWritten.totalBytes, 320_000_000);
+  assert.equal(halfWritten.percent, 50);
+
+  const doneWritten = computeRowTransferProgress({
+    rowBytesCompleted: 0,
+    targetExpectedBytes: singleMap,
+    currentFileBytes: 320_000_000,
+    currentFileTotalBytes: 320_000_000,
+  });
+  assert.equal(doneWritten.percent, 100);
+  assert.equal(doneWritten.totalBytes, 320_000_000);
+
+  // Multi-disc archive where Disc 1 is converted (320 MB) while Disc 2 hasn't converted yet (null)
+  const multiMap = new Map<string, number | null>([
+    ['disc-1', 320_000_000],
+    ['disc-2', null],
+  ]);
+  const disc1Write = computeRowTransferProgress({
+    rowBytesCompleted: 0,
+    targetExpectedBytes: multiMap,
+    currentFileBytes: 160_000_000,
+    currentFileTotalBytes: 320_000_000,
+  });
+  assert.equal(disc1Write.bytesWritten, 160_000_000);
+  assert.equal(disc1Write.totalBytes, 320_000_000);
+  assert.equal(disc1Write.percent, 50);
+
+  // Once Disc 2 converts (300 MB), both targets have known compressed sizes -> cumulative 620 MB
+  multiMap.set('disc-2', 300_000_000);
+  const disc2Write = computeRowTransferProgress({
+    rowBytesCompleted: 320_000_000,
+    targetExpectedBytes: multiMap,
+    currentFileBytes: 150_000_000,
+    currentFileTotalBytes: 300_000_000,
+  });
+  assert.equal(disc2Write.bytesWritten, 470_000_000);
+  assert.equal(disc2Write.totalBytes, 620_000_000);
+  assert.equal(disc2Write.percent, 76);
+
+  // Skipped target (0 bytes) does not inflate remaining target total
+  const skippedMap = new Map<string, number | null>([
+    ['disc-1', 0],
+    ['disc-2', 300_000_000],
+  ]);
+  const onlyDisc2 = computeRowTransferProgress({
+    rowBytesCompleted: 0,
+    targetExpectedBytes: skippedMap,
+    currentFileBytes: 150_000_000,
+    currentFileTotalBytes: 300_000_000,
+  });
+  assert.equal(onlyDisc2.totalBytes, 300_000_000);
+  assert.equal(onlyDisc2.percent, 50);
 });

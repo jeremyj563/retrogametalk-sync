@@ -4,6 +4,11 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.49.1] - 2026-11-29
+
+- Fixed the device install progress bar using the original uncompressed disc size instead of the compressed `.chd` file size when writing converted games to a mounted device:
+  - **Dynamic Compressed Transfer Totals (`useBulkStorageInstaller.ts`)**: Deferred row byte totals for `.chd`-eligible targets until `chdman` finishes and updated them with the actual compressed `.chd` byte count (`chdJob.outputBytes` / HTTP `Content-Length`), while excluding skipped targets from the denominator so write progress smoothly scales `0% → 100%` against the real `.chd` payload size.
+
 ## [1.49.0] - 2026-11-29
 
 - Added **Advanced Compression Settings** to **Device Export → 03. Disc Images (.chd & .m3u)**:

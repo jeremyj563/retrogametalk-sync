@@ -232,6 +232,57 @@ export interface BulkInstallMetrics {
   progressPercent: number;
 }
 
+/**
+ * Compute live transfer progress for a device export row.
+ * When every target in the row has a known final byte size (including actual compressed `.chd`
+ * `outputBytes` once conversion finishes), tracks cumulative row progress. Otherwise (e.g., while
+ * another target in a multi-target row is still awaiting `.chd` compression), tracks the active
+ * file's exact byte size instead of showing an inaccurate uncompressed estimate.
+ */
+export function computeRowTransferProgress(params: {
+  rowBytesCompleted: number;
+  targetExpectedBytes: ReadonlyMap<string, number | null>;
+  currentFileBytes: number;
+  currentFileTotalBytes: number | null;
+  overridePercent?: number | null;
+}): {
+  bytesWritten: number;
+  totalBytes: number | null;
+  percent: number | null;
+} {
+  let rowTotal: number | null = 0;
+  for (const val of params.targetExpectedBytes.values()) {
+    if (val === null || !Number.isFinite(val) || val < 0) {
+      rowTotal = null;
+      break;
+    }
+    rowTotal += val;
+  }
+
+  const cumulativeBytes = params.rowBytesCompleted + params.currentFileBytes;
+  const hasCurrentFileTotal =
+    params.currentFileTotalBytes !== null &&
+    Number.isFinite(params.currentFileTotalBytes) &&
+    params.currentFileTotalBytes > 0;
+
+  const useRowTotal = rowTotal !== null && rowTotal > 0;
+  const bytesWritten = useRowTotal ? cumulativeBytes : params.currentFileBytes;
+  const totalBytes = useRowTotal
+    ? rowTotal
+    : hasCurrentFileTotal
+      ? params.currentFileTotalBytes
+      : null;
+
+  const percent =
+    params.overridePercent !== undefined
+      ? params.overridePercent
+      : totalBytes !== null && totalBytes > 0
+        ? Math.min(100, Math.round((bytesWritten / totalBytes) * 100))
+        : null;
+
+  return { bytesWritten, totalBytes, percent };
+}
+
 export interface DeviceUninstallProgress {
   completed: number;
   total: number;
@@ -2380,11 +2431,12 @@ export function useBulkStorageInstaller({
       const selectedTargets = row.selectedTargetIds
         .map((id) => row.targets.find((t) => t.id === id))
         .filter((t): t is PlayableExportTarget => Boolean(t));
-      const allHaveExpectedSizes =
-        selectedTargets.length > 0 && selectedTargets.every((t) => (t.sizeBytes || 0) > 0);
-      const rowTotalExpectedBytes = allHaveExpectedSizes
-        ? selectedTargets.reduce((sum, t) => sum + (t.sizeBytes || 0), 0)
-        : null;
+      const targetExpectedBytes = new Map<string, number | null>();
+      for (const t of selectedTargets) {
+        const willConvert = isDiscTargetEligibleForChd(row.systemName, t, discCfg, chdmanAvailable);
+        // Leave CHD-eligible targets null until chdman reports the actual compressed `.chd` size
+        targetExpectedBytes.set(t.id, willConvert ? null : t.sizeBytes > 0 ? t.sizeBytes : null);
+      }
       const totalFiles = Math.max(
         1,
         selectedTargets.reduce((sum, t) => {
@@ -2413,19 +2465,13 @@ export function useBulkStorageInstaller({
         overridePercent?: number | null;
       }) => {
         if (!onProgress) return;
-        const cumulativeBytes = rowBytes + params.currentFileBytes;
-        const effectiveTotal =
-          rowTotalExpectedBytes && rowTotalExpectedBytes > 0
-            ? rowTotalExpectedBytes
-            : totalFiles === 1 && params.currentFileTotalBytes && params.currentFileTotalBytes > 0
-              ? params.currentFileTotalBytes
-              : null;
-        const percent =
-          params.overridePercent !== undefined
-            ? params.overridePercent
-            : effectiveTotal !== null && effectiveTotal > 0
-              ? Math.min(100, Math.round((cumulativeBytes / effectiveTotal) * 100))
-              : null;
+        const progress = computeRowTransferProgress({
+          rowBytesCompleted: rowBytes,
+          targetExpectedBytes,
+          currentFileBytes: params.currentFileBytes,
+          currentFileTotalBytes: params.currentFileTotalBytes,
+          overridePercent: params.overridePercent,
+        });
         onProgress({
           itemId: row.itemId,
           rowKey: row.rowKey,
@@ -2433,9 +2479,9 @@ export function useBulkStorageInstaller({
           stage: params.stage,
           filename: params.filename,
           destinationFolder: params.destinationFolder,
-          bytesWritten: cumulativeBytes,
-          totalBytes: effectiveTotal,
-          percent,
+          bytesWritten: progress.bytesWritten,
+          totalBytes: progress.totalBytes,
+          percent: progress.percent,
           bytesPerSec: params.bytesPerSec,
           fileIndex: Math.max(1, Math.min(totalFiles, fileIndex || 1)),
           totalFiles,
@@ -2502,6 +2548,7 @@ export function useBulkStorageInstaller({
 
         const cardStatus = findUpgradeCandidateOnCard(finalName, scan);
         if (cardStatus.exactMatch && !row.overwriteExisting) {
+          targetExpectedBytes.set(targetId, 0);
           lastWrittenFilename = leafWrittenName;
           writtenPaths.add(`${writeFolderRel}/${leafWrittenName}`);
           continue;
@@ -2547,7 +2594,7 @@ export function useBulkStorageInstaller({
               filename: finalName,
               destinationFolder: writeFolderRel,
               currentFileBytes: 0,
-              currentFileTotalBytes: target.sizeBytes > 0 ? target.sizeBytes : null,
+              currentFileTotalBytes: null,
               bytesPerSec: null,
               overridePercent: 0,
             });
@@ -2564,7 +2611,7 @@ export function useBulkStorageInstaller({
                   filename: finalName,
                   destinationFolder: writeFolderRel,
                   currentFileBytes: 0,
-                  currentFileTotalBytes: snap.outputBytes ?? (target.sizeBytes > 0 ? target.sizeBytes : null),
+                  currentFileTotalBytes: snap.outputBytes ?? null,
                   bytesPerSec: null,
                   overridePercent: snap.percent !== null ? Math.round(snap.percent) : null,
                 });
@@ -2573,14 +2620,19 @@ export function useBulkStorageInstaller({
             if (signal.aborted) {
               throw new DOMException('Installation canceled by user.', 'AbortError');
             }
+            const compressedChdBytes =
+              chdJob.outputBytes && chdJob.outputBytes > 0 ? chdJob.outputBytes : null;
+            if (compressedChdBytes !== null) {
+              targetExpectedBytes.set(targetId, compressedChdBytes);
+            }
             const url = `/api/items/${row.itemId}/export-chd?jobId=${encodeURIComponent(chdJob.jobId)}&name=${encodeURIComponent(finalName)}`;
             let latestFileBytes = 0;
-            let latestFileTotal: number | null = chdJob.outputBytes ?? null;
+            let latestFileTotal: number | null = compressedChdBytes;
             let latestSpeed: number | null = null;
-            rowBytes += await streamHttpPayloadToSdFile(url, destDirHandle, finalName, {
+            const chdWrittenBytes = await streamHttpPayloadToSdFile(url, destDirHandle, finalName, {
               signal,
               hadExistingFile: cardStatus.exactMatch,
-              expectedBytes: chdJob.outputBytes ?? null,
+              expectedBytes: compressedChdBytes,
               onStage: (stage) =>
                 emitTransferUpdate({
                   stage,
@@ -2594,6 +2646,9 @@ export function useBulkStorageInstaller({
                 latestFileBytes = prog.bytesWritten;
                 latestFileTotal = prog.totalBytes;
                 latestSpeed = prog.bytesPerSec;
+                if (prog.totalBytes && prog.totalBytes > 0) {
+                  targetExpectedBytes.set(targetId, prog.totalBytes);
+                }
                 emitTransferUpdate({
                   stage: 'writing',
                   filename: finalName,
@@ -2605,6 +2660,10 @@ export function useBulkStorageInstaller({
               },
               onDebug: (msg, detail) => emitSdDebug(msg, detail),
             });
+            rowBytes += chdWrittenBytes;
+            if (chdWrittenBytes > 0) {
+              targetExpectedBytes.set(targetId, chdWrittenBytes);
+            }
             registerWrittenEntryInScan(
               scan,
               finalName,
