@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.48.2] - 2026-11-29
+
+- Fixed Catalog filter dropdown counts showing unfiltered global catalog totals instead of reflecting the currently selected filters:
+  - **Context-Aware Disjunctive & Conjunctive Facets (`db.ts`, `types.ts`)**: Updated `Systems`, `Types`, `Genres`, `Regions`, `Languages`, `Sources`, `Status`, `Collections`, and `Pinned`/`Ignored` override counts to compute strictly from the active filter context (applying all other active filters in `Any (OR)` mode so you see exact counts for each choice within your current slice, and intersecting with currently selected values in `All (AND)` mode, with full `Matches Sync Rules` parity).
+  - **Clean Zero-Match Filtering (`CatalogPanel.tsx`, `MultiSelectFilterDropdown.tsx`)**: Scoped dropdown options to values that exist in the current filtered slice while preserving any already-selected values with an explicit `0` count so they remain easy to inspect and uncheck.
+
 ## [1.48.1] - 2026-11-27
 
 - Fixed multi-arch Docker image build failure when installing `mame-tools` (`chdman`) on `node:22-alpine`:

@@ -2804,15 +2804,22 @@ export function CatalogPanel({
     });
   };
 
-  const systemOptions = useMemo<FilterDropdownOption[]>(
-    () =>
-      status.systems.map((sys) => ({
-        value: sys.systemName,
-        label: sys.systemName,
-        count: sys.totalItems,
-      })),
-    [status.systems],
-  );
+  const systemOptions = useMemo<FilterDropdownOption[]>(() => {
+    const counts = facets.counts?.systems;
+    const selectedSet = new Set(systems);
+    return status.systems
+      .map((sys) => {
+        const filteredCount = counts
+          ? (counts[sys.systemName] ?? counts[sys.systemName.toLowerCase()] ?? 0)
+          : sys.totalItems;
+        return {
+          value: sys.systemName,
+          label: sys.systemName,
+          count: filteredCount,
+        };
+      })
+      .filter((opt) => !counts || opt.count > 0 || selectedSet.has(opt.value));
+  }, [status.systems, facets.counts?.systems, systems]);
 
   const tagOptions = useMemo<FilterDropdownOption[]>(
     () =>
@@ -2880,17 +2887,17 @@ export function CatalogPanel({
       {
         value: 'needs_retry',
         label: 'Needs Attention (Failed & Partial)',
-        count: counts?.needs_retry ?? status.totals.failedItems,
+        count: counts ? (counts.needs_retry ?? 0) : status.totals.failedItems,
       },
       {
         value: 'partial',
         label: 'Partial',
-        count: counts?.partial,
+        count: counts ? (counts.partial ?? 0) : undefined,
       },
       {
         value: 'failed',
         label: 'Failed',
-        count: counts?.failed,
+        count: counts ? (counts.failed ?? 0) : undefined,
       },
     ];
     if ((counts?.queued ?? 0) > 0 || statuses.includes('queued')) {
@@ -4216,11 +4223,15 @@ export function CatalogPanel({
                   <option value="__favorites__">
                     ★ Favorites ({(facets.counts?.favorites ?? status.totals.favoriteItems ?? 0).toLocaleString()})
                   </option>
-                  {collections.map((col) => (
-                    <option key={col.id} value={`col:${col.id}`}>
-                      {col.name} ({col.itemCount.toLocaleString()})
-                    </option>
-                  ))}
+                  {collections.map((col) => {
+                    const filteredCount = facets.counts?.collections?.[String(col.id)];
+                    const displayCount = typeof filteredCount === 'number' ? filteredCount : col.itemCount;
+                    return (
+                      <option key={col.id} value={`col:${col.id}`}>
+                        {col.name} ({displayCount.toLocaleString()})
+                      </option>
+                    );
+                  })}
                   <option value="__new__">+ New Collection…</option>
                 </select>
 

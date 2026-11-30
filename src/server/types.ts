@@ -261,12 +261,14 @@ export type CatalogDownloadedFilter = 'all' | 'only' | 'exclude';
 export type CatalogInstalledFilter = 'all' | 'only' | 'exclude' | 'outdated';
 
 export interface CatalogFacetCounts {
+  systems?: Record<string, number>;
   tags: Record<string, number>;
   genres: Record<string, number>;
   regions: Record<string, number>;
   languages: Record<string, number>;
   sources: Record<string, number>;
   statuses: Record<string, number>;
+  collections?: Record<string, number>;
   downloaded?: {
     downloaded: number;
     notDownloaded: number;

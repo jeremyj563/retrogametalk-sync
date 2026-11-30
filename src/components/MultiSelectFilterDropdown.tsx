@@ -49,7 +49,7 @@ export function MultiSelectFilterDropdown({
     const known = new Set(options.map((o) => o.value));
     const missingSelected: FilterDropdownOption[] = selected
       .filter((val) => !known.has(val))
-      .map((val) => ({ value: val, label: val }));
+      .map((val) => ({ value: val, label: val, count: 0 }));
     return missingSelected.length > 0 ? [...missingSelected, ...options] : options;
   }, [options, selected]);
 

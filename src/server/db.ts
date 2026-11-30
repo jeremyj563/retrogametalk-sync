@@ -2633,41 +2633,75 @@ function jsonFacetColumnExpr(columnName: JsonFacetColumn): string {
   return `CASE WHEN json_valid(catalog_releases.${columnName}) THEN catalog_releases.${columnName} ELSE '[]' END`;
 }
 
-function listDistinctJsonFacetWithCounts(columnName: JsonFacetColumn): {
+interface FacetCandidateRow {
+  id: number;
+  system_name: string;
+  release_type: string | null;
+  release_tags_json: string | null;
+  genres_json: string | null;
+  regions_json: string | null;
+  languages_json: string | null;
+  sources_json: string | null;
+  status: string;
+  file_size_bytes: number;
+  sync_override: string | null;
+}
+
+function extractRowJsonFacetValues(row: FacetCandidateRow, columnName: JsonFacetColumn): string[] {
+  const rawJson = row[columnName];
+  const parsed = parseJsonStringArray(rawJson);
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of parsed) {
+    const trimmed = String(item || '').trim();
+    if (!trimmed || seen.has(trimmed)) continue;
+    seen.add(trimmed);
+    out.push(trimmed);
+  }
+  if (out.length === 0 && columnName === 'release_tags_json') {
+    const fallback = String(row.release_type || '').trim() || 'Retail ROM';
+    out.push(fallback);
+  }
+  return out;
+}
+
+function tallyJsonFacetFromRows(
+  rows: readonly FacetCandidateRow[],
+  columnName: JsonFacetColumn,
+): {
   values: string[];
   counts: Record<string, number>;
 } {
-  const expr = jsonFacetColumnExpr(columnName);
-  const rows = getDb()
-    .prepare(
-      `SELECT
-        TRIM(CAST(je.value AS TEXT)) AS val,
-        COUNT(DISTINCT catalog_releases.id) AS cnt
-      FROM catalog_releases, json_each(${expr}) AS je
-      WHERE je.value IS NOT NULL AND TRIM(CAST(je.value AS TEXT)) != ''
-      GROUP BY val
-      ORDER BY val COLLATE NOCASE ASC`,
-    )
-    .all() as { val: string; cnt: number }[];
-
-  const values: string[] = [];
   const counts: Record<string, number> = {};
   for (const row of rows) {
-    const val = String(row.val);
-    values.push(val);
-    counts[val] = Number(row.cnt || 0);
+    const vals = extractRowJsonFacetValues(row, columnName);
+    for (const val of vals) {
+      counts[val] = (counts[val] || 0) + 1;
+    }
   }
+  const values = Object.keys(counts).sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base' }),
+  );
   return { values, counts };
 }
 
-function listStatusFacetCounts(): Record<string, number> {
-  const rows = getDb()
-    .prepare('SELECT status, COUNT(*) AS cnt FROM catalog_releases GROUP BY status')
-    .all() as { status: string; cnt: number }[];
+function tallySystemFacetCountsFromRows(rows: readonly FacetCandidateRow[]): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const row of rows) {
+    const rawName = String(row.system_name || '').trim();
+    if (!rawName) continue;
+    const canonical = (canonicalizeSystemSlug(rawName) || rawName).toLowerCase();
+    counts[canonical] = (counts[canonical] || 0) + 1;
+  }
+  return counts;
+}
 
+function tallyStatusFacetCountsFromRows(rows: readonly FacetCandidateRow[]): Record<string, number> {
   const raw: Record<string, number> = {};
   for (const row of rows) {
-    raw[String(row.status)] = Number(row.cnt || 0);
+    const st = String(row.status || '');
+    if (!st) continue;
+    raw[st] = (raw[st] || 0) + 1;
   }
 
   return {
@@ -2680,6 +2714,59 @@ function listStatusFacetCounts(): Record<string, number> {
     queued: raw.queued || 0,
     downloading: raw.downloading || 0,
   };
+}
+
+function tallyCollectionFacetCountsFromRows(rows: readonly FacetCandidateRow[]): Record<string, number> {
+  const allCols = getDb()
+    .prepare('SELECT id FROM user_collections')
+    .all() as { id: number }[];
+  if (allCols.length === 0) return {};
+
+  const counts: Record<string, number> = {};
+  for (const col of allCols) {
+    counts[String(col.id)] = 0;
+  }
+  if (rows.length === 0) return counts;
+
+  const matchedIds = new Set<number>(rows.map((r) => Number(r.id)));
+  const memberships = getDb()
+    .prepare('SELECT collection_id, release_id FROM user_collection_items')
+    .all() as { collection_id: number; release_id: number }[];
+  for (const m of memberships) {
+    if (matchedIds.has(Number(m.release_id))) {
+      const key = String(m.collection_id);
+      if (key in counts) {
+        counts[key] += 1;
+      }
+    }
+  }
+  return counts;
+}
+
+function loadScopedFacetRows(
+  scopedParams: CatalogQueryFilterParams,
+  cfg: ScraperConfigPublic,
+  ruleIndexMap?: Map<number, CachedReleaseRuleData>,
+): FacetCandidateRow[] {
+  const { where, args } = buildCatalogWhereAndOrder(scopedParams, cfg);
+  const rows = getDb()
+    .prepare(
+      `SELECT id, system_name, release_type, release_tags_json, genres_json, regions_json, languages_json, sources_json, status, file_size_bytes, sync_override
+       FROM catalog_releases ${where}`,
+    )
+    .all(...args) as FacetCandidateRow[];
+
+  if (scopedParams.syncRules) {
+    const indexMap = ruleIndexMap ?? loadAllReleaseRuleIndexMap();
+    const allowedTypes = normalizeAllowedReleaseTypes(cfg.allowedReleaseTypes);
+    return filterRuleMatchedRowsByDownloadedState(
+      filterCandidateRowsBySyncRules(rows, cfg, indexMap),
+      scopedParams.downloaded,
+      allowedTypes,
+      indexMap,
+    );
+  }
+  return rows;
 }
 
 interface CachedReleaseFileCoverage {
@@ -3466,14 +3553,23 @@ function listCurationFacetCounts(
     favorites = Number(favRow?.fav_cnt || 0);
   }
 
+  const overrideScopedParams: CatalogQueryFilterParams = {
+    ...params,
+    syncOverride: undefined,
+    syncRules: undefined,
+  };
+  const { where: overrideWhere, args: overrideArgs } = buildCatalogWhereAndOrder(
+    overrideScopedParams,
+    resolvedCfg,
+  );
   const overrideRow = getDb()
     .prepare(
       `SELECT
          SUM(CASE WHEN sync_override = 'pin' THEN 1 ELSE 0 END) AS pinned_cnt,
          SUM(CASE WHEN sync_override = 'ignore' THEN 1 ELSE 0 END) AS ignored_cnt
-       FROM catalog_releases`,
+       FROM catalog_releases ${overrideWhere}`,
     )
-    .get() as { pinned_cnt: number | null; ignored_cnt: number | null } | undefined;
+    .get(...overrideArgs) as { pinned_cnt: number | null; ignored_cnt: number | null } | undefined;
 
   return {
     favorites,
@@ -4223,12 +4319,72 @@ export function queryRepositoryItems(
   const collectionsMap = loadCollectionIdsByReleaseIds(releaseIds);
   const deviceInstallsMap = loadDeviceInstallsByReleaseIds(releaseIds);
 
-  const tagsFacet = listDistinctJsonFacetWithCounts('release_tags_json');
-  const genresFacet = listDistinctJsonFacetWithCounts('genres_json');
-  const regionsFacet = listDistinctJsonFacetWithCounts('regions_json');
-  const languagesFacet = listDistinctJsonFacetWithCounts('languages_json');
-  const sourcesFacet = listDistinctJsonFacetWithCounts('sources_json');
-  const statusCounts = listStatusFacetCounts();
+  const facetRowCache = new Map<string, FacetCandidateRow[]>();
+  const getFacetRows = (
+    cacheKey: string,
+    buildParams: () => CatalogQueryFilterParams,
+  ): FacetCandidateRow[] => {
+    const cached = facetRowCache.get(cacheKey);
+    if (cached) return cached;
+    const loaded = loadScopedFacetRows(buildParams(), cfg, ruleIndexMap);
+    facetRowCache.set(cacheKey, loaded);
+    return loaded;
+  };
+
+  const hasSystemFilter = normalizeFilterList(params.system).length > 0;
+  const hasTagFilter = normalizeFilterList(params.tag).length > 0;
+  const hasGenreFilter = normalizeFilterList(params.genre).length > 0;
+  const hasRegionFilter = normalizeFilterList(params.region).length > 0;
+  const hasLanguageFilter = normalizeFilterList(params.language).length > 0;
+  const hasSourceFilter = normalizeFilterList(params.source).length > 0;
+  const hasStatusFilter = normalizeFilterList(params.status).length > 0;
+  const hasCollectionFilter =
+    params.collectionId !== undefined && Number.isInteger(params.collectionId) && params.collectionId > 0;
+
+  const tagIsAllMode = normalizeMatchMode(params.tagMode) === 'all';
+  const genreIsAllMode = normalizeMatchMode(params.genreMode) === 'all';
+  const regionIsAllMode = normalizeMatchMode(params.regionMode) === 'all';
+  const languageIsAllMode = normalizeMatchMode(params.languageMode) === 'all';
+  const sourceIsAllMode = normalizeMatchMode(params.sourceMode) === 'all';
+
+  const systemRows = hasSystemFilter
+    ? getFacetRows('omit:system', () => ({ ...params, system: undefined }))
+    : getFacetRows('base', () => params);
+  const tagRows =
+    hasTagFilter && !tagIsAllMode
+      ? getFacetRows('omit:tag', () => ({ ...params, tag: undefined }))
+      : getFacetRows('base', () => params);
+  const genreRows =
+    hasGenreFilter && !genreIsAllMode
+      ? getFacetRows('omit:genre', () => ({ ...params, genre: undefined }))
+      : getFacetRows('base', () => params);
+  const regionRows =
+    hasRegionFilter && !regionIsAllMode
+      ? getFacetRows('omit:region', () => ({ ...params, region: undefined }))
+      : getFacetRows('base', () => params);
+  const languageRows =
+    hasLanguageFilter && !languageIsAllMode
+      ? getFacetRows('omit:language', () => ({ ...params, language: undefined }))
+      : getFacetRows('base', () => params);
+  const sourceRows =
+    hasSourceFilter && !sourceIsAllMode
+      ? getFacetRows('omit:source', () => ({ ...params, source: undefined }))
+      : getFacetRows('base', () => params);
+  const statusRows = hasStatusFilter
+    ? getFacetRows('omit:status', () => ({ ...params, status: undefined }))
+    : getFacetRows('base', () => params);
+  const collectionRows = hasCollectionFilter
+    ? getFacetRows('omit:collection', () => ({ ...params, collectionId: undefined }))
+    : getFacetRows('base', () => params);
+
+  const systemCounts = tallySystemFacetCountsFromRows(systemRows);
+  const tagsFacet = tallyJsonFacetFromRows(tagRows, 'release_tags_json');
+  const genresFacet = tallyJsonFacetFromRows(genreRows, 'genres_json');
+  const regionsFacet = tallyJsonFacetFromRows(regionRows, 'regions_json');
+  const languagesFacet = tallyJsonFacetFromRows(languageRows, 'languages_json');
+  const sourcesFacet = tallyJsonFacetFromRows(sourceRows, 'sources_json');
+  const statusCounts = tallyStatusFacetCountsFromRows(statusRows);
+  const collectionCounts = tallyCollectionFacetCountsFromRows(collectionRows);
   const downloadedCounts = listDownloadedFacetCounts(params, cfg, ruleIndexMap);
   const installedCounts = listInstalledFacetCounts(params, cfg, ruleIndexMap);
   const syncRulesMatched = listSyncRulesMatchedFacetCount(params, cfg, ruleIndexMap);
@@ -4236,12 +4392,14 @@ export function queryRepositoryItems(
   const ratingsCounts = listRatingsFacetCounts(params, cfg, ruleIndexMap);
 
   const counts: CatalogFacetCounts = {
+    systems: systemCounts,
     tags: tagsFacet.counts,
     genres: genresFacet.counts,
     regions: regionsFacet.counts,
     languages: languagesFacet.counts,
     sources: sourcesFacet.counts,
     statuses: statusCounts,
+    collections: collectionCounts,
     downloaded: downloadedCounts,
     installed: installedCounts,
     syncRulesMatched,
