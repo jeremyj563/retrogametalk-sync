@@ -3019,6 +3019,7 @@ export function OverviewPanel({
       <GameDetailDrawer
         item={activeDetailItem}
         activeRun={Boolean(status.activeRun)}
+        activeRunRecord={status.activeRun}
         activeTransfer={activeDetailTransfer}
         canSync={Boolean(status.auth.hasCompletedLogin)}
         retryingItem={activeRetryItemId === activeDetailItem?.id}

@@ -81,6 +81,7 @@ import {
 import { reportAchievementEvent } from '../utils/achievementsClient';
 import type { ResolvedItemDeviceInstallState } from '../utils/deviceInstallView';
 import { readJsonSafely } from '../utils/http';
+import { evaluateRetryAvailability, type ActiveRunLike } from '../utils/retryActionState';
 import {
   formatQuickInstallTooltip,
   INSTALL_OPTIONS_SINGLE_TOOLTIP,
@@ -103,6 +104,7 @@ export interface GameDetailNavigation {
 interface GameDetailDrawerProps {
   item: RepositoryItemRecord | null;
   activeRun: boolean;
+  activeRunRecord?: ActiveRunLike | null;
   activeTransfer?: ActiveTransferState | null;
   canSync: boolean;
   retryingItem?: boolean;
@@ -306,6 +308,7 @@ function LazyScreenshotTile({
 export function GameDetailDrawer({
   item: activeItem,
   activeRun,
+  activeRunRecord = null,
   activeTransfer = null,
   canSync,
   retryingItem = false,
@@ -338,6 +341,17 @@ export function GameDetailDrawer({
   onCreateCollection,
 }: GameDetailDrawerProps) {
   const [renderedItem, setRenderedItem] = useState<RepositoryItemRecord | null>(activeItem);
+  const effectiveActiveRun: ActiveRunLike | null = activeRunRecord ?? (activeRun ? {} : null);
+  const liveRetryAvailability = evaluateRetryAvailability({
+    activeRun: effectiveActiveRun,
+    hasCompletedLogin: canSync,
+    isDryRun: false,
+  });
+  const dryRunRetryAvailability = evaluateRetryAvailability({
+    activeRun: effectiveActiveRun,
+    hasCompletedLogin: canSync,
+    isDryRun: true,
+  });
   const [renderedNavigation, setRenderedNavigation] = useState<GameDetailNavigation | null>(activeNavigation);
   const [phase, setPhase] = useState<DrawerPhase>(activeItem ? 'entering' : 'closed');
   const [swapDir, setSwapDir] = useState<DrawerSwapDirection>('none');
@@ -2377,8 +2391,14 @@ export function GameDetailDrawer({
                           ) : file.status === 'failed' ? (
                             <button
                               type="button"
-                              disabled={retryingKey !== null || retryingItem || activeRun || !canSync}
-                              title={!canSync ? 'Verify login in System Settings before retrying' : undefined}
+                              disabled={retryingKey !== null || retryingItem || !liveRetryAvailability.allowed}
+                              title={
+                                liveRetryAvailability.blockedReason
+                                  ? liveRetryAvailability.blockedReason
+                                  : liveRetryAvailability.willAppendToActiveRun
+                                    ? `Queue retry into active ${liveRetryAvailability.activeRunLabel}`
+                                    : 'Re-fetch download link and retry this file'
+                              }
                               onClick={() => void handleRetry(file.id, false)}
                               className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-crt-phosphor/60 text-crt-phosphor hover:bg-crt-phosphor/10 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap shrink-0 cursor-pointer"
                             >
@@ -3171,8 +3191,14 @@ export function GameDetailDrawer({
                 {footerPlan.primaryAction === 'retry_failed' && (
                   <button
                     type="button"
-                    disabled={retryingKey !== null || retryingItem || activeRun || !canSync}
-                    title={!canSync ? 'Verify login in System Settings before retrying' : undefined}
+                    disabled={retryingKey !== null || retryingItem || !liveRetryAvailability.allowed}
+                    title={
+                      liveRetryAvailability.blockedReason
+                        ? liveRetryAvailability.blockedReason
+                        : liveRetryAvailability.willAppendToActiveRun
+                          ? `Queue retry into active ${liveRetryAvailability.activeRunLabel}`
+                          : 'Re-fetch download links and retry failed files'
+                    }
                     onClick={() => void handleRetry(undefined, false)}
                     className="crt-cta-beam inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-crt-phosphor text-crt-bg hover:brightness-110 rounded transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                   >
@@ -3390,7 +3416,14 @@ export function GameDetailDrawer({
                             <button
                               type="button"
                               role="menuitem"
-                              disabled={retryingKey !== null || retryingItem || activeRun || !canSync}
+                              disabled={retryingKey !== null || retryingItem || !liveRetryAvailability.allowed}
+                              title={
+                                liveRetryAvailability.blockedReason
+                                  ? liveRetryAvailability.blockedReason
+                                  : liveRetryAvailability.willAppendToActiveRun
+                                    ? `Queue retry into active ${liveRetryAvailability.activeRunLabel}`
+                                    : 'Retry failed or missing files for this release'
+                              }
                               onClick={() => {
                                 setMoreMenuOpen(false);
                                 void handleRetry(undefined, false);
@@ -3412,7 +3445,12 @@ export function GameDetailDrawer({
                             <button
                               type="button"
                               role="menuitem"
-                              disabled={retryingKey !== null || retryingItem || activeRun || !canSync}
+                              disabled={retryingKey !== null || retryingItem || !dryRunRetryAvailability.allowed}
+                              title={
+                                dryRunRetryAvailability.blockedReason
+                                  ? dryRunRetryAvailability.blockedReason
+                                  : 'Verify fresh download links without downloading files'
+                              }
                               onClick={() => {
                                 setMoreMenuOpen(false);
                                 void handleRetry(undefined, true);

@@ -2049,6 +2049,15 @@ export function markCatalogItemsQueuedDetailed(
             WHERE id = ?
           `)
           .run(runId ?? null, releaseId);
+      } else if (row.status === 'partial') {
+        getDb()
+          .prepare(`
+            UPDATE catalog_releases
+            SET error_message = NULL,
+                last_run_id = COALESCE(?, last_run_id)
+            WHERE id = ?
+          `)
+          .run(runId ?? null, releaseId);
       }
 
       recomputeReleaseRollup(releaseId);
@@ -2065,6 +2074,39 @@ export function markCatalogItemsQueued(
   runId?: number | null,
 ): number[] {
   return markCatalogItemsQueuedDetailed(ids, runId).queuedIds;
+}
+
+/**
+ * Marks a single release file as `queued` (clearing any previous error message)
+ * and recomputes the parent release rollup so an active download or retry run
+ * picks up that file immediately.
+ */
+export function markReleaseFileQueuedForRetry(
+  releaseId: number,
+  fileId: number,
+  runId?: number | null,
+): void {
+  const tx = getDb().transaction(() => {
+    getDb()
+      .prepare(`
+        UPDATE catalog_release_files
+        SET status = 'queued',
+            error_message = NULL,
+            last_run_id = COALESCE(?, last_run_id)
+        WHERE id = ? AND release_id = ?
+      `)
+      .run(runId ?? null, fileId, releaseId);
+    getDb()
+      .prepare(`
+        UPDATE catalog_releases
+        SET error_message = NULL,
+            last_run_id = COALESCE(?, last_run_id)
+        WHERE id = ?
+      `)
+      .run(runId ?? null, releaseId);
+    recomputeReleaseRollup(releaseId);
+  });
+  tx();
 }
 
 /**

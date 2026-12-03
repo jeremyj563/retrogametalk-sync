@@ -314,6 +314,29 @@ export class RollingThroughputMeter {
 }
 
 /**
+ * Raised when an active archive download stream receives zero bytes for longer
+ * than the configured inactivity/stall timeout window.
+ */
+export class StreamIdleTimeoutError extends Error {
+  readonly code = 'ETIMEDOUT';
+  readonly idleTimeoutMs: number;
+
+  constructor(idleTimeoutMs: number) {
+    const secs = Math.max(1, Math.round(idleTimeoutMs / 1000));
+    super(`Download stream stalled (no data received for ${secs}s)`);
+    this.name = 'ReadTimeout';
+    this.idleTimeoutMs = idleTimeoutMs;
+  }
+}
+
+export interface StreamResponseOptions {
+  /** Abort the stream if zero bytes arrive for this many milliseconds. Resets on every chunk. */
+  idleTimeoutMs?: number;
+  /** Optional hook invoked right when an idle stall timeout fires (e.g. to abort the underlying HTTP socket). */
+  onIdleTimeout?: () => void;
+}
+
+/**
  * Streams a Web ReadableStream directly into a pre-opened FileHandle starting at
  * `writeOffset`, invoking `onChunk(bytesWritten, sliceWritten)` as buffers hit disk.
  */
@@ -324,18 +347,32 @@ export async function streamResponseToFileOffset(
   expectedMaxBytes: number | null,
   signal: AbortSignal,
   onChunk: (chunkLen: number, totalWrittenInSlice: number) => void,
+  options?: StreamResponseOptions,
 ): Promise<number> {
   const nodeReadable = Readable.fromWeb(body as unknown as import('node:stream/web').ReadableStream);
   let cursor = writeOffset;
   let writtenInSlice = 0;
+  const idleTimeoutMs =
+    typeof options?.idleTimeoutMs === 'number' && Number.isFinite(options.idleTimeoutMs) && options.idleTimeoutMs > 0
+      ? Math.max(50, Math.round(options.idleTimeoutMs))
+      : 0;
 
   return new Promise<number>((resolve, reject) => {
     let settled = false;
     let writing = false;
     let ended = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
     const queue: Buffer[] = [];
 
+    const clearIdleTimer = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+    };
+
     const cleanup = () => {
+      clearIdleTimer();
       signal.removeEventListener('abort', onAbort);
       nodeReadable.removeAllListeners();
     };
@@ -355,6 +392,20 @@ export async function streamResponseToFileOffset(
       resolve(writtenInSlice);
     };
 
+    const armIdleTimer = () => {
+      if (idleTimeoutMs <= 0 || settled || ended) return;
+      clearIdleTimer();
+      idleTimer = setTimeout(() => {
+        if (settled || ended) return;
+        try {
+          options?.onIdleTimeout?.();
+        } catch {
+          // Best-effort underlying socket abort
+        }
+        fail(new StreamIdleTimeoutError(idleTimeoutMs));
+      }, idleTimeoutMs);
+    };
+
     const onAbort = () => {
       fail(new DOMException('Aborted', 'AbortError'));
     };
@@ -364,6 +415,7 @@ export async function streamResponseToFileOffset(
       return;
     }
     signal.addEventListener('abort', onAbort, { once: true });
+    armIdleTimer();
 
     const pump = async () => {
       if (writing || settled) return;
@@ -396,6 +448,7 @@ export async function streamResponseToFileOffset(
             writtenInSlice += bytesWritten;
             offsetInBuf += bytesWritten;
           }
+          armIdleTimer();
           onChunk(sliceToWrite.length, writtenInSlice);
         }
         writing = false;
@@ -415,6 +468,7 @@ export async function streamResponseToFileOffset(
       if (settled) return;
       const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
       if (buf.length === 0) return;
+      armIdleTimer();
       queue.push(buf);
       if (queue.length >= 6) {
         nodeReadable.pause();
@@ -428,6 +482,7 @@ export async function streamResponseToFileOffset(
 
     nodeReadable.on('end', () => {
       ended = true;
+      clearIdleTimer();
       if (!writing && queue.length === 0) {
         finish();
       } else {

@@ -23,6 +23,7 @@ import type {
 } from '../types';
 import { resolveItemDeviceInstallState } from '../utils/deviceInstallView';
 import { readJsonSafely } from '../utils/http';
+import { evaluateRetryAvailability } from '../utils/retryActionState';
 import { isFileSystemAccessSupported } from '../utils/sdCardFs';
 import { GameDetailDrawer, type GameDetailNavigation } from './GameDetailDrawer';
 
@@ -547,79 +548,104 @@ export function FailedQueueDrawer({
           </div>
 
           <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <button
-              type="button"
-              aria-pressed={retryDryRun}
-              disabled={batchRetrying || Boolean(status.activeRun) || !status.auth.hasCompletedLogin}
-              title="Toggle Dry Run ON to verify fresh download link resolution on RetroGameTalk without downloading archives or modifying status"
-              onClick={() => setRetryDryRun((prev) => !prev)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 ${
-                retryDryRun
-                  ? 'border-crt-amber/80 bg-crt-amber/12 text-crt-amber'
-                  : 'border-crt-border bg-crt-bg text-crt-muted hover:text-crt-text hover:border-crt-border-strong'
-              } disabled:opacity-45 disabled:cursor-not-allowed`}
-            >
-              <span
-                aria-hidden="true"
-                className={`h-3.5 w-3.5 rounded-[3px] border flex items-center justify-center transition-colors shrink-0 ${
-                  retryDryRun
-                    ? 'border-crt-amber bg-crt-amber text-crt-bg'
-                    : 'border-crt-border-strong bg-crt-surface'
-                }`}
-              >
-                {retryDryRun && <Check className="h-2.5 w-2.5 stroke-[3]" />}
-              </span>
-              <FlaskConical className="h-3.5 w-3.5 shrink-0" />
-              <span>Dry Run</span>
-            </button>
+            {(() => {
+              const retryAvailability = evaluateRetryAvailability({
+                activeRun: status.activeRun,
+                hasCompletedLogin: status.auth.hasCompletedLogin,
+                isDryRun: retryDryRun,
+              });
+              const dryRunAvailability = evaluateRetryAvailability({
+                activeRun: status.activeRun,
+                hasCompletedLogin: status.auth.hasCompletedLogin,
+                isDryRun: true,
+              });
+              const dryRunToggleDisabled = batchRetrying || (!retryDryRun && !dryRunAvailability.allowed);
 
-            <button
-              type="button"
-              disabled={
-                status.totals.failedItems === 0 ||
-                batchRetrying ||
-                Boolean(status.activeRun) ||
-                !status.auth.hasCompletedLogin
-              }
-              title={
-                !status.auth.hasCompletedLogin
-                  ? 'Verify login in System Settings before retrying failed downloads'
-                  : status.activeRun
-                    ? 'Wait for or stop the active sync run first'
-                    : retryDryRun
-                      ? 'Verify fresh download link resolution across failed/partial releases without downloading files'
-                      : systemFilter !== 'all'
-                        ? `Retry all failed and partial releases in ${systemFilter}`
-                        : 'Retry all failed and partial releases'
-              }
-              onClick={() => void handleBatchRetry()}
-              className={`crt-cta-beam inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-crt-bg rounded transition-colors whitespace-nowrap shrink-0 tabular-nums disabled:opacity-45 disabled:cursor-not-allowed ${
-                retryDryRun
-                  ? 'bg-crt-amber hover:brightness-110'
-                  : 'bg-crt-phosphor hover:brightness-110'
-              }`}
-            >
-              {retryDryRun ? (
-                <FlaskConical className={`h-3.5 w-3.5 ${batchRetrying ? 'animate-spin' : ''}`} />
-              ) : (
-                <RotateCcw className={`h-3.5 w-3.5 ${batchRetrying ? 'animate-spin' : ''}`} />
-              )}
-              {batchRetrying
-                ? retryDryRun
-                  ? 'Starting Dry Run...'
-                  : 'Starting Retry...'
-                : retryDryRun
-                  ? systemFilter !== 'all'
-                    ? `Dry Run Failed (${items.length})`
-                    : `Dry Run All Failed (${status.totals.failedItems})`
-                  : systemFilter !== 'all'
-                    ? `Retry Failed (${items.length})`
-                    : `Retry All Failed (${status.totals.failedItems})`}
-            </button>
+              return (
+                <>
+                  <button
+                    type="button"
+                    aria-pressed={retryDryRun}
+                    disabled={dryRunToggleDisabled}
+                    title={
+                      !retryDryRun && dryRunAvailability.blockedReason
+                        ? dryRunAvailability.blockedReason
+                        : 'Toggle Dry Run ON to verify fresh download link resolution on RetroGameTalk without downloading archives or modifying status'
+                    }
+                    onClick={() => setRetryDryRun((prev) => !prev)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      retryDryRun
+                        ? 'border-crt-amber/80 bg-crt-amber/12 text-crt-amber'
+                        : 'border-crt-border bg-crt-bg text-crt-muted hover:text-crt-text hover:border-crt-border-strong'
+                    } disabled:opacity-45 disabled:cursor-not-allowed`}
+                  >
+                    <span
+                      aria-hidden="true"
+                      className={`h-3.5 w-3.5 rounded-[3px] border flex items-center justify-center transition-colors shrink-0 ${
+                        retryDryRun
+                          ? 'border-crt-amber bg-crt-amber text-crt-bg'
+                          : 'border-crt-border-strong bg-crt-surface'
+                      }`}
+                    >
+                      {retryDryRun && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                    </span>
+                    <FlaskConical className="h-3.5 w-3.5 shrink-0" />
+                    <span>Dry Run</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={
+                      status.totals.failedItems === 0 ||
+                      batchRetrying ||
+                      !retryAvailability.allowed
+                    }
+                    title={
+                      retryAvailability.blockedReason
+                        ? retryAvailability.blockedReason
+                        : retryDryRun
+                          ? 'Verify fresh download link resolution across failed/partial releases without downloading files'
+                          : retryAvailability.willAppendToActiveRun
+                            ? systemFilter !== 'all'
+                              ? `Queue all failed and partial releases in ${systemFilter} into active ${retryAvailability.activeRunLabel}`
+                              : `Queue all failed and partial releases into active ${retryAvailability.activeRunLabel}`
+                            : systemFilter !== 'all'
+                              ? `Retry all failed and partial releases in ${systemFilter}`
+                              : 'Retry all failed and partial releases'
+                    }
+                    onClick={() => void handleBatchRetry()}
+                    className={`crt-cta-beam inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-crt-bg rounded transition-colors whitespace-nowrap shrink-0 tabular-nums cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                      retryDryRun
+                        ? 'bg-crt-amber hover:brightness-110'
+                        : 'bg-crt-phosphor hover:brightness-110'
+                    }`}
+                  >
+                    {retryDryRun ? (
+                      <FlaskConical className={`h-3.5 w-3.5 ${batchRetrying ? 'animate-spin' : ''}`} />
+                    ) : (
+                      <RotateCcw className={`h-3.5 w-3.5 ${batchRetrying ? 'animate-spin' : ''}`} />
+                    )}
+                    {batchRetrying
+                      ? retryDryRun
+                        ? 'Starting Dry Run...'
+                        : retryAvailability.willAppendToActiveRun
+                          ? 'Queueing Retry...'
+                          : 'Starting Retry...'
+                      : retryDryRun
+                        ? systemFilter !== 'all'
+                          ? `Dry Run Failed (${items.length})`
+                          : `Dry Run All Failed (${status.totals.failedItems})`
+                        : systemFilter !== 'all'
+                          ? `Retry Failed (${items.length})`
+                          : `Retry All Failed (${status.totals.failedItems})`}
+                  </button>
+                </>
+              );
+            })()}
             <button
               type="button"
               onClick={() => void loadFailedQueue(false)}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border border-crt-border bg-crt-bg hover:bg-crt-elevated text-crt-text rounded transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border border-crt-border bg-crt-bg hover:bg-crt-elevated text-crt-text rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               <RefreshCw className="h-3.5 w-3.5" />
               Refresh
@@ -699,6 +725,35 @@ export function FailedQueueDrawer({
           </span>
         </div>
 
+        {/* Inline Retry Availability / Active Queue Notice */}
+        {(() => {
+          const retryAvailability = evaluateRetryAvailability({
+            activeRun: status.activeRun,
+            hasCompletedLogin: status.auth.hasCompletedLogin,
+            isDryRun: retryDryRun,
+          });
+          if (retryAvailability.blockedReason) {
+            return (
+              <div className="px-5 py-2.5 border-b border-crt-amber/40 bg-crt-amber/10 flex flex-wrap items-center gap-2 text-xs text-crt-amber">
+                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                <span>{retryAvailability.blockedReason}</span>
+              </div>
+            );
+          }
+          if (retryAvailability.willAppendToActiveRun) {
+            return (
+              <div className="px-5 py-2 border-b border-crt-phosphor/30 bg-crt-phosphor/5 flex flex-wrap items-center gap-2 text-xs text-crt-muted">
+                <RotateCcw className="h-3.5 w-3.5 text-crt-phosphor shrink-0" />
+                <span>
+                  <span className="text-crt-phosphor font-medium">{retryAvailability.activeRunLabel}</span> is currently
+                  active — clicking Retry will queue failed releases directly into the running queue.
+                </span>
+              </div>
+            );
+          }
+          return null;
+        })()}
+
         {/* Contextual Bulk Selection Bar */}
         {selectedIds.size > 0 && (
           <div className="px-5 py-2.5 border-b border-crt-border bg-crt-bg flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
@@ -706,25 +761,41 @@ export function FailedQueueDrawer({
               {selectedIds.size} item{selectedIds.size === 1 ? '' : 's'} selected
             </span>
             <div className="flex flex-wrap items-center gap-2">
-              {!confirmBulkDelete && (
-                <button
-                  type="button"
-                  disabled={batchRetrying || Boolean(status.activeRun) || !status.auth.hasCompletedLogin}
-                  onClick={() => void handleBatchRetry(Array.from(selectedIds))}
-                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed ${
-                    retryDryRun
-                      ? 'border-crt-amber/80 text-crt-amber hover:bg-crt-amber/10'
-                      : 'border-crt-phosphor/70 text-crt-phosphor hover:bg-crt-phosphor/10'
-                  }`}
-                >
-                  {retryDryRun ? (
-                    <FlaskConical className="h-3.5 w-3.5" />
-                  ) : (
-                    <RotateCcw className="h-3.5 w-3.5" />
-                  )}
-                  {retryDryRun ? `Dry Run Selected (${selectedIds.size})` : `Retry Selected (${selectedIds.size})`}
-                </button>
-              )}
+              {!confirmBulkDelete && (() => {
+                const retryAvailability = evaluateRetryAvailability({
+                  activeRun: status.activeRun,
+                  hasCompletedLogin: status.auth.hasCompletedLogin,
+                  isDryRun: retryDryRun,
+                });
+                return (
+                  <button
+                    type="button"
+                    disabled={batchRetrying || !retryAvailability.allowed}
+                    title={
+                      retryAvailability.blockedReason
+                        ? retryAvailability.blockedReason
+                        : retryDryRun
+                          ? `Dry-run link verification for ${selectedIds.size} selected release${selectedIds.size === 1 ? '' : 's'}`
+                          : retryAvailability.willAppendToActiveRun
+                            ? `Queue ${selectedIds.size} selected release${selectedIds.size === 1 ? '' : 's'} into active ${retryAvailability.activeRunLabel}`
+                            : `Retry ${selectedIds.size} selected release${selectedIds.size === 1 ? '' : 's'}`
+                    }
+                    onClick={() => void handleBatchRetry(Array.from(selectedIds))}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                      retryDryRun
+                        ? 'border-crt-amber/80 text-crt-amber hover:bg-crt-amber/10'
+                        : 'border-crt-phosphor/70 text-crt-phosphor hover:bg-crt-phosphor/10'
+                    }`}
+                  >
+                    {retryDryRun ? (
+                      <FlaskConical className="h-3.5 w-3.5" />
+                    ) : (
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    )}
+                    {retryDryRun ? `Dry Run Selected (${selectedIds.size})` : `Retry Selected (${selectedIds.size})`}
+                  </button>
+                );
+              })()}
               {confirmBulkDelete ? (
                 <>
                   <button
@@ -909,41 +980,51 @@ export function FailedQueueDrawer({
                         onClick={(e) => e.stopPropagation()}
                       >
                         <div className="inline-flex items-center justify-end gap-2">
-                          <button
-                            type="button"
-                            disabled={
-                              effectiveRetryingId === item.id ||
-                              batchRetrying ||
-                              Boolean(status.activeRun) ||
-                              !status.auth.hasCompletedLogin
-                            }
-                            title={
-                              !status.auth.hasCompletedLogin
-                                ? 'Verify login in System Settings before retrying'
-                                : retryDryRun
-                                  ? 'Dry-run: verify fresh download link resolution without downloading files'
-                                  : 'Re-fetch download link and retry failed/missing files'
-                            }
-                            onClick={() => void handleRetry(item.id, undefined, { dryRun: retryDryRun })}
-                            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed ${
-                              retryDryRun
-                                ? 'border-crt-amber/70 hover:border-crt-amber text-crt-amber bg-crt-amber/5'
-                                : 'border-crt-border hover:border-crt-phosphor text-crt-text'
-                            }`}
-                          >
-                            {retryDryRun ? (
-                              <FlaskConical className={`h-3 w-3 ${effectiveRetryingId === item.id ? 'animate-spin' : ''}`} />
-                            ) : (
-                              <RotateCcw className={`h-3 w-3 ${effectiveRetryingId === item.id ? 'animate-spin' : ''}`} />
-                            )}
-                            {effectiveRetryingId === item.id
-                              ? retryDryRun
-                                ? 'Checking...'
-                                : 'Retrying...'
-                              : retryDryRun
-                                ? 'Dry Run'
-                                : 'Retry'}
-                          </button>
+                          {(() => {
+                            const rowRetryAvailability = evaluateRetryAvailability({
+                              activeRun: status.activeRun,
+                              hasCompletedLogin: status.auth.hasCompletedLogin,
+                              isDryRun: retryDryRun,
+                            });
+                            return (
+                              <button
+                                type="button"
+                                disabled={
+                                  effectiveRetryingId === item.id ||
+                                  batchRetrying ||
+                                  !rowRetryAvailability.allowed
+                                }
+                                title={
+                                  rowRetryAvailability.blockedReason
+                                    ? rowRetryAvailability.blockedReason
+                                    : retryDryRun
+                                      ? 'Dry-run: verify fresh download link resolution without downloading files'
+                                      : rowRetryAvailability.willAppendToActiveRun
+                                        ? `Queue retry into active ${rowRetryAvailability.activeRunLabel}`
+                                        : 'Re-fetch download link and retry failed/missing files'
+                                }
+                                onClick={() => void handleRetry(item.id, undefined, { dryRun: retryDryRun })}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed ${
+                                  retryDryRun
+                                    ? 'border-crt-amber/70 hover:border-crt-amber text-crt-amber bg-crt-amber/5'
+                                    : 'border-crt-border hover:border-crt-phosphor text-crt-text'
+                                }`}
+                              >
+                                {retryDryRun ? (
+                                  <FlaskConical className={`h-3 w-3 ${effectiveRetryingId === item.id ? 'animate-spin' : ''}`} />
+                                ) : (
+                                  <RotateCcw className={`h-3 w-3 ${effectiveRetryingId === item.id ? 'animate-spin' : ''}`} />
+                                )}
+                                {effectiveRetryingId === item.id
+                                  ? retryDryRun
+                                    ? 'Checking...'
+                                    : 'Retrying...'
+                                  : retryDryRun
+                                    ? 'Dry Run'
+                                    : 'Retry'}
+                              </button>
+                            );
+                          })()}
                           <button
                             type="button"
                             disabled={isDeletingThis}
@@ -972,6 +1053,7 @@ export function FailedQueueDrawer({
       <GameDetailDrawer
         item={activeDetailItem}
         activeRun={Boolean(status.activeRun)}
+        activeRunRecord={status.activeRun}
         activeTransfer={activeDetailTransfer}
         canSync={Boolean(status.auth.hasCompletedLogin)}
         retryingItem={effectiveRetryingId === activeDetailItem?.id}

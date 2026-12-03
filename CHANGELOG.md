@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.51.3] - 2026-12-03
+
+- Fixed large optical disc downloads (such as `psx-iso` `.7z` archives) failing mid-transfer with `reqwest::Error { kind: Decode, source: reqwest::Error { kind: Body, source: TimedOut } }` and fixed Retry buttons being locked out without explanation during active downloads:
+  - **Decoupled Stream Inactivity Timeouts (`rgtClient.ts`, `rangeDownload.ts`)**: Replaced `impit`'s fixed total-request wall-clock timeout (`timeout: null`) on binary archive transfers and byte-range slices with a dedicated response-header timeout plus a per-chunk idle stall timeout (`StreamIdleTimeoutError`), so healthy multi-minute downloads complete uninterrupted while genuinely stalled connections abort and resume cleanly from `.part`.
+  - **Live-Queue Retry Appending & Blocker Clarity (`orchestrator.ts`, `db.ts`, `retryActionState.ts`, `FailedQueueDrawer.tsx`, `CatalogPanel.tsx`, `GameDetailDrawer.tsx`)**: Allowed **Retry**, **Retry Selected**, and **Retry All Failed** actions to append failed/partial releases directly into an already-running download queue or retry run, added explicit tooltips on every Retry control, and surfaced an inline banner in the Failed Queue drawer explaining when retries are paused by a non-download sync run or unverified login.
+
 ## [1.51.2] - 2026-11-29
 
 - Fixed Sega CD (`sega_cd_isos`) and other optical disc consoles placing converted `.chd` files inside per-game subfolders (e.g., `roms/sega-cd/Sonic MegaMix (USA) [Hack]/Sonic MegaMix (USA) [Hack].chd`) when prior `.cue`/`.bin` game directories existed on the device:

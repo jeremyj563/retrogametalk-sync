@@ -22,6 +22,7 @@ import {
   RollingThroughputMeter,
   savePartialTransferMeta,
   splitMissingRangesIntoSlices,
+  StreamIdleTimeoutError,
   streamResponseToFileOffset,
   sumByteRanges,
   type PartialTransferMeta,
@@ -53,6 +54,59 @@ import type {
 } from './types.ts';
 
 export { classifyFileRole, decodeHtmlEntities, deriveReleaseTags, hasHtmlEntities } from './releaseTags.ts';
+
+function isNonRetryableNetworkErrorStandalone(err: unknown): boolean {
+  const anyErr = err as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string } } | null;
+  const code = String(anyErr?.cause?.code || anyErr?.code || '');
+  const msg = String(anyErr?.cause?.message || anyErr?.message || err || '');
+  return (
+    code === 'ENOTFOUND' ||
+    code === 'ECONNREFUSED' ||
+    code === 'ERR_INVALID_URL' ||
+    code === 'ERR_TLS_CERT_ALTNAME_INVALID' ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    code.startsWith('CERT_') ||
+    anyErr?.name === 'InvalidURL' ||
+    /dns error|failed to lookup address|name or service not known|nodename nor servname/i.test(msg) ||
+    /connectionrefused|connection refused/i.test(msg) ||
+    /certificate|unknownissuer|invalidpeer|cert_/i.test(msg)
+  );
+}
+
+/**
+ * Determines whether a mid-transfer archive download error is a transient transport/stream
+ * failure (such as a stalled connection, socket reset, or reqwest Body TimedOut) that can
+ * be safely retried/resumed from `.part`.
+ */
+export function isRetryableDownloadStreamError(err: unknown): boolean {
+  if (err instanceof StreamIdleTimeoutError) {
+    return true;
+  }
+  const anyErr = err as {
+    name?: string;
+    message?: string;
+    code?: string;
+    cause?: { code?: string; message?: string };
+  } | null;
+  const code = String(anyErr?.cause?.code || anyErr?.code || '');
+  const msg = String(anyErr?.cause?.message || anyErr?.message || err || '');
+  if (isNonRetryableNetworkErrorStandalone(err)) {
+    return false;
+  }
+  return (
+    code === 'ECONNRESET' ||
+    code === 'ETIMEDOUT' ||
+    code === 'EPIPE' ||
+    code === 'UND_ERR_SOCKET' ||
+    code === 'UND_ERR_BODY_TIMEOUT' ||
+    code === 'ERR_STREAM_PREMATURE_CLOSE' ||
+    anyErr?.name === 'TimeoutError' ||
+    anyErr?.name === 'ReadTimeout' ||
+    /timed ?out|timedout|reqwest::error|error reading response stream|stream stalled|body|decode|econnreset|connection reset|premature close|socket hang up|empty response stream|unexpected eof/i.test(
+      msg,
+    )
+  );
+}
 
 function phpRawUrlEncode(value: string): string {
   return encodeURIComponent(value).replace(
@@ -1063,21 +1117,7 @@ export class RetroGameTalkClient {
   }
 
   private isNonRetryableNetworkError(err: unknown): boolean {
-    const anyErr = err as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string } } | null;
-    const code = String(anyErr?.cause?.code || anyErr?.code || '');
-    const msg = String(anyErr?.cause?.message || anyErr?.message || err || '');
-    return (
-      code === 'ENOTFOUND' ||
-      code === 'ECONNREFUSED' ||
-      code === 'ERR_INVALID_URL' ||
-      code === 'ERR_TLS_CERT_ALTNAME_INVALID' ||
-      code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
-      code.startsWith('CERT_') ||
-      anyErr?.name === 'InvalidURL' ||
-      /dns error|failed to lookup address|name or service not known|nodename nor servname/i.test(msg) ||
-      /connectionrefused|connection refused/i.test(msg) ||
-      /certificate|unknownissuer|invalidpeer|cert_/i.test(msg)
-    );
+    return isNonRetryableNetworkErrorStandalone(err);
   }
 
   private formatNetworkError(err: unknown, targetUrl: string): string {
@@ -1126,30 +1166,79 @@ export class RetroGameTalkClient {
   }
 
   private isRetryableStreamError(err: unknown): boolean {
-    const anyErr = err as {
-      name?: string;
-      message?: string;
-      code?: string;
-      cause?: { code?: string; message?: string };
-    } | null;
-    const code = String(anyErr?.cause?.code || anyErr?.code || '');
-    const msg = String(anyErr?.cause?.message || anyErr?.message || err || '');
-    if (this.isNonRetryableNetworkError(err)) {
-      return false;
+    return isRetryableDownloadStreamError(err);
+  }
+
+  /**
+   * Executes `impit.fetch` with `timeout: null` (preventing Rust `reqwest` from aborting
+   * healthy multi-minute binary archive downloads with `Body TimedOut`), while bounding ONLY
+   * the initial response-header wait via a dedicated AbortController timer.
+   */
+  private async fetchWithHeadersOnlyTimeout(
+    url: string,
+    init: {
+      method: HttpMethod;
+      headers: Headers;
+      body?: string;
+      redirect: 'manual';
+    },
+    headerTimeoutMs: number,
+    signal?: AbortSignal,
+  ): Promise<ImpitResponse> {
+    if (signal?.aborted) {
+      throw new DOMException('Aborted', 'AbortError');
     }
-    return (
-      code === 'ECONNRESET' ||
-      code === 'ETIMEDOUT' ||
-      code === 'EPIPE' ||
-      code === 'UND_ERR_SOCKET' ||
-      code === 'UND_ERR_BODY_TIMEOUT' ||
-      code === 'ERR_STREAM_PREMATURE_CLOSE' ||
-      anyErr?.name === 'TimeoutError' ||
-      anyErr?.name === 'ReadTimeout' ||
-      /timed ?out|timedout|body|decode|econnreset|connection reset|premature close|socket hang up|empty response stream|unexpected eof/i.test(
-        msg,
-      )
-    );
+
+    const effectiveHeaderTimeoutMs = Math.max(5_000, Math.round(headerTimeoutMs));
+    const headerController = new AbortController();
+    let timedOutHeaders = false;
+    let fallbackController: AbortController | null = null;
+    let onParentAbort: (() => void) | null = null;
+
+    let effectiveSignal: AbortSignal;
+    if (signal && typeof AbortSignal.any === 'function') {
+      effectiveSignal = AbortSignal.any([signal, headerController.signal]);
+    } else if (signal) {
+      fallbackController = new AbortController();
+      onParentAbort = () => fallbackController!.abort(signal.reason);
+      signal.addEventListener('abort', onParentAbort, { once: true });
+      headerController.signal.addEventListener('abort', () => fallbackController!.abort(headerController.signal.reason), { once: true });
+      effectiveSignal = fallbackController.signal;
+    } else {
+      effectiveSignal = headerController.signal;
+    }
+
+    const headerTimer = setTimeout(() => {
+      timedOutHeaders = true;
+      const err = new Error(
+        `Response headers timed out after ${Math.round(effectiveHeaderTimeoutMs / 1000)}s`,
+      );
+      err.name = 'ReadTimeout';
+      headerController.abort(err);
+    }, effectiveHeaderTimeoutMs);
+
+    try {
+      const res = await this.httpClient.fetch(url, {
+        ...init,
+        timeout: null,
+        signal: effectiveSignal,
+      });
+      clearTimeout(headerTimer);
+      return res;
+    } catch (err) {
+      clearTimeout(headerTimer);
+      if (signal && onParentAbort) {
+        signal.removeEventListener('abort', onParentAbort);
+      }
+      if (timedOutHeaders && !signal?.aborted) {
+        const timeoutErr = new Error(
+          `Response headers timed out after ${Math.round(effectiveHeaderTimeoutMs / 1000)}s`,
+        );
+        timeoutErr.name = 'ReadTimeout';
+        throw timeoutErr;
+      }
+      throw err;
+    }
   }
 
   isCloudflareChallengeResponse(status: number, headers: Headers, body: string): boolean {
@@ -1285,6 +1374,7 @@ export class RetroGameTalkClient {
     maxRedirects = 8,
     timeoutMsOverride?: number,
     escalateGlobalThrottle = true,
+    headersOnlyTimeout = false,
   ): Promise<{ response: ImpitResponse; finalUrl: string; latencyMs: number }> {
     let currentUrl = url;
     let attempt = 0;
@@ -1327,14 +1417,29 @@ export class RetroGameTalkClient {
 
       let res: ImpitResponse;
       try {
-        res = await this.httpClient.fetch(currentUrl, {
-          method: ((init.method || 'GET').toUpperCase() as HttpMethod),
-          headers,
-          body: init.body !== undefined && init.body !== null ? String(init.body) : undefined,
-          redirect: 'manual',
-          timeout: timeoutMsOverride ?? activeConfig.requestTimeoutMs,
-          signal,
-        });
+        const effectiveTimeoutMs = timeoutMsOverride ?? activeConfig.requestTimeoutMs;
+        if (headersOnlyTimeout) {
+          res = await this.fetchWithHeadersOnlyTimeout(
+            currentUrl,
+            {
+              method: ((init.method || 'GET').toUpperCase() as HttpMethod),
+              headers,
+              body: init.body !== undefined && init.body !== null ? String(init.body) : undefined,
+              redirect: 'manual',
+            },
+            effectiveTimeoutMs,
+            signal,
+          );
+        } else {
+          res = await this.httpClient.fetch(currentUrl, {
+            method: ((init.method || 'GET').toUpperCase() as HttpMethod),
+            headers,
+            body: init.body !== undefined && init.body !== null ? String(init.body) : undefined,
+            redirect: 'manual',
+            timeout: effectiveTimeoutMs,
+            signal,
+          });
+        }
       } catch (err) {
         const latency = performance.now() - started;
         if (signal?.aborted) throw err;
@@ -3317,13 +3422,16 @@ export class RetroGameTalkClient {
 
     let res: ImpitResponse;
     try {
-      res = await this.httpClient.fetch(targetUrl, {
-        method: 'GET',
-        headers,
-        redirect: 'manual',
-        timeout: timeoutMs,
+      res = await this.fetchWithHeadersOnlyTimeout(
+        targetUrl,
+        {
+          method: 'GET',
+          headers,
+          redirect: 'manual',
+        },
+        timeoutMs,
         signal,
-      });
+      );
     } catch (err) {
       const latency = performance.now() - started;
       if (!signal.aborted) {
@@ -3404,6 +3512,7 @@ export class RetroGameTalkClient {
         6,
         timeoutMs,
         !treatAsLocalMirrorLimit,
+        true,
       );
       if (isThrottleErrorPageUrl(redirected.finalUrl)) {
         await redirected.response.body?.cancel().catch(() => undefined);
@@ -3457,10 +3566,13 @@ export class RetroGameTalkClient {
       }
     }
 
-    // Decouple binary archive transfer timeout from short API/page requestTimeoutMs
+    // Decouple binary archive transfer timeouts from short API/page requestTimeoutMs:
+    // - headerTimeoutMs bounds ONLY waiting for response headers (impit timeout is set to null)
+    // - streamIdleTimeoutMs aborts a transfer only if zero bytes arrive for the stall window
     // Refresh live runtime config so mid-run changes to chunks, timeout, retries, and User-Agent take effect immediately
     const liveDownloadCfg = this.resolveLiveRuntimeConfig(config);
-    let streamTimeoutMs = Math.min(600_000, Math.max(liveDownloadCfg.requestTimeoutMs * 6, 180_000));
+    let headerTimeoutMs = Math.min(180_000, Math.max(liveDownloadCfg.requestTimeoutMs * 2, 60_000));
+    let streamIdleTimeoutMs = Math.min(300_000, Math.max(liveDownloadCfg.requestTimeoutMs * 3, 90_000));
     let maxStreamAttempts = Math.min(4, Math.max(1, (liveDownloadCfg.maxRetries ?? 2) + 1));
     let configuredChunkConcurrency = Math.max(1, Math.min(4, Math.round(liveDownloadCfg.downloadChunkConcurrency ?? 1)));
     let chunkThresholdBytes = Math.max(4, Math.min(128, Math.round(liveDownloadCfg.downloadChunkMinSizeMb ?? 32))) * 1024 * 1024;
@@ -3476,7 +3588,8 @@ export class RetroGameTalkClient {
       }
       if (streamAttempt > 1) {
         const retryLiveCfg = this.resolveLiveRuntimeConfig(config);
-        streamTimeoutMs = Math.min(600_000, Math.max(retryLiveCfg.requestTimeoutMs * 6, 180_000));
+        headerTimeoutMs = Math.min(180_000, Math.max(retryLiveCfg.requestTimeoutMs * 2, 60_000));
+        streamIdleTimeoutMs = Math.min(300_000, Math.max(retryLiveCfg.requestTimeoutMs * 3, 90_000));
         maxStreamAttempts = Math.min(4, Math.max(1, (retryLiveCfg.maxRetries ?? 2) + 1));
         configuredChunkConcurrency = Math.max(1, Math.min(4, Math.round(retryLiveCfg.downloadChunkConcurrency ?? 1)));
         chunkThresholdBytes = Math.max(4, Math.min(128, Math.round(retryLiveCfg.downloadChunkMinSizeMb ?? 32))) * 1024 * 1024;
@@ -3556,8 +3669,9 @@ export class RetroGameTalkClient {
           signal,
           log,
           8,
-          streamTimeoutMs,
+          headerTimeoutMs,
           effectiveChunks <= 1,
+          true,
         );
 
         // Stale resume range (e.g. remote file shrunk): discard .part and restart cleanly
@@ -3984,6 +4098,16 @@ export class RetroGameTalkClient {
                       (delta, totalWritten) => {
                         commitSliceProgress(workerId, slice[0], totalWritten, delta);
                       },
+                      {
+                        idleTimeoutMs: streamIdleTimeoutMs,
+                        onIdleTimeout: () => {
+                          try {
+                            response.abort();
+                          } catch {
+                            // Ignore abort errors on already-closed streams
+                          }
+                        },
+                      },
                     );
                     finalizeSlice(workerId, slice[0], sliceWritten);
                     if (sliceWritten < expectedLen) {
@@ -4007,7 +4131,7 @@ export class RetroGameTalkClient {
                   ifRangeVal,
                   config,
                   sliceSignal,
-                  streamTimeoutMs,
+                  headerTimeoutMs,
                   treatAsLocalMirrorLimit,
                   waveLocalSettleMs,
                   log,
@@ -4068,6 +4192,16 @@ export class RetroGameTalkClient {
                     sliceSignal,
                     (delta, totalWritten) => {
                       commitSliceProgress(workerId, slice[0], totalWritten, delta);
+                    },
+                    {
+                      idleTimeoutMs: streamIdleTimeoutMs,
+                      onIdleTimeout: () => {
+                        try {
+                          sliceRes.abort();
+                        } catch {
+                          // Ignore abort errors on already-closed streams
+                        }
+                      },
                     },
                   );
                   finalizeSlice(workerId, slice[0], sliceWritten);
@@ -4307,6 +4441,16 @@ export class RetroGameTalkClient {
                   resumed: false,
                 });
               }
+            },
+            {
+              idleTimeoutMs: streamIdleTimeoutMs,
+              onIdleTimeout: () => {
+                try {
+                  response.abort();
+                } catch {
+                  // Ignore abort errors on already-closed streams
+                }
+              },
             },
           );
 

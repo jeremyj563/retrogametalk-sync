@@ -38,6 +38,7 @@ import {
 } from 'lucide-react';
 import { EphemeralFloatingToast, EphemeralNotice } from './EphemeralNotice';
 import { readJsonSafely } from '../utils/http';
+import { evaluateRetryAvailability } from '../utils/retryActionState';
 import type {
   BulkInstallKnownItemMeta,
   BulkStorageInstallerController,
@@ -6330,18 +6331,31 @@ export function CatalogPanel({
                                   </button>
                                 ) : null}
 
-                                {(item.status === 'failed' || item.status === 'partial') && (
-                                  <button
-                                    type="button"
-                                    disabled={effectiveRetryingId === item.id || Boolean(status.activeRun) || !status.auth.hasCompletedLogin}
-                                    title={!status.auth.hasCompletedLogin ? 'Verify login in System Settings before retrying' : undefined}
-                                    onClick={() => void handleRetry(item.id)}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-crt-border hover:border-crt-phosphor text-crt-text rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                                  >
-                                    <RotateCcw className={`h-3 w-3 ${effectiveRetryingId === item.id ? 'animate-spin' : ''}`} />
-                                    {effectiveRetryingId === item.id ? 'Retrying...' : 'Retry'}
-                                  </button>
-                                )}
+                                {(item.status === 'failed' || item.status === 'partial') && (() => {
+                                  const catalogRetryAvailability = evaluateRetryAvailability({
+                                    activeRun: status.activeRun,
+                                    hasCompletedLogin: status.auth.hasCompletedLogin,
+                                    isDryRun: false,
+                                  });
+                                  return (
+                                    <button
+                                      type="button"
+                                      disabled={effectiveRetryingId === item.id || !catalogRetryAvailability.allowed}
+                                      title={
+                                        catalogRetryAvailability.blockedReason
+                                          ? catalogRetryAvailability.blockedReason
+                                          : catalogRetryAvailability.willAppendToActiveRun
+                                            ? `Queue retry into active ${catalogRetryAvailability.activeRunLabel}`
+                                            : 'Re-fetch download link and retry failed/missing files'
+                                      }
+                                      onClick={() => void handleRetry(item.id)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-crt-border hover:border-crt-phosphor text-crt-text rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
+                                    >
+                                      <RotateCcw className={`h-3 w-3 ${effectiveRetryingId === item.id ? 'animate-spin' : ''}`} />
+                                      {effectiveRetryingId === item.id ? 'Retrying...' : 'Retry'}
+                                    </button>
+                                  );
+                                })()}
                               </>
                             )}
                             <button
@@ -6976,6 +6990,7 @@ export function CatalogPanel({
       <GameDetailDrawer
         item={activeDetailItem}
         activeRun={Boolean(status.activeRun)}
+        activeRunRecord={status.activeRun}
         activeTransfer={status.activeTransfer}
         canSync={Boolean(status.auth.hasCompletedLogin)}
         retryingItem={effectiveRetryingId === activeDetailItem?.id}

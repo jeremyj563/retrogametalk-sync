@@ -39,6 +39,7 @@ import {
   markCatalogItemsQueuedDetailed,
   markCatalogReleaseFailed,
   markCatalogReleaseRemoteChecked,
+  markReleaseFileQueuedForRetry,
   mergeCatalogReleaseDetailMetadata,
   persistDiscoveredReleaseDownloadHints,
   queryRepositoryItemIds,
@@ -546,6 +547,9 @@ export class ScraperOrchestrator extends EventEmitter {
   private pendingDownloadQueueSet = new Set<number>();
   private inFlightDownloadIds = new Set<number>();
   private ruleFilteredDownloadIds = new Set<number>();
+  private pendingRetryQueueEntries: Array<{ itemId: number; fileId?: number }> = [];
+  private pendingRetryQueueKeySet = new Set<string>();
+  private inFlightRetryItemIds = new Set<number>();
   private queueAutoResumeTimer: NodeJS.Timeout | null = null;
   private queueAutoResumeStabilityTimer: NodeJS.Timeout | null = null;
   private queueAutoResumeStatus: QueueAutoResumeStatus = { ...IDLE_QUEUE_AUTO_RESUME_STATUS };
@@ -4621,6 +4625,118 @@ export class ScraperOrchestrator extends EventEmitter {
     return { downloaded, skipped, failed, bytes, wouldRecover };
   }
 
+  private appendEntriesToActiveDownloadQueueForRetry(
+    entries: Array<{ itemId: number; fileId?: number }>,
+    label: string,
+  ): { addedCount: number } {
+    if (!this.activeRun || this.activeRun.triggerType !== 'download') {
+      return { addedCount: 0 };
+    }
+    const runId = this.activeRun.id;
+    const activeOrPendingIds = new Set<number>([
+      ...this.pendingDownloadQueueSet,
+      ...this.inFlightDownloadIds,
+    ]);
+    const newlyAddedIds: number[] = [];
+
+    const itemLevelIds: number[] = [];
+    for (const entry of entries) {
+      if (entry.fileId !== undefined) {
+        markReleaseFileQueuedForRetry(entry.itemId, entry.fileId, runId);
+        if (!this.pendingDownloadQueueSet.has(entry.itemId) && !this.inFlightDownloadIds.has(entry.itemId)) {
+          this.pendingDownloadQueueSet.add(entry.itemId);
+          this.pendingDownloadQueueIds.push(entry.itemId);
+          this.ruleFilteredDownloadIds.delete(entry.itemId);
+          newlyAddedIds.push(entry.itemId);
+        }
+      } else {
+        itemLevelIds.push(entry.itemId);
+      }
+    }
+
+    if (itemLevelIds.length > 0) {
+      const marked = markCatalogItemsQueuedDetailed(itemLevelIds, runId, {
+        activeOrPendingIds,
+      });
+      for (const id of marked.queuedIds) {
+        if (!this.pendingDownloadQueueSet.has(id) && !this.inFlightDownloadIds.has(id)) {
+          this.pendingDownloadQueueSet.add(id);
+          this.pendingDownloadQueueIds.push(id);
+          this.ruleFilteredDownloadIds.delete(id);
+          newlyAddedIds.push(id);
+        }
+      }
+    }
+
+    if (newlyAddedIds.length > 0) {
+      if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
+        this.setRunProgress(
+          this.activeRunProgress.processed,
+          this.activeRunProgress.total + newlyAddedIds.length,
+          'queue',
+          null,
+        );
+      }
+      this.log(
+        'info',
+        `Queued ${label} (${newlyAddedIds.length} release${newlyAddedIds.length === 1 ? '' : 's'}) into active download queue (Run #${runId})`,
+        null,
+        runId,
+      );
+      this.emitCatalogUpdated('items_queued');
+      this.emitStatus();
+    }
+
+    return { addedCount: newlyAddedIds.length };
+  }
+
+  private appendEntriesToActiveRetryRun(
+    entries: Array<{ itemId: number; fileId?: number }>,
+    label: string,
+  ): { addedCount: number } {
+    if (!this.activeRun || this.activeRun.triggerType !== 'retry' || this.activeRun.dryRun) {
+      return { addedCount: 0 };
+    }
+    const runId = this.activeRun.id;
+    let addedCount = 0;
+
+    for (const entry of entries) {
+      const key = `${entry.itemId}:${entry.fileId ?? 'all'}`;
+      if (this.pendingRetryQueueKeySet.has(key) || this.inFlightRetryItemIds.has(entry.itemId)) {
+        continue;
+      }
+      if (entry.fileId !== undefined) {
+        markReleaseFileQueuedForRetry(entry.itemId, entry.fileId, runId);
+      } else {
+        markCatalogItemsQueuedDetailed([entry.itemId], runId);
+      }
+      this.pendingRetryQueueKeySet.add(key);
+      this.pendingRetryQueueEntries.push({ itemId: entry.itemId, fileId: entry.fileId });
+      addedCount += 1;
+    }
+
+    if (addedCount > 0) {
+      if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
+        this.setRunProgress(
+          this.activeRunProgress.processed,
+          this.activeRunProgress.total + addedCount,
+          'queue',
+          null,
+        );
+      }
+      this.log(
+        'info',
+        `Queued ${label} (${addedCount} release${addedCount === 1 ? '' : 's'}) into active retry run #${runId}`,
+        null,
+        runId,
+      );
+      this.emitCatalogUpdated('items_queued');
+      this.emitStatus();
+    }
+
+    return { addedCount };
+  }
+
   async retryItem(
     itemId: number,
     fileId?: number,
@@ -4629,9 +4745,6 @@ export class ScraperOrchestrator extends EventEmitter {
     const item = getRepositoryItemById(itemId);
     if (!item) {
       throw new Error(`Catalog release #${itemId} not found`);
-    }
-    if (this.activeRun) {
-      throw new Error(`Sync run #${this.activeRun.id} is already in progress`);
     }
 
     let filesToRetry: ReleaseFileRecord[] = [];
@@ -4662,12 +4775,40 @@ export class ScraperOrchestrator extends EventEmitter {
 
     const cfg = getInternalConfig();
     this.assertCanRunSync(cfg);
-    const root = path.resolve(cfg.downloadDir);
     const isDryRun = Boolean(options?.dryRun);
+
+    if (this.activeRun) {
+      if (!isDryRun && this.activeRun.triggerType === 'download') {
+        this.appendEntriesToActiveDownloadQueueForRetry(
+          [{ itemId: item.id, fileId }],
+          `retry for ${item.title}`,
+        );
+        return this.activeRun;
+      }
+      if (!isDryRun && this.activeRun.triggerType === 'retry' && !this.activeRun.dryRun) {
+        this.appendEntriesToActiveRetryRun(
+          [{ itemId: item.id, fileId }],
+          `retry for ${item.title}`,
+        );
+        return this.activeRun;
+      }
+      throw new Error(
+        `Sync run #${this.activeRun.id} (${this.activeRun.triggerType}${this.activeRun.dryRun ? ' dry run' : ''}) is already in progress`,
+      );
+    }
+
+    const root = path.resolve(cfg.downloadDir);
     const run = createSyncRun('retry', 'incremental', isDryRun);
     const actionPrefix = isDryRun ? 'Dry Run (Retry)' : 'Retrying';
     this.activeRun = run;
     this.abortController = new AbortController();
+    this.pendingRetryQueueEntries = [];
+    this.pendingRetryQueueKeySet.clear();
+    this.inFlightRetryItemIds.clear();
+    if (!isDryRun) {
+      this.inFlightRetryItemIds.add(item.id);
+      this.setRunProgress(0, 1, 'queue', null);
+    }
     this.setActiveSyncItemFromRecord(item);
     this.currentPhase = `${actionPrefix}: ${item.title}`;
     this.emitStatus();
@@ -4681,6 +4822,7 @@ export class ScraperOrchestrator extends EventEmitter {
       let failed = 0;
       let bytes = 0;
       let wouldRecover = 0;
+      let processedTargets = 0;
 
       try {
         if (!cfg.username || !cfg.password) {
@@ -4711,6 +4853,110 @@ export class ScraperOrchestrator extends EventEmitter {
         bytes = outcome.bytes;
         wouldRecover = outcome.wouldRecover;
         attemptedFiles = Math.max(attemptedFiles, downloaded + wouldRecover + skipped + failed);
+        processedTargets += 1;
+        this.inFlightRetryItemIds.delete(item.id);
+
+        // Drain any additional retries queued by the user while this retry run was active
+        while (!isDryRun && this.pendingRetryQueueEntries.length > 0 && !signal.aborted) {
+          const batchEntries = this.pendingRetryQueueEntries.splice(0, this.pendingRetryQueueEntries.length);
+          await runWithConcurrency(
+            batchEntries,
+            () => getInternalConfig().maxConcurrency,
+            signal,
+            async (entry) => {
+              const entryKey = `${entry.itemId}:${entry.fileId ?? 'all'}`;
+              this.pendingRetryQueueKeySet.delete(entryKey);
+              if (signal.aborted) return;
+              this.inFlightRetryItemIds.add(entry.itemId);
+              try {
+                const queuedItem = getRepositoryItemById(entry.itemId);
+                if (!queuedItem) return;
+                let extraFiles: ReleaseFileRecord[] = [];
+                if (entry.fileId !== undefined) {
+                  const found = queuedItem.files.find((f) => f.id === entry.fileId);
+                  if (found) extraFiles = [found];
+                } else {
+                  extraFiles = queuedItem.files.filter(
+                    (f) =>
+                      f.status === 'failed' ||
+                      f.status === 'downloading' ||
+                      f.status === 'queued' ||
+                      !f.localPath ||
+                      !fs.existsSync(f.localPath),
+                  );
+                  if (extraFiles.length === 0 && queuedItem.files.length > 0) {
+                    extraFiles = queuedItem.files;
+                  }
+                }
+                const hasPage = queuedItem.remoteUrl.split('#')[0].startsWith('http');
+                if (extraFiles.length === 0 && !hasPage) return;
+
+                processedTargets += 1;
+                const totalSoFar = processedTargets + this.pendingRetryQueueEntries.length;
+                this.setActiveSyncItemFromRecord(queuedItem);
+                this.setRunProgress(processedTargets, totalSoFar, 'queue', null);
+                this.currentPhase = `Retrying (${processedTargets}/${totalSoFar}): ${queuedItem.systemName} / ${queuedItem.title}`;
+                this.emitStatus();
+
+                try {
+                  const extraOutcome = await this.retryReleaseEntry(
+                    queuedItem,
+                    extraFiles,
+                    cfg,
+                    run.id,
+                    root,
+                    signal,
+                    runLogger,
+                    false,
+                  );
+                  attemptedFiles += Math.max(
+                    extraFiles.length,
+                    extraOutcome.downloaded + extraOutcome.skipped + extraOutcome.failed,
+                  );
+                  downloaded += extraOutcome.downloaded;
+                  skipped += extraOutcome.skipped;
+                  failed += extraOutcome.failed;
+                  bytes += extraOutcome.bytes;
+                } catch (extraErr) {
+                  if (signal.aborted) return;
+                  const errMsg = extraErr instanceof Error ? extraErr.message : String(extraErr);
+                  if (/Cloudflare|Authentication|Re-authentication/i.test(errMsg)) {
+                    throw extraErr;
+                  }
+                  if (extraFiles.length > 0) {
+                    attemptedFiles += extraFiles.length;
+                    for (const f of extraFiles) {
+                      upsertReleaseFile({
+                        releaseId: queuedItem.id,
+                        targetFileId: f.id,
+                        remoteUrl: f.remoteUrl,
+                        downloadUrl: f.downloadUrl,
+                        remotePath: f.remotePath,
+                        localPath: f.localPath,
+                        filename: f.filename,
+                        displayLabel: f.displayLabel,
+                        fileRole: f.fileRole,
+                        status: 'failed',
+                        errorMessage: errMsg,
+                        lastRunId: run.id,
+                      });
+                      failed += 1;
+                    }
+                  } else {
+                    attemptedFiles += 1;
+                    failed += 1;
+                    markCatalogReleaseFailed(queuedItem.id, errMsg, run.id);
+                  }
+                  runLogger('error', `Retry failed for ${queuedItem.title}: ${errMsg}`, queuedItem.remoteUrl);
+                  this.emitCatalogUpdated('file_failed', queuedItem.id);
+                }
+              } finally {
+                this.inFlightRetryItemIds.delete(entry.itemId);
+              }
+            },
+            this.subscribeRuntimeConfig,
+          );
+        }
 
         const resolvedAny = downloaded > 0 || wouldRecover > 0 || skipped > 0;
         if (!signal.aborted && !resolvedAny) {
@@ -4780,6 +5026,16 @@ export class ScraperOrchestrator extends EventEmitter {
           runLogger('error', `${isDryRun ? 'Retry dry run' : 'Retry run'} #${run.id} failed: ${msg}`);
         }
       } finally {
+        for (const pending of this.pendingRetryQueueEntries) {
+          try {
+            recomputeReleaseRollup(pending.itemId);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+        this.pendingRetryQueueEntries = [];
+        this.pendingRetryQueueKeySet.clear();
+        this.inFlightRetryItemIds.clear();
         this.clearAllActiveTransfers();
         this.activeRun = null;
         this.abortController = null;
@@ -4797,12 +5053,9 @@ export class ScraperOrchestrator extends EventEmitter {
     itemIds?: number[];
     dryRun?: boolean;
   }): Promise<SyncRunRecord> {
-    if (this.activeRun) {
-      throw new Error(`Sync run #${this.activeRun.id} is already in progress`);
-    }
-
     const cfg = getInternalConfig();
     this.assertCanRunSync(cfg);
+    const isDryRun = Boolean(options?.dryRun);
 
     const targets = listReleasesNeedingRetry({
       system: options?.system,
@@ -4812,18 +5065,41 @@ export class ScraperOrchestrator extends EventEmitter {
       throw new Error('No failed or partial releases found to retry');
     }
 
+    if (this.activeRun) {
+      if (!isDryRun && this.activeRun.triggerType === 'download') {
+        this.appendEntriesToActiveDownloadQueueForRetry(
+          targets.map((t) => ({ itemId: t.id })),
+          'failed/partial retries',
+        );
+        return this.activeRun;
+      }
+      if (!isDryRun && this.activeRun.triggerType === 'retry' && !this.activeRun.dryRun) {
+        this.appendEntriesToActiveRetryRun(
+          targets.map((t) => ({ itemId: t.id })),
+          'failed/partial retries',
+        );
+        return this.activeRun;
+      }
+      throw new Error(
+        `Sync run #${this.activeRun.id} (${this.activeRun.triggerType}${this.activeRun.dryRun ? ' dry run' : ''}) is already in progress`,
+      );
+    }
+
     const lockKey = 'retry:failed';
     if (!acquireDistributedLock(lockKey, POD_ID, 180)) {
       throw new Error(`Another pod holds distributed lock "${lockKey}"`);
     }
 
     const root = path.resolve(cfg.downloadDir);
-    const isDryRun = Boolean(options?.dryRun);
     const run = createSyncRun('retry', 'incremental', isDryRun);
     const phasePrefix = isDryRun ? 'Dry Run (Retry)' : 'Retry Failed';
     this.activeRun = run;
     this.abortController = new AbortController();
     this.activeSyncItem = null;
+    this.pendingRetryQueueEntries = targets.map((t) => ({ itemId: t.id }));
+    this.pendingRetryQueueKeySet = new Set(targets.map((t) => `${t.id}:all`));
+    this.inFlightRetryItemIds.clear();
+    this.setRunProgress(0, targets.length, 'queue', null);
     this.currentPhase = `${phasePrefix}: ${targets.length} failed/partial release${targets.length === 1 ? '' : 's'}`;
 
     this.lockRenewTimer = setInterval(() => {
@@ -4867,107 +5143,131 @@ export class ScraperOrchestrator extends EventEmitter {
         }
 
         let retryCompletedTargets = 0;
-        await runWithConcurrency(
-          targets,
-          () => getInternalConfig().maxConcurrency,
-          signal,
-          async (target, idx) => {
-          if (signal.aborted) return;
-          const item = getRepositoryItemById(target.id) || target;
-          let filesToRetry = item.files.filter(
-            (f) =>
-              f.status === 'failed' ||
-              f.status === 'downloading' ||
-              f.status === 'queued' ||
-              !f.localPath ||
-              !fs.existsSync(f.localPath),
-          );
-          if (filesToRetry.length === 0 && item.files.length > 0) {
-            filesToRetry = item.files;
-          }
-          const hasPageUrl = item.remoteUrl.split('#')[0].startsWith('http');
-          if (filesToRetry.length === 0 && !hasPageUrl) {
-            return;
-          }
+        const initialTargetsById = new Map(targets.map((t) => [t.id, t]));
+        while (this.pendingRetryQueueEntries.length > 0 && !signal.aborted) {
+          const batchEntries = this.pendingRetryQueueEntries.splice(0, this.pendingRetryQueueEntries.length);
+          const batchTotalBase = retryCompletedTargets + batchEntries.length;
 
-          retryCompletedTargets += 1;
-          this.setActiveSyncItemFromRecord(item);
-          this.setRunProgress(retryCompletedTargets, targets.length, 'queue', null);
-          this.currentPhase = `${phasePrefix} (${Math.min(retryCompletedTargets, targets.length)}/${targets.length}): ${item.systemName} / ${item.title}`;
-          this.emitStatus();
+          await runWithConcurrency(
+            batchEntries,
+            () => getInternalConfig().maxConcurrency,
+            signal,
+            async (entry, idx) => {
+              const entryKey = `${entry.itemId}:${entry.fileId ?? 'all'}`;
+              this.pendingRetryQueueKeySet.delete(entryKey);
+              if (signal.aborted) return;
+              this.inFlightRetryItemIds.add(entry.itemId);
+              try {
+                const item = getRepositoryItemById(entry.itemId) || initialTargetsById.get(entry.itemId);
+                if (!item) return;
 
-          try {
-            const outcome = await this.retryReleaseEntry(
-              item,
-              filesToRetry,
-              cfg,
-              run.id,
-              root,
-              signal,
-              runLogger,
-              isDryRun,
-            );
-            attemptedFiles += Math.max(
-              filesToRetry.length,
-              outcome.downloaded + outcome.wouldRecover + outcome.skipped + outcome.failed,
-            );
-            downloaded += outcome.downloaded;
-            wouldRecover += outcome.wouldRecover;
-            skipped += outcome.skipped;
-            failed += outcome.failed;
-            bytes += outcome.bytes;
-          } catch (itemErr) {
-            if (signal.aborted) return;
-            const errMsg = itemErr instanceof Error ? itemErr.message : String(itemErr);
-            if (/Cloudflare|Authentication|Re-authentication/i.test(errMsg)) {
-              throw itemErr;
-            }
-            if (isDryRun) {
-              const count = Math.max(1, filesToRetry.length);
-              attemptedFiles += count;
-              failed += count;
-              runLogger('warn', `[Dry Run · Retry] Failed to verify ${item.title}: ${errMsg}`, item.remoteUrl);
-            } else {
-              if (filesToRetry.length > 0) {
-                attemptedFiles += filesToRetry.length;
-                for (const f of filesToRetry) {
-                  upsertReleaseFile({
-                    releaseId: item.id,
-                    targetFileId: f.id,
-                    remoteUrl: f.remoteUrl,
-                    downloadUrl: f.downloadUrl,
-                    remotePath: f.remotePath,
-                    localPath: f.localPath,
-                    filename: f.filename,
-                    displayLabel: f.displayLabel,
-                    fileRole: f.fileRole,
-                    status: 'failed',
-                    errorMessage: errMsg,
-                    lastRunId: run.id,
-                  });
-                  failed += 1;
+                let filesToRetry: ReleaseFileRecord[] = [];
+                if (entry.fileId !== undefined) {
+                  const found = item.files.find((f) => f.id === entry.fileId);
+                  if (found) filesToRetry = [found];
+                } else {
+                  filesToRetry = item.files.filter(
+                    (f) =>
+                      f.status === 'failed' ||
+                      f.status === 'downloading' ||
+                      f.status === 'queued' ||
+                      !f.localPath ||
+                      !fs.existsSync(f.localPath),
+                  );
+                  if (filesToRetry.length === 0 && item.files.length > 0) {
+                    filesToRetry = item.files;
+                  }
                 }
-              } else {
-                attemptedFiles += 1;
-                failed += 1;
-                markCatalogReleaseFailed(item.id, errMsg, run.id);
-              }
-              runLogger('error', `Batch retry failed for ${item.title}: ${errMsg}`, item.remoteUrl);
-              this.emitCatalogUpdated('file_failed', item.id);
-            }
-          }
+                const hasPageUrl = item.remoteUrl.split('#')[0].startsWith('http');
+                if (filesToRetry.length === 0 && !hasPageUrl) {
+                  return;
+                }
 
-          updateSyncRun(run.id, {
-            newFound: attemptedFiles,
-            downloadedCount: downloaded,
-            skippedCount: skipped,
-            failedCount: failed,
-            bytesDownloaded: bytes,
-            avgDelayMs: this.rateLimiter.getTelemetry().currentDelayMs,
-          });
-          this.emitStatus();
-          void idx;
-        }, this.subscribeRuntimeConfig);
+                retryCompletedTargets += 1;
+                const liveTotal = batchTotalBase + this.pendingRetryQueueEntries.length;
+                this.setActiveSyncItemFromRecord(item);
+                this.setRunProgress(retryCompletedTargets, liveTotal, 'queue', null);
+                this.currentPhase = `${phasePrefix} (${Math.min(retryCompletedTargets, liveTotal)}/${liveTotal}): ${item.systemName} / ${item.title}`;
+                this.emitStatus();
+
+                try {
+                  const outcome = await this.retryReleaseEntry(
+                    item,
+                    filesToRetry,
+                    cfg,
+                    run.id,
+                    root,
+                    signal,
+                    runLogger,
+                    isDryRun,
+                  );
+                  attemptedFiles += Math.max(
+                    filesToRetry.length,
+                    outcome.downloaded + outcome.wouldRecover + outcome.skipped + outcome.failed,
+                  );
+                  downloaded += outcome.downloaded;
+                  wouldRecover += outcome.wouldRecover;
+                  skipped += outcome.skipped;
+                  failed += outcome.failed;
+                  bytes += outcome.bytes;
+                } catch (itemErr) {
+                  if (signal.aborted) return;
+                  const errMsg = itemErr instanceof Error ? itemErr.message : String(itemErr);
+                  if (/Cloudflare|Authentication|Re-authentication/i.test(errMsg)) {
+                    throw itemErr;
+                  }
+                  if (isDryRun) {
+                    const count = Math.max(1, filesToRetry.length);
+                    attemptedFiles += count;
+                    failed += count;
+                    runLogger('warn', `[Dry Run · Retry] Failed to verify ${item.title}: ${errMsg}`, item.remoteUrl);
+                  } else {
+                    if (filesToRetry.length > 0) {
+                      attemptedFiles += filesToRetry.length;
+                      for (const f of filesToRetry) {
+                        upsertReleaseFile({
+                          releaseId: item.id,
+                          targetFileId: f.id,
+                          remoteUrl: f.remoteUrl,
+                          downloadUrl: f.downloadUrl,
+                          remotePath: f.remotePath,
+                          localPath: f.localPath,
+                          filename: f.filename,
+                          displayLabel: f.displayLabel,
+                          fileRole: f.fileRole,
+                          status: 'failed',
+                          errorMessage: errMsg,
+                          lastRunId: run.id,
+                        });
+                        failed += 1;
+                      }
+                    } else {
+                      attemptedFiles += 1;
+                      failed += 1;
+                      markCatalogReleaseFailed(item.id, errMsg, run.id);
+                    }
+                    runLogger('error', `Batch retry failed for ${item.title}: ${errMsg}`, item.remoteUrl);
+                    this.emitCatalogUpdated('file_failed', item.id);
+                  }
+                }
+
+                updateSyncRun(run.id, {
+                  newFound: attemptedFiles,
+                  downloadedCount: downloaded,
+                  skippedCount: skipped,
+                  failedCount: failed,
+                  bytesDownloaded: bytes,
+                  avgDelayMs: this.rateLimiter.getTelemetry().currentDelayMs,
+                });
+                this.emitStatus();
+                void idx;
+              } finally {
+                this.inFlightRetryItemIds.delete(entry.itemId);
+              }
+            },
+            this.subscribeRuntimeConfig,
+          );
+        }
 
         if (!signal.aborted && failed > 0 && downloaded === 0 && wouldRecover === 0 && skipped === 0) {
           throw new Error(`${isDryRun ? 'Dry-run batch retry' : 'Batch retry'} failed for all ${failed} file(s)`);
@@ -5010,6 +5310,16 @@ export class ScraperOrchestrator extends EventEmitter {
           runLogger('error', `${isDryRun ? 'Batch retry dry run' : 'Batch retry run'} #${run.id} failed: ${msg}`);
         }
       } finally {
+        for (const pending of this.pendingRetryQueueEntries) {
+          try {
+            recomputeReleaseRollup(pending.itemId);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
+        this.pendingRetryQueueEntries = [];
+        this.pendingRetryQueueKeySet.clear();
+        this.inFlightRetryItemIds.clear();
         if (this.lockRenewTimer) {
           clearInterval(this.lockRenewTimer);
           this.lockRenewTimer = null;
