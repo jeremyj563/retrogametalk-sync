@@ -1185,6 +1185,9 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
                     <span aria-hidden="true" className="text-crt-muted">{' · '}</span>
                     <span className="text-crt-muted">
                       {preflight.pendingDownloadCount.toLocaleString()} pending
+                      {preflight.queuedCount > 0
+                        ? ` · ${preflight.queuedCount.toLocaleString()} queued`
+                        : ''}
                     </span>
                   </>
                 )}

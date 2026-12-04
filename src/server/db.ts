@@ -4821,6 +4821,14 @@ export function computeSyncPreflightSummary(): SyncPreflightSummary {
       continue;
     }
 
+    // Rule-matched releases already in the download queue or actively downloading
+    // are tracked separately in queuedCount so pendingDownloadCount / "Queue Pending (n)"
+    // drops as pending items are queued (while out-of-rule queued items were excluded above).
+    if (status === 'queued' || status === 'downloading') {
+      queuedCount += 1;
+      continue;
+    }
+
     const sizeBytes =
       status === 'downloaded' && coverage.unmirroredEstimatedBytes > 0
         ? coverage.unmirroredEstimatedBytes
@@ -4832,8 +4840,6 @@ export function computeSyncPreflightSummary(): SyncPreflightSummary {
       availablePendingCount += 1;
     } else if (status === 'partial' || status === 'failed') {
       retryablePendingCount += 1;
-    } else if (status === 'queued' || status === 'downloading') {
-      queuedCount += 1;
     }
 
     const canonicalSys = (canonicalizeSystemSlug(String(row.system_name || '')) || String(row.system_name || '')).toLowerCase();

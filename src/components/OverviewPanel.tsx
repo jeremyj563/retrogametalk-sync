@@ -2312,6 +2312,14 @@ export function OverviewPanel({
                     {preflight.estimatedPendingBytes > 0 && (
                       <span> (~{formatBytes(preflight.estimatedPendingBytes)})</span>
                     )}
+                    {preflight.queuedCount > 0 && (
+                      <>
+                        {' · '}
+                        <span className="text-crt-text">
+                          {preflight.queuedCount.toLocaleString()} queued
+                        </span>
+                      </>
+                    )}
                     {' · '}
                     <span>{preflight.alreadyDownloadedCount.toLocaleString()} on disk</span>
                     {preflight.excludedByRulesCount > 0 && (
@@ -2449,7 +2457,7 @@ export function OverviewPanel({
                             void handleQueueRuleMatchesAction();
                           }
                         }}
-                        title="Queue all cataloged releases matching active Sync Rules that are not yet downloaded"
+                        title="Queue all unqueued cataloged releases matching active Sync Rules that are not yet downloaded"
                         className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer ${
                           showLowDiskPreflightWarning
                             ? 'border-crt-amber/60 bg-crt-amber/10 text-crt-amber hover:bg-crt-amber/20'

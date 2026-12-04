@@ -639,3 +639,180 @@ test('deleteRepositoryItemsByIds invalidates console index cursor and metadata u
   const preflightAfterDelete = dbMod.computeSyncPreflightSummary();
   assert.ok(preflightAfterDelete.unindexedConsoles.includes('snes'));
 });
+
+test('computeSyncPreflightSummary drops pendingDownloadCount only when rule-matched releases are queued or downloading', () => {
+  const existingIds = dbMod.queryRepositoryItemIds({}).ids;
+  if (existingIds.length > 0) {
+    dbMod.deleteRepositoryItemsByIds(existingIds);
+  }
+
+  dbMod.saveDiscoveredSystems(['snes', 'gba', 'psx']);
+  dbMod.updateConfig({
+    systemFilter: 'snes,gba',
+    allowedReleaseTypes: ['retail'],
+  });
+
+  // 3 rule-matched pending releases (2 SNES retail available, 1 GBA retail failed) + 1 already downloaded
+  const snesPendingA = dbMod.upsertIndexedWpRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/snes/pending-a/',
+    remotePath: '/repository/snes/pending-a/',
+    localPath: path.join(tempDownloadDir, 'snes', 'pending-a'),
+    systemName: 'snes',
+    title: 'SNES Pending A',
+    estimatedBytes: 10 * 1024 * 1024,
+    metadata: makeMetadata('SNES Pending A', 'snes', ['Retail ROM'], { wpPostId: 9101 }),
+  });
+  const snesPendingB = dbMod.upsertIndexedWpRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/snes/pending-b/',
+    remotePath: '/repository/snes/pending-b/',
+    localPath: path.join(tempDownloadDir, 'snes', 'pending-b'),
+    systemName: 'snes',
+    title: 'SNES Pending B',
+    estimatedBytes: 20 * 1024 * 1024,
+    metadata: makeMetadata('SNES Pending B', 'snes', ['Retail ROM'], { wpPostId: 9102 }),
+  });
+  const gbaFailed = dbMod.upsertIndexedWpRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/gba/pending-failed/',
+    remotePath: '/repository/gba/pending-failed/',
+    localPath: path.join(tempDownloadDir, 'gba', 'pending-failed'),
+    systemName: 'gba',
+    title: 'GBA Failed Retail',
+    estimatedBytes: 30 * 1024 * 1024,
+    metadata: makeMetadata('GBA Failed Retail', 'gba', ['Retail ROM'], { wpPostId: 9103 }),
+  });
+  dbMod.upsertReleaseFile({
+    releaseId: gbaFailed.id,
+    remoteUrl: 'https://retrogametalk.com/repository/gba/pending-failed/#rom',
+    downloadUrl: 'https://cdn.example.com/gba-failed.zip',
+    remotePath: '/repository/gba/pending-failed/',
+    localPath: path.join(tempDownloadDir, 'gba', 'pending-failed', 'GBA Failed Retail.zip'),
+    filename: 'GBA Failed Retail.zip',
+    fileSizeBytes: 30 * 1024 * 1024,
+    status: 'failed',
+    errorMessage: 'Transient timeout',
+  });
+  const snesOnDisk = dbMod.upsertIndexedWpRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/snes/on-disk/',
+    remotePath: '/repository/snes/on-disk/',
+    localPath: path.join(tempDownloadDir, 'snes', 'on-disk'),
+    systemName: 'snes',
+    title: 'SNES Already Downloaded',
+    estimatedBytes: 5 * 1024 * 1024,
+    metadata: makeMetadata('SNES Already Downloaded', 'snes', ['Retail ROM'], { wpPostId: 9104 }),
+  });
+  dbMod.upsertReleaseFile({
+    releaseId: snesOnDisk.id,
+    remoteUrl: 'https://retrogametalk.com/repository/snes/on-disk/#rom',
+    downloadUrl: 'https://cdn.example.com/on-disk.zip',
+    remotePath: '/repository/snes/on-disk/',
+    localPath: path.join(tempDownloadDir, 'snes', 'on-disk', 'SNES Already Downloaded.zip'),
+    filename: 'SNES Already Downloaded.zip',
+    fileSizeBytes: 5 * 1024 * 1024,
+    status: 'downloaded',
+    downloadedAt: new Date().toISOString(),
+  });
+
+  // 2 out-of-scope (excluded) releases: excluded console (PSX retail) + excluded type (SNES hack)
+  const excludedPsx = dbMod.upsertIndexedWpRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/psx/excluded-psx/',
+    remotePath: '/repository/psx/excluded-psx/',
+    localPath: path.join(tempDownloadDir, 'psx', 'excluded-psx'),
+    systemName: 'psx',
+    title: 'PSX Excluded Console',
+    estimatedBytes: 500 * 1024 * 1024,
+    metadata: makeMetadata('PSX Excluded Console', 'psx', ['Retail ROM'], { wpPostId: 9105 }),
+  });
+  const excludedHack = dbMod.upsertIndexedWpRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/snes/excluded-hack/',
+    remotePath: '/repository/snes/excluded-hack/',
+    localPath: path.join(tempDownloadDir, 'snes', 'excluded-hack'),
+    systemName: 'snes',
+    title: 'SNES Excluded Hack',
+    estimatedBytes: 15 * 1024 * 1024,
+    metadata: makeMetadata('SNES Excluded Hack', 'snes', ['Hack'], { wpPostId: 9106 }),
+  });
+
+  // Baseline: 3 pending (60 MiB), 0 queued, 1 on disk, 2 excluded
+  const baseline = dbMod.computeSyncPreflightSummary();
+  assert.equal(baseline.totalCataloged, 6);
+  assert.equal(baseline.totalRuleMatched, 4);
+  assert.equal(baseline.pendingDownloadCount, 3);
+  assert.equal(baseline.availablePendingCount, 2);
+  assert.equal(baseline.retryablePendingCount, 1);
+  assert.equal(baseline.queuedCount, 0);
+  assert.equal(baseline.alreadyDownloadedCount, 1);
+  assert.equal(baseline.excludedByRulesCount, 2);
+  assert.equal(baseline.estimatedPendingBytes, 60 * 1024 * 1024);
+  assert.equal(baseline.samplePendingReleases.length, 3);
+
+  // Queue 1 rule-matched pending release and mark another rule-matched pending release as downloading
+  dbMod.markCatalogItemsQueuedDetailed([snesPendingA.id], null);
+  dbMod.upsertReleaseFile({
+    releaseId: gbaFailed.id,
+    remoteUrl: 'https://retrogametalk.com/repository/gba/pending-failed/#rom',
+    downloadUrl: 'https://cdn.example.com/gba-failed.zip',
+    remotePath: '/repository/gba/pending-failed/',
+    localPath: path.join(tempDownloadDir, 'gba', 'pending-failed', 'GBA Failed Retail.zip'),
+    filename: 'GBA Failed Retail.zip',
+    fileSizeBytes: 30 * 1024 * 1024,
+    status: 'downloading',
+  });
+
+  const afterRuleQueued = dbMod.computeSyncPreflightSummary();
+  assert.equal(afterRuleQueued.totalRuleMatched, 4);
+  assert.equal(afterRuleQueued.pendingDownloadCount, 1);
+  assert.equal(afterRuleQueued.availablePendingCount, 1);
+  assert.equal(afterRuleQueued.retryablePendingCount, 0);
+  assert.equal(afterRuleQueued.queuedCount, 2);
+  assert.equal(afterRuleQueued.alreadyDownloadedCount, 1);
+  assert.equal(afterRuleQueued.excludedByRulesCount, 2);
+  assert.equal(afterRuleQueued.estimatedPendingBytes, 20 * 1024 * 1024);
+  assert.deepEqual(
+    afterRuleQueued.samplePendingReleases.map((r) => r.id),
+    [snesPendingB.id],
+  );
+  assert.deepEqual(
+    afterRuleQueued.topPendingConsoles.map((c) => ({ systemName: c.systemName, pendingCount: c.pendingCount })),
+    [{ systemName: 'snes', pendingCount: 1 }],
+  );
+
+  // Queueing releases OUTSIDE Sync Rules must NOT change pendingDownloadCount, queuedCount, or estimatedPendingBytes
+  dbMod.markCatalogItemsQueuedDetailed([excludedPsx.id], null);
+  dbMod.upsertReleaseFile({
+    releaseId: excludedHack.id,
+    remoteUrl: 'https://retrogametalk.com/repository/snes/excluded-hack/#rom',
+    downloadUrl: 'https://cdn.example.com/excluded-hack.zip',
+    remotePath: '/repository/snes/excluded-hack/',
+    localPath: path.join(tempDownloadDir, 'snes', 'excluded-hack', 'SNES Excluded Hack.zip'),
+    filename: 'SNES Excluded Hack.zip',
+    fileSizeBytes: 15 * 1024 * 1024,
+    status: 'downloading',
+  });
+
+  const afterExcludedQueued = dbMod.computeSyncPreflightSummary();
+  assert.equal(afterExcludedQueued.pendingDownloadCount, 1);
+  assert.equal(afterExcludedQueued.availablePendingCount, 1);
+  assert.equal(afterExcludedQueued.retryablePendingCount, 0);
+  assert.equal(afterExcludedQueued.queuedCount, 2);
+  assert.equal(afterExcludedQueued.excludedByRulesCount, 2);
+  assert.equal(afterExcludedQueued.estimatedPendingBytes, 20 * 1024 * 1024);
+
+  // Queueing the last remaining rule-matched release drops pendingDownloadCount to 0
+  dbMod.markCatalogItemsQueuedDetailed([snesPendingB.id], null);
+
+  const afterAllRuleQueued = dbMod.computeSyncPreflightSummary();
+  assert.equal(afterAllRuleQueued.pendingDownloadCount, 0);
+  assert.equal(afterAllRuleQueued.queuedCount, 3);
+  assert.equal(afterAllRuleQueued.estimatedPendingBytes, 0);
+  assert.equal(afterAllRuleQueued.topPendingConsoles.length, 0);
+  assert.equal(afterAllRuleQueued.samplePendingReleases.length, 0);
+
+  // Clearing paused queued items returns queued rule-matched releases back to pendingDownloadCount
+  dbMod.clearPausedQueuedReleases();
+  const afterClearQueue = dbMod.computeSyncPreflightSummary();
+  // snesPendingA and snesPendingB were 'queued' (now 'available'); gbaFailed is still 'downloading'
+  assert.equal(afterClearQueue.pendingDownloadCount, 2);
+  assert.equal(afterClearQueue.queuedCount, 1);
+  assert.equal(afterClearQueue.estimatedPendingBytes, 30 * 1024 * 1024);
+});
+

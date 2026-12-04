@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.51.5] - 2026-12-04
+
+- Fixed **Sync Rule Readiness** pending counts (`n pending` / `Queue Pending (n)`) not dropping when rule-matched pending releases are added to the download queue:
+  - **Accurate Unqueued Pending Accounting (`db.ts`)**: Excluded `queued` and `downloading` rule-matched releases from `pendingDownloadCount`, `estimatedPendingBytes`, `topPendingConsoles`, and `samplePendingReleases` in `computeSyncPreflightSummary` while keeping them tracked in `queuedCount`; releases outside active Sync Rules remain excluded and never affect pending or queued readiness counts.
+  - **Live Queued Readiness Display (`OverviewPanel.tsx`, `SyncRulesPanel.tsx`)**: Surfaced rule-matched `queued` counts alongside `pending` in Sync Rule Readiness and Sync Rules scope summaries so queued progress is immediately visible as `Queue Pending (n)` drops.
+
 ## [1.51.4] - 2026-12-04
 
 - Enabled retrying failed and partial downloads while a **Manual Sync** or **Scheduled Sync** run is actively in progress:
