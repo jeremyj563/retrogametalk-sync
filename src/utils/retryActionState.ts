@@ -79,8 +79,14 @@ export function evaluateRetryAvailability(params: {
     };
   }
 
-  // Non-dry-run retries can append live into an active download queue or non-dry-run retry run.
-  if (activeRun.triggerType === 'download' || (activeRun.triggerType === 'retry' && !runDry)) {
+  // Non-dry-run retries can append live into any active non-dry-run download, retry, manual, or scheduled sync run.
+  if (
+    !runDry &&
+    (activeRun.triggerType === 'download' ||
+      activeRun.triggerType === 'retry' ||
+      activeRun.triggerType === 'manual' ||
+      activeRun.triggerType === 'scheduled')
+  ) {
     return {
       allowed: true,
       willAppendToActiveRun: true,

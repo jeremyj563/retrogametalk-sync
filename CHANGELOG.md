@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.51.4] - 2026-12-04
+
+- Enabled retrying failed and partial downloads while a **Manual Sync** or **Scheduled Sync** run is actively in progress:
+  - **Mid-Sync Priority Retry Queue (`orchestrator.ts`)**: Extended `retryItem` and `retryAllFailed` (non-dry-run) to accept retries during active `manual` and `scheduled` sync runs, queuing failed releases directly into the running sync so active worker slots pick them up immediately as their next transfers (with a final drain pass before run completion).
+  - **Unified Live-Retry Controls (`retryActionState.ts`, `FailedQueueDrawer.tsx`, `CatalogPanel.tsx`, `GameDetailDrawer.tsx`)**: Enabled Retry, Retry Selected, and Retry All Failed across all active non-dry-run jobs (`download`, `retry`, `manual`, and `scheduled`) while keeping dry-run simulations safely isolated.
+
 ## [1.51.3] - 2026-12-03
 
 - Fixed large optical disc downloads (such as `psx-iso` `.7z` archives) failing mid-transfer with `reqwest::Error { kind: Decode, source: reqwest::Error { kind: Body, source: TimedOut } }` and fixed Retry buttons being locked out without explanation during active downloads:

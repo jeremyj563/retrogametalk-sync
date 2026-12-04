@@ -4231,6 +4231,9 @@ export class ScraperOrchestrator extends EventEmitter {
 
     this.activeRun = run;
     this.abortController = new AbortController();
+    this.pendingRetryQueueEntries = [];
+    this.pendingRetryQueueKeySet.clear();
+    this.inFlightRetryItemIds.clear();
     this.currentPhase = `Run #${run.id} initializing (${modeLabel})`;
 
     this.lockRenewTimer = setInterval(() => {
@@ -4694,10 +4697,18 @@ export class ScraperOrchestrator extends EventEmitter {
     entries: Array<{ itemId: number; fileId?: number }>,
     label: string,
   ): { addedCount: number } {
-    if (!this.activeRun || this.activeRun.triggerType !== 'retry' || this.activeRun.dryRun) {
+    if (
+      !this.activeRun ||
+      this.activeRun.dryRun ||
+      !['retry', 'manual', 'scheduled'].includes(this.activeRun.triggerType)
+    ) {
       return { addedCount: 0 };
     }
     const runId = this.activeRun.id;
+    const runKindLabel =
+      this.activeRun.triggerType === 'retry'
+        ? 'retry run'
+        : `${this.activeRun.triggerType} sync run`;
     let addedCount = 0;
 
     for (const entry of entries) {
@@ -4716,7 +4727,11 @@ export class ScraperOrchestrator extends EventEmitter {
     }
 
     if (addedCount > 0) {
-      if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
+      if (
+        this.activeRun.triggerType === 'retry' &&
+        this.activeRunProgress &&
+        this.activeRunProgress.scope === 'queue'
+      ) {
         this.setRunProgress(
           this.activeRunProgress.processed,
           this.activeRunProgress.total + addedCount,
@@ -4726,7 +4741,7 @@ export class ScraperOrchestrator extends EventEmitter {
       }
       this.log(
         'info',
-        `Queued ${label} (${addedCount} release${addedCount === 1 ? '' : 's'}) into active retry run #${runId}`,
+        `Queued ${label} (${addedCount} release${addedCount === 1 ? '' : 's'}) into active ${runKindLabel} #${runId}`,
         null,
         runId,
       );
@@ -4778,14 +4793,18 @@ export class ScraperOrchestrator extends EventEmitter {
     const isDryRun = Boolean(options?.dryRun);
 
     if (this.activeRun) {
-      if (!isDryRun && this.activeRun.triggerType === 'download') {
+      if (!isDryRun && !this.activeRun.dryRun && this.activeRun.triggerType === 'download') {
         this.appendEntriesToActiveDownloadQueueForRetry(
           [{ itemId: item.id, fileId }],
           `retry for ${item.title}`,
         );
         return this.activeRun;
       }
-      if (!isDryRun && this.activeRun.triggerType === 'retry' && !this.activeRun.dryRun) {
+      if (
+        !isDryRun &&
+        !this.activeRun.dryRun &&
+        ['retry', 'manual', 'scheduled'].includes(this.activeRun.triggerType)
+      ) {
         this.appendEntriesToActiveRetryRun(
           [{ itemId: item.id, fileId }],
           `retry for ${item.title}`,
@@ -5066,14 +5085,18 @@ export class ScraperOrchestrator extends EventEmitter {
     }
 
     if (this.activeRun) {
-      if (!isDryRun && this.activeRun.triggerType === 'download') {
+      if (!isDryRun && !this.activeRun.dryRun && this.activeRun.triggerType === 'download') {
         this.appendEntriesToActiveDownloadQueueForRetry(
           targets.map((t) => ({ itemId: t.id })),
           'failed/partial retries',
         );
         return this.activeRun;
       }
-      if (!isDryRun && this.activeRun.triggerType === 'retry' && !this.activeRun.dryRun) {
+      if (
+        !isDryRun &&
+        !this.activeRun.dryRun &&
+        ['retry', 'manual', 'scheduled'].includes(this.activeRun.triggerType)
+      ) {
         this.appendEntriesToActiveRetryRun(
           targets.map((t) => ({ itemId: t.id })),
           'failed/partial retries',
@@ -5484,6 +5507,103 @@ export class ScraperOrchestrator extends EventEmitter {
       const visitedPages = new Set<string>();
       const visitedReleasePages = new Set<string>();
       const processedFileUrls = new Set<string>();
+
+      const processQueuedRetryEntry = async (entry: { itemId: number; fileId?: number }) => {
+        const entryKey = `${entry.itemId}:${entry.fileId ?? 'all'}`;
+        this.pendingRetryQueueKeySet.delete(entryKey);
+        if (signal.aborted || isDryRun) return;
+        this.inFlightRetryItemIds.add(entry.itemId);
+        try {
+          const queuedItem = getRepositoryItemById(entry.itemId);
+          if (!queuedItem) return;
+
+          let filesToRetry: ReleaseFileRecord[] = [];
+          if (entry.fileId !== undefined) {
+            const found = queuedItem.files.find((f) => f.id === entry.fileId);
+            if (found) filesToRetry = [found];
+          } else {
+            filesToRetry = queuedItem.files.filter(
+              (f) =>
+                f.status === 'failed' ||
+                f.status === 'downloading' ||
+                f.status === 'queued' ||
+                !f.localPath ||
+                !fs.existsSync(f.localPath),
+            );
+            if (filesToRetry.length === 0 && queuedItem.files.length > 0) {
+              filesToRetry = queuedItem.files;
+            }
+          }
+
+          const hasPageUrl = queuedItem.remoteUrl.split('#')[0].startsWith('http');
+          if (filesToRetry.length === 0 && !hasPageUrl) return;
+
+          this.setActiveSyncItemFromRecord(queuedItem);
+          this.currentPhase = `Retrying failed release · ${queuedItem.systemName}: ${queuedItem.title}`;
+          this.emitStatus();
+
+          try {
+            const outcome = await this.retryReleaseEntry(
+              queuedItem,
+              filesToRetry,
+              liveCfg,
+              run.id,
+              path.resolve(liveCfg.downloadDir),
+              signal,
+              runLogger,
+              false,
+            );
+            successfulPages += 1;
+            downloadedCount += outcome.downloaded;
+            skippedCount += outcome.skipped;
+            failedCount += outcome.failed;
+            bytesDownloaded += outcome.bytes;
+          } catch (retryErr) {
+            if (signal.aborted) return;
+            const errMsg = retryErr instanceof Error ? retryErr.message : String(retryErr);
+            if (/Cloudflare|Authentication|Re-authentication/i.test(errMsg)) {
+              throw retryErr;
+            }
+            if (filesToRetry.length > 0) {
+              for (const f of filesToRetry) {
+                upsertReleaseFile({
+                  releaseId: queuedItem.id,
+                  targetFileId: f.id,
+                  remoteUrl: f.remoteUrl,
+                  downloadUrl: f.downloadUrl,
+                  remotePath: f.remotePath,
+                  localPath: f.localPath,
+                  filename: f.filename,
+                  displayLabel: f.displayLabel,
+                  fileRole: f.fileRole,
+                  status: 'failed',
+                  errorMessage: errMsg,
+                  lastRunId: run.id,
+                });
+                failedCount += 1;
+              }
+            } else {
+              failedCount += 1;
+              markCatalogReleaseFailed(queuedItem.id, errMsg, run.id);
+            }
+            runLogger('error', `Queued retry failed for ${queuedItem.title}: ${errMsg}`, queuedItem.remoteUrl);
+            this.emitCatalogUpdated('file_failed', queuedItem.id);
+          }
+
+          persistCounters();
+        } finally {
+          this.inFlightRetryItemIds.delete(entry.itemId);
+        }
+      };
+
+      const drainQueuedRetriesInWorker = async () => {
+        if (isDryRun || signal.aborted) return;
+        while (this.pendingRetryQueueEntries.length > 0 && !signal.aborted) {
+          const nextEntry = this.pendingRetryQueueEntries.shift();
+          if (!nextEntry) break;
+          await processQueuedRetryEntry(nextEntry);
+        }
+      };
 
       const syncLiveRules = (): SyncRuleDiff | null => {
         const rulesChanged = this.syncRulesRevision !== observedRuleRevision;
@@ -6294,6 +6414,8 @@ export class ScraperOrchestrator extends EventEmitter {
             signal,
             async (relPageUrl) => {
               if (signal.aborted) return;
+              await drainQueuedRetriesInWorker();
+              if (signal.aborted) return;
               syncLiveRules();
               if (scopeSystemSlug && !isConsoleAllowedBySyncRules(scopeSystemSlug, liveCfg)) {
                 return;
@@ -6794,6 +6916,8 @@ export class ScraperOrchestrator extends EventEmitter {
               signal,
               async (item) => {
                 if (signal.aborted || rulesChangedDuringMirror) return;
+                await drainQueuedRetriesInWorker();
+                if (signal.aborted || rulesChangedDuringMirror) return;
 
                 syncLiveRules();
                 if (appliedRuleVersion !== mirrorPassRuleVersion) {
@@ -7044,6 +7168,8 @@ export class ScraperOrchestrator extends EventEmitter {
             },
             signal,
             async (post) => {
+              if (signal.aborted || consoleRemovedMidPass) return;
+              await drainQueuedRetriesInWorker();
               if (signal.aborted || consoleRemovedMidPass) return;
               syncLiveRules();
               if (lastWidenedRuleVersion !== deltaPassWidenedVersion) {
@@ -7476,6 +7602,23 @@ export class ScraperOrchestrator extends EventEmitter {
         }
       }
 
+      // Drain any user-queued retries appended near the end of this sync run before finalizing
+      while (!isDryRun && this.pendingRetryQueueEntries.length > 0 && !signal.aborted) {
+        const trailingBatch = this.pendingRetryQueueEntries.splice(0, this.pendingRetryQueueEntries.length);
+        await runWithConcurrency(
+          trailingBatch,
+          () => {
+            syncLiveRules();
+            return liveCfg.maxConcurrency;
+          },
+          signal,
+          async (entry) => {
+            await processQueuedRetryEntry(entry);
+          },
+          this.subscribeRuntimeConfig,
+        );
+      }
+
       if (!signal.aborted) {
         if (successfulPages === 0) {
           throw new Error(lastCrawlError || 'Sync failed: no repository pages could be fetched.');
@@ -7556,6 +7699,16 @@ export class ScraperOrchestrator extends EventEmitter {
         runLogger('error', `Run #${run.id} failed: ${msg}`);
       }
     } finally {
+      for (const pending of this.pendingRetryQueueEntries) {
+        try {
+          recomputeReleaseRollup(pending.itemId);
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+      this.pendingRetryQueueEntries = [];
+      this.pendingRetryQueueKeySet.clear();
+      this.inFlightRetryItemIds.clear();
       if (this.lowDiskHaltedRunId === run.id) {
         this.lowDiskHaltedRunId = null;
       }

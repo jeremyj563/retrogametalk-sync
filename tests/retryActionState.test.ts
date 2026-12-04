@@ -57,15 +57,33 @@ test('allows live retries to append during an active non-dry-run retry run, but 
   assert.match(blocked.blockedReason || '', /Retry dry run #20/);
 });
 
-test('blocks retries with explicit reason during manual/scheduled sync runs or unverified login', () => {
+test('allows live retries to append during active manual and scheduled sync runs, while blocking dry-run syncs or unverified login', () => {
+  const manual = evaluateRetryAvailability({
+    activeRun: { id: 121, triggerType: 'manual', dryRun: false },
+    hasCompletedLogin: true,
+    isDryRun: false,
+  });
+  assert.equal(manual.allowed, true);
+  assert.equal(manual.willAppendToActiveRun, true);
+  assert.equal(manual.blockedReason, null);
+  assert.equal(manual.activeRunLabel, 'Manual sync #121');
+
   const scheduled = evaluateRetryAvailability({
     activeRun: { id: 88, triggerType: 'scheduled', dryRun: false },
     hasCompletedLogin: true,
     isDryRun: false,
   });
-  assert.equal(scheduled.allowed, false);
-  assert.equal(scheduled.willAppendToActiveRun, false);
-  assert.match(scheduled.blockedReason || '', /Scheduled sync #88/);
+  assert.equal(scheduled.allowed, true);
+  assert.equal(scheduled.willAppendToActiveRun, true);
+  assert.equal(scheduled.activeRunLabel, 'Scheduled sync #88');
+
+  const manualDryRun = evaluateRetryAvailability({
+    activeRun: { id: 122, triggerType: 'manual', dryRun: true },
+    hasCompletedLogin: true,
+    isDryRun: false,
+  });
+  assert.equal(manualDryRun.allowed, false);
+  assert.match(manualDryRun.blockedReason || '', /Dry run #122/);
 
   const unverified = evaluateRetryAvailability({
     activeRun: null,

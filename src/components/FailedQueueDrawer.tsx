@@ -746,7 +746,7 @@ export function FailedQueueDrawer({
                 <RotateCcw className="h-3.5 w-3.5 text-crt-phosphor shrink-0" />
                 <span>
                   <span className="text-crt-phosphor font-medium">{retryAvailability.activeRunLabel}</span> is currently
-                  active — clicking Retry will queue failed releases directly into the running queue.
+                  active — clicking Retry will queue failed releases directly into the running job as the next transfers.
                 </span>
               </div>
             );
