@@ -3,6 +3,7 @@ import test from 'node:test';
 import type { ActiveTransferState } from '../src/types.ts';
 import {
   MAX_VISIBLE_FAN_BACK_CARDS,
+  buildActiveDownloadDrawerNavigation,
   computeFannedDeckLayout,
   groupActiveTransfersByRelease,
   orderDeckFromFocus,
@@ -166,4 +167,51 @@ test('computeFannedDeckLayout aligns right-edge peeks flush to container and cap
       assert.ok(layout.slots[i]!.scale < layout.slots[i - 1]!.scale);
     }
   }
+});
+
+test('buildActiveDownloadDrawerNavigation cycles circularly across downloading releases and disables arrows for a single release', () => {
+  const cards = groupActiveTransfersByRelease([
+    makeTransfer({ workerKey: '10:1', itemId: 10, itemTitle: 'Shining Force III' }),
+    makeTransfer({ workerKey: '20:1', itemId: 20, itemTitle: 'Bulk Slash' }),
+    makeTransfer({ workerKey: '30:1', itemId: 30, itemTitle: 'Lunar 2' }),
+  ]);
+
+  const selected: number[] = [];
+  const navFirst = buildActiveDownloadDrawerNavigation({
+    cards,
+    activeItemId: 10,
+    onSelectCard: (c) => selected.push(c.itemId!),
+  });
+  assert.ok(navFirst);
+  assert.equal(navFirst.currentIndex, 1);
+  assert.equal(navFirst.totalCount, 3);
+  assert.equal(navFirst.canPrev, true);
+  assert.equal(navFirst.canNext, true);
+  assert.equal(navFirst.prevTitle, 'Lunar 2');
+  assert.equal(navFirst.nextTitle, 'Bulk Slash');
+  assert.equal(navFirst.orderLabel, 'Currently Downloading');
+
+  navFirst.onPrev();
+  navFirst.onNext();
+  assert.deepEqual(selected, [30, 20]);
+
+  // Single active download shows 1 / 1 with disabled prev/next
+  const singleNav = buildActiveDownloadDrawerNavigation({
+    cards: cards.slice(0, 1),
+    activeItemId: 10,
+    onSelectCard: () => {},
+  });
+  assert.ok(singleNav);
+  assert.equal(singleNav.currentIndex, 1);
+  assert.equal(singleNav.totalCount, 1);
+  assert.equal(singleNav.canPrev, false);
+  assert.equal(singleNav.canNext, false);
+
+  // Non-downloading item returns null
+  const missingNav = buildActiveDownloadDrawerNavigation({
+    cards,
+    activeItemId: 999,
+    onSelectCard: () => {},
+  });
+  assert.equal(missingNav, null);
 });

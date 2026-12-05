@@ -4,6 +4,10 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.52.1] - 2026-12-05
+
+- Added Previous / Next cycling (`1 / N ‹ ›` + `←` / `→` arrow keys) inside the Sync page's **Game Details Drawer** so users can step directly through all currently downloading releases while keeping the fanned download deck synchronized behind the drawer (`OverviewPanel.tsx`, `parallelReleaseDeck.ts`).
+
 ## [1.52.0] - 2026-12-05
 
 - Added a **Parallel Downloads Fanned Release Deck** to the Monitor hero so all concurrently downloading releases display their boxart, title, console, and live transfer progress simultaneously:

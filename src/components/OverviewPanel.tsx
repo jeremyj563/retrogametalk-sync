@@ -77,6 +77,7 @@ import { ParallelReleaseDeck } from './ParallelReleaseDeck';
 import { SyncSpeedWaveCanvas } from './SyncSpeedWaveCanvas';
 import { TelemetryDeck } from './TelemetryDeck';
 import {
+  buildActiveDownloadDrawerNavigation,
   deriveTransferReleaseKey,
   groupActiveTransfersByRelease,
   resolveFocusedReleaseKey,
@@ -583,6 +584,7 @@ export function OverviewPanel({
   const [indexerBusy, setIndexerBusy] = useState(false);
   const [activeDetailItem, setActiveDetailItem] = useState<RepositoryItemRecord | null>(null);
   const [slowLoadingDetailId, setSlowLoadingDetailId] = useState<number | null>(null);
+  const [navigatingDetail, setNavigatingDetail] = useState(false);
   const [heroInspectHover, setHeroInspectHover] = useState(false);
   const [, setTick] = useState(0);
   const logContainerRef = useRef<HTMLDivElement | null>(null);
@@ -600,13 +602,16 @@ export function OverviewPanel({
   useEffect(() => clearDetailLoadingTimer, [clearDetailLoadingTimer]);
 
   const openSyncItemDetail = useCallback(
-    async (itemId: number) => {
+    async (itemId: number, options?: { fromNavigation?: boolean }) => {
       if (!Number.isInteger(itemId) || itemId <= 0) return;
       if (inFlightDetailIdRef.current === itemId) return;
       const reqId = ++detailReqSeqRef.current;
       inFlightDetailIdRef.current = itemId;
       clearDetailLoadingTimer();
       setSlowLoadingDetailId(null);
+      if (options?.fromNavigation) {
+        setNavigatingDetail(true);
+      }
       detailLoadingTimerRef.current = window.setTimeout(() => {
         detailLoadingTimerRef.current = null;
         if (reqId === detailReqSeqRef.current) {
@@ -627,6 +632,7 @@ export function OverviewPanel({
           clearDetailLoadingTimer();
           inFlightDetailIdRef.current = null;
           setSlowLoadingDetailId(null);
+          setNavigatingDetail(false);
         }
       }
     },
@@ -638,6 +644,7 @@ export function OverviewPanel({
     clearDetailLoadingTimer();
     inFlightDetailIdRef.current = null;
     setSlowLoadingDetailId(null);
+    setNavigatingDetail(false);
     setActiveDetailItem(null);
   }, [clearDetailLoadingTimer]);
 
@@ -1180,6 +1187,22 @@ export function OverviewPanel({
       (status.activeTransfer?.itemId === activeDetailItem.id ? status.activeTransfer : null)
     );
   }, [activeDetailItem, parallelTransfers, status.activeTransfer]);
+
+  const activeDownloadDrawerNavigation = useMemo(
+    () =>
+      buildActiveDownloadDrawerNavigation({
+        cards: parallelReleaseCards,
+        activeItemId: activeDetailItem?.id ?? null,
+        loading: navigatingDetail,
+        onSelectCard: (card) => {
+          setFocusedDeckReleaseKey(card.releaseKey);
+          if (card.itemId !== null) {
+            void openSyncItemDetail(card.itemId, { fromNavigation: true });
+          }
+        },
+      }),
+    [parallelReleaseCards, activeDetailItem?.id, navigatingDetail, openSyncItemDetail],
+  );
 
   // Immediately re-fetch the open detail item when its live transfer finishes so
   // status, downloaded files, and mounted-device install actions appear without waiting
@@ -3175,6 +3198,7 @@ export function OverviewPanel({
           installer.canAppendToQueue && !activeDetailInstallState?.isActive,
         )}
         deviceInstallState={activeDetailInstallState}
+        navigation={activeDownloadDrawerNavigation}
         uninstallingFromDevice={Boolean(
           activeDetailItem && installer.uninstallingItemIds.has(activeDetailItem.id),
         )}

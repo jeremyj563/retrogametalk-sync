@@ -294,3 +294,68 @@ export function computeFannedDeckLayout(totalCards: number): {
     slots,
   };
 }
+
+export interface ActiveDownloadDrawerNavigation {
+  currentIndex: number;
+  totalCount: number;
+  canPrev: boolean;
+  canNext: boolean;
+  loading: boolean;
+  prevTitle: string | null;
+  nextTitle: string | null;
+  orderLabel: string;
+  onPrev: () => void;
+  onNext: () => void;
+}
+
+/**
+ * Builds GameDetailDrawer Prev/Next navigation across currently downloading catalog releases
+ * (wrapping circularly when 2+ releases are active, matching the fanned deck stepper).
+ */
+export function buildActiveDownloadDrawerNavigation(params: {
+  cards: readonly ActiveParallelReleaseCard[];
+  activeItemId: number | null;
+  loading?: boolean;
+  onSelectCard: (card: ActiveParallelReleaseCard) => void;
+}): ActiveDownloadDrawerNavigation | null {
+  const { cards, activeItemId, loading = false, onSelectCard } = params;
+  if (activeItemId === null || !Number.isInteger(activeItemId) || activeItemId <= 0) {
+    return null;
+  }
+
+  const navigable = cards.filter((c) => c.itemId !== null && c.itemId > 0);
+  if (navigable.length === 0) {
+    return null;
+  }
+
+  const currentIdx = navigable.findIndex((c) => c.itemId === activeItemId);
+  if (currentIdx < 0) {
+    return null;
+  }
+
+  const totalCount = navigable.length;
+  const canCycle = totalCount > 1;
+  const prevCard = canCycle
+    ? navigable[(currentIdx - 1 + totalCount) % totalCount]!
+    : null;
+  const nextCard = canCycle
+    ? navigable[(currentIdx + 1) % totalCount]!
+    : null;
+
+  return {
+    currentIndex: currentIdx + 1,
+    totalCount,
+    canPrev: canCycle,
+    canNext: canCycle,
+    loading,
+    prevTitle: prevCard?.title ?? null,
+    nextTitle: nextCard?.title ?? null,
+    orderLabel: 'Currently Downloading',
+    onPrev: () => {
+      if (prevCard) onSelectCard(prevCard);
+    },
+    onNext: () => {
+      if (nextCard) onSelectCard(nextCard);
+    },
+  };
+}
