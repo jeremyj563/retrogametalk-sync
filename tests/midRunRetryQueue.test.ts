@@ -3,7 +3,6 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { runDynamicQueueWithConcurrency } from '../src/server/orchestrator.ts';
 
 test('retrying a partial release with failed or missing-archive files transitions parent status to queued and removes it from Failed Queue', async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgt-partial-retry-rollup-'));
@@ -142,6 +141,7 @@ test('retrying a partial release with failed or missing-archive files transition
 });
 
 test('runDynamicQueueWithConcurrency drains mid-run priority retries ahead of remaining regular queue items', async () => {
+  const { runDynamicQueueWithConcurrency } = await import('../src/server/orchestrator.ts');
   const priorityQueue: string[] = [];
   const regularQueue: string[] = ['regular-1', 'regular-2', 'regular-3', 'regular-4'];
   const startedOrder: string[] = [];
@@ -192,6 +192,7 @@ test('runDynamicQueueWithConcurrency drains mid-run priority retries ahead of re
 });
 
 test('runDynamicQueueWithConcurrency wakes idle concurrency slots immediately when priority retries are pushed', async () => {
+  const { runDynamicQueueWithConcurrency } = await import('../src/server/orchestrator.ts');
   const priorityQueue: string[] = [];
   const regularQueue: string[] = ['regular-1'];
   const activeAtOnce: number[] = [];

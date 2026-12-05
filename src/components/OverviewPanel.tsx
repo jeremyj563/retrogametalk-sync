@@ -73,8 +73,14 @@ import {
 import { FailedQueueDrawer } from './FailedQueueDrawer';
 import { GameDetailDrawer } from './GameDetailDrawer';
 import { LivingNavIcon, LivingTerminalIcon } from './LivingNavIcon';
+import { ParallelReleaseDeck } from './ParallelReleaseDeck';
 import { SyncSpeedWaveCanvas } from './SyncSpeedWaveCanvas';
 import { TelemetryDeck } from './TelemetryDeck';
+import {
+  deriveTransferReleaseKey,
+  groupActiveTransfersByRelease,
+  resolveFocusedReleaseKey,
+} from '../utils/parallelReleaseDeck';
 
 interface OverviewPanelProps {
   config: ScraperConfigPublic;
@@ -860,6 +866,35 @@ export function OverviewPanel({
   }, [status.activeTransfers, status.activeTransfer]);
 
   const hasMultipleParallelTransfers = parallelTransfers.length > 1;
+
+  // Group concurrent workers by release identity and keep the user's focused front card steady
+  const deckOrderRef = useRef<string[]>([]);
+  const [focusedDeckReleaseKey, setFocusedDeckReleaseKey] = useState<string | null>(null);
+
+  const parallelReleaseCards = useMemo(
+    () => groupActiveTransfersByRelease(parallelTransfers, deckOrderRef.current),
+    [parallelTransfers],
+  );
+
+  const effectiveFocusedDeckKey = useMemo(
+    () =>
+      resolveFocusedReleaseKey({
+        cards: parallelReleaseCards,
+        currentFocusedKey: focusedDeckReleaseKey,
+        previousOrder: deckOrderRef.current,
+      }),
+    [parallelReleaseCards, focusedDeckReleaseKey],
+  );
+
+  useEffect(() => {
+    deckOrderRef.current = parallelReleaseCards.map((c) => c.releaseKey);
+    if (effectiveFocusedDeckKey !== focusedDeckReleaseKey) {
+      setFocusedDeckReleaseKey(effectiveFocusedDeckKey);
+    }
+  }, [parallelReleaseCards, effectiveFocusedDeckKey, focusedDeckReleaseKey]);
+
+  const showParallelReleaseDeck =
+    parallelReleaseCards.length >= 2 && effectiveFocusedDeckKey !== null;
 
   const parsedSyncHeader = useMemo(
     () =>
@@ -1701,8 +1736,26 @@ export function OverviewPanel({
                 )}
               </div>
 
-              {/* Tier 2: Hero Showcase (Adaptive Box-Art spanning Unboxed Title + Docked Transfer Bar) */}
-              {activeSyncTargetCover ? (
+              {/* Tier 2: Parallel Release Deck (2+ distinct releases) or Single-Release Hero Showcase */}
+              {showParallelReleaseDeck ? (
+                <>
+                  <ParallelReleaseDeck
+                    cards={parallelReleaseCards}
+                    focusedKey={effectiveFocusedDeckKey!}
+                    isDryRun={isDryRunActive}
+                    uiMotion={uiMotion}
+                    syncSpeedWave={syncSpeedWave}
+                    slowLoadingDetailId={slowLoadingDetailId}
+                    onFocusCard={setFocusedDeckReleaseKey}
+                    onInspectItem={openSyncItemDetail}
+                  />
+                  {isTransferBayOpen && transferProgressBarBlock && (
+                    <div className="mt-3 pt-2.5 border-t border-crt-border/60">
+                      {transferProgressBarBlock}
+                    </div>
+                  )}
+                </>
+              ) : activeSyncTargetCover ? (
                 <div className="mt-3 pt-3.5 border-t border-crt-border/70 flex items-stretch gap-4 min-w-0">
                   <SyncTargetCoverThumbnail
                     target={activeSyncTargetCover}
@@ -1900,6 +1953,12 @@ export function OverviewPanel({
                                 const itemKey =
                                   item.workerKey ??
                                   `${item.itemId ?? 'item'}:${item.fileId ?? item.filename}:${idx}`;
+                                const rowReleaseKey = deriveTransferReleaseKey(item);
+                                const isFocusedDeckRow =
+                                  showParallelReleaseDeck && rowReleaseKey === effectiveFocusedDeckKey;
+                                const canInteractRow = Boolean(
+                                  showParallelReleaseDeck || (item.itemId && item.itemId > 0),
+                                );
                                 const itemPct =
                                   item.totalBytes && item.totalBytes > 0
                                     ? Math.min(
@@ -1913,17 +1972,59 @@ export function OverviewPanel({
                                       <div className="flex items-center gap-2 min-w-0">
                                         <span
                                           aria-hidden="true"
-                                          className="h-1.5 w-1.5 rounded-full bg-crt-phosphor shrink-0"
+                                          className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                            isFocusedDeckRow
+                                              ? isDryRunActive
+                                                ? 'bg-crt-amber'
+                                                : 'bg-crt-phosphor'
+                                              : showParallelReleaseDeck
+                                                ? 'bg-crt-muted/70'
+                                                : 'bg-crt-phosphor'
+                                          }`}
                                         />
-                                        <span
-                                          title={`${item.systemName} / ${item.filename}`}
-                                          className="truncate min-w-0"
-                                        >
-                                          <span className="text-crt-muted">{item.systemName} /</span>{' '}
-                                          <span className="text-crt-text font-medium">
-                                            {item.filename}
+                                        {canInteractRow ? (
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              if (showParallelReleaseDeck && !isFocusedDeckRow) {
+                                                setFocusedDeckReleaseKey(rowReleaseKey);
+                                              } else if (item.itemId && item.itemId > 0) {
+                                                openSyncItemDetail(item.itemId);
+                                              }
+                                            }}
+                                            title={
+                                              showParallelReleaseDeck && !isFocusedDeckRow
+                                                ? `Bring "${item.itemTitle || item.filename}" to front`
+                                                : item.itemId && item.itemId > 0
+                                                  ? `Inspect "${item.itemTitle || item.filename}" details`
+                                                  : `${item.systemName} / ${item.filename}`
+                                            }
+                                            className="truncate min-w-0 text-left hover:text-crt-phosphor focus-visible:outline-none focus-visible:underline cursor-pointer transition-colors"
+                                          >
+                                            <span className="text-crt-muted">{item.systemName} /</span>{' '}
+                                            <span
+                                              className={`font-medium ${
+                                                isFocusedDeckRow
+                                                  ? isDryRunActive
+                                                    ? 'text-crt-amber'
+                                                    : 'text-crt-phosphor'
+                                                  : 'text-crt-text'
+                                              }`}
+                                            >
+                                              {item.filename}
+                                            </span>
+                                          </button>
+                                        ) : (
+                                          <span
+                                            title={`${item.systemName} / ${item.filename}`}
+                                            className="truncate min-w-0"
+                                          >
+                                            <span className="text-crt-muted">{item.systemName} /</span>{' '}
+                                            <span className="text-crt-text font-medium">
+                                              {item.filename}
+                                            </span>
                                           </span>
-                                        </span>
+                                        )}
                                         {item.activeWorkers && item.activeWorkers > 1 && (
                                           <span className="text-crt-muted whitespace-nowrap shrink-0 tabular-nums hidden md:inline">
                                             · {item.activeWorkers} workers

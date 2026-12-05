@@ -2209,6 +2209,72 @@ header:has(.crt-brand-banner[data-banner-dry-run="true"]) .crt-header-beam {
   }
 }
 
+/* Parallel Active Downloads Fanned Release Deck (GPU-composited transform + opacity) */
+.crt-deck-front-cover {
+  width: var(--crt-deck-cover-w, 64px);
+}
+
+.crt-deck-progress-fill {
+  width: var(--crt-progress-pct, 0%);
+}
+
+.crt-release-deck-card {
+  width: var(--crt-deck-w, 72%);
+  z-index: var(--crt-deck-z, 10);
+  opacity: var(--crt-deck-opacity, 1);
+  transform-origin: right center;
+  transform: translate3d(var(--crt-deck-tx, 0%), 0px, 0) scale(var(--crt-deck-scale, 1));
+  will-change: transform, opacity;
+  transition:
+    transform 200ms cubic-bezier(0.16, 1, 0.3, 1),
+    opacity 180ms cubic-bezier(0.16, 1, 0.3, 1),
+    border-color 150ms ease,
+    box-shadow 180ms ease;
+}
+
+.crt-release-deck-card[data-front="true"] {
+  box-shadow: 0 10px 26px -14px rgba(0, 0, 0, 0.85);
+}
+
+.crt-release-deck-card[data-front="false"] {
+  box-shadow: -10px 0 22px -10px rgba(0, 0, 0, 0.78);
+}
+
+.crt-release-deck-card[data-front="false"]:hover,
+.crt-release-deck-card[data-front="false"]:focus-visible {
+  opacity: 1;
+  transform: translate3d(calc(var(--crt-deck-tx, 0%) + 1.4%), -2px, 0)
+    scale(calc(var(--crt-deck-scale, 0.96) + 0.014));
+}
+
+.crt-release-deck-face,
+.crt-release-deck-peek {
+  transition: opacity 160ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.crt-release-deck-peek {
+  width: var(--crt-deck-peek-w, 26%);
+}
+
+[data-deck-motion="off"] .crt-release-deck-card,
+[data-deck-motion="off"] .crt-release-deck-face,
+[data-deck-motion="off"] .crt-release-deck-peek {
+  transition-duration: 0ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .crt-release-deck-card,
+  .crt-release-deck-face,
+  .crt-release-deck-peek {
+    transition-duration: 0ms !important;
+  }
+
+  .crt-release-deck-card[data-front="false"]:hover,
+  .crt-release-deck-card[data-front="false"]:focus-visible {
+    transform: translate3d(var(--crt-deck-tx, 0%), 0px, 0) scale(var(--crt-deck-scale, 1));
+  }
+}
+
 /* Living UI Motion Tier Scaling for Monitor Hero Showcase Transitions */
 [data-crt-motion="off"] {
   --crt-hero-swap-ms: 0ms;
@@ -2218,7 +2284,10 @@ header:has(.crt-brand-banner[data-banner-dry-run="true"]) .crt-header-beam {
   --crt-hero-rim-alpha: 0;
 
   .crt-hero-cover-frame,
-  .crt-hero-cover-placeholder {
+  .crt-hero-cover-placeholder,
+  .crt-release-deck-card,
+  .crt-release-deck-face,
+  .crt-release-deck-peek {
     transition-duration: 0ms;
   }
 

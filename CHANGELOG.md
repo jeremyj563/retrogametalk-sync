@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.52.0] - 2026-12-05
+
+- Added a **Parallel Downloads Fanned Release Deck** to the Monitor hero so all concurrently downloading releases display their boxart, title, console, and live transfer progress simultaneously:
+  - **Fanned Overlapping CRT Card Deck (`ParallelReleaseDeck.tsx`, `parallelReleaseDeck.ts`, `index.css`)**: Automatically activates whenever 2 or more distinct releases download concurrently (while aggregating multi-disc files of the same release onto one card). Peeking background edges reveal each release's boxart, title, and live progress rail; clicking a peeking card smoothly flips it to the front, and clicking the front card opens its Game Details drawer.
+  - **Steady Focus Handoff & Integrated Details Drawer (`OverviewPanel.tsx`)**: Keeps the user's focused front card steady across live ticks, smoothly promotes the next active release when the focused download completes, retains the combined progress bar and collapsible Details drawer directly beneath the deck, and links Details worker rows to focus or inspect their corresponding release.
+
 ## [1.51.7] - 2026-12-05
 
 - Fixed retrying **partial** or **failed** releases during an active Download Queue leaving items stuck in the Failed Queue drawer (`Missing local archive`) with no log output:
