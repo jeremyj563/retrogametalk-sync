@@ -1520,6 +1520,7 @@ export function recomputeReleaseRollup(releaseId: number): RepositoryItemRecord 
   let downloadedCount = 0;
   let failedCount = 0;
   let downloadingCount = 0;
+  let queuedCount = 0;
   let availableCount = 0;
   let firstError: string | null = null;
   let latestDownloadedAt: string | null = row.downloaded_at ? String(row.downloaded_at) : null;
@@ -1532,6 +1533,8 @@ export function recomputeReleaseRollup(releaseId: number): RepositoryItemRecord 
       if (!firstError && file.errorMessage) firstError = `${file.filename}: ${file.errorMessage}`;
     } else if (file.status === 'downloading') {
       downloadingCount += 1;
+    } else if (file.status === 'queued') {
+      queuedCount += 1;
     } else if (file.status === 'available') {
       availableCount += 1;
     }
@@ -1543,6 +1546,7 @@ export function recomputeReleaseRollup(releaseId: number): RepositoryItemRecord 
   let status: ItemStatus = String(row.status) as ItemStatus;
   if (files.length > 0) {
     if (downloadingCount > 0) status = 'downloading';
+    else if (queuedCount > 0) status = 'queued';
     else if (failedCount === files.length) status = 'failed';
     else if (downloadedCount === files.length) status = 'downloaded';
     else if (downloadedCount > 0) status = 'partial';
@@ -2039,21 +2043,37 @@ export function markCatalogItemsQueuedDetailed(
         `)
         .run(runId ?? null, releaseId);
 
-      if (row.status === 'available' || row.status === 'failed') {
+      // For partial releases where a file was recorded as downloaded/skipped but its archive
+      // is missing on disk, also queue that missing file so rollup transitions cleanly to 'queued'.
+      if (row.status === 'partial' || row.status === 'failed') {
+        const downloadedFiles = getDb()
+          .prepare(
+            `SELECT id, local_path
+             FROM catalog_release_files
+             WHERE release_id = ? AND status IN ('downloaded', 'skipped')`,
+          )
+          .all(releaseId) as { id: number; local_path: string | null }[];
+        for (const df of downloadedFiles) {
+          if (!df.local_path || !fs.existsSync(df.local_path)) {
+            getDb()
+              .prepare(`
+                UPDATE catalog_release_files
+                SET status = 'queued',
+                    error_message = NULL,
+                    last_run_id = COALESCE(?, last_run_id)
+                WHERE id = ?
+              `)
+              .run(runId ?? null, df.id);
+          }
+        }
+      }
+
+      if (row.status === 'available' || row.status === 'failed' || row.status === 'partial') {
         getDb()
           .prepare(`
             UPDATE catalog_releases
             SET status = 'queued',
                 error_message = NULL,
-                last_run_id = COALESCE(?, last_run_id)
-            WHERE id = ?
-          `)
-          .run(runId ?? null, releaseId);
-      } else if (row.status === 'partial') {
-        getDb()
-          .prepare(`
-            UPDATE catalog_releases
-            SET error_message = NULL,
                 last_run_id = COALESCE(?, last_run_id)
             WHERE id = ?
           `)

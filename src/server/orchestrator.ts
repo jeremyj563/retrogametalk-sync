@@ -474,6 +474,103 @@ export async function runWithConcurrency<T>(
   });
 }
 
+/**
+ * Runs a dynamic queue-backed worker pool whose concurrency adapts live when config changes
+ * and whose workers immediately pick up newly enqueued or priority-promoted items without
+ * waiting for a static batch snapshot to drain.
+ */
+export async function runDynamicQueueWithConcurrency<T>(
+  hasMore: () => boolean,
+  takeNext: () => T | undefined,
+  concurrency: number | (() => number),
+  signal: AbortSignal,
+  worker: (item: T) => Promise<void>,
+  subscribeWake?: (onChange: () => void) => () => void,
+): Promise<void> {
+  const getTargetConcurrency = () => {
+    const raw = typeof concurrency === 'function' ? concurrency() : concurrency;
+    return Math.max(1, Math.floor(raw || 1));
+  };
+
+  return new Promise<void>((resolve, reject) => {
+    let activeWorkers = 0;
+    let fatalErr: unknown = null;
+    let settled = false;
+    let unsubscribe: (() => void) | undefined;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      try {
+        unsubscribe?.();
+      } catch {
+        // Ignore unsubscribe error
+      }
+      if (fatalErr !== null) {
+        reject(fatalErr);
+      } else {
+        resolve();
+      }
+    };
+
+    const runWorker = async () => {
+      try {
+        while (!signal.aborted && fatalErr === null) {
+          if (activeWorkers > getTargetConcurrency()) {
+            break;
+          }
+          if (!hasMore()) {
+            break;
+          }
+          const nextItem = takeNext();
+          if (nextItem === undefined) {
+            break;
+          }
+          try {
+            await worker(nextItem);
+          } catch (err) {
+            if (fatalErr === null) {
+              fatalErr = err;
+            }
+            break;
+          }
+          maybeSpawnWorkers();
+        }
+      } finally {
+        activeWorkers -= 1;
+        if (!settled) {
+          if (!signal.aborted && fatalErr === null && hasMore()) {
+            maybeSpawnWorkers();
+          }
+          if (activeWorkers === 0) {
+            finish();
+          }
+        }
+      }
+    };
+
+    const maybeSpawnWorkers = () => {
+      if (settled || signal.aborted || fatalErr !== null) return;
+      const target = getTargetConcurrency();
+      while (activeWorkers < target && hasMore() && !signal.aborted && fatalErr === null) {
+        activeWorkers += 1;
+        void runWorker();
+      }
+    };
+
+    if (subscribeWake) {
+      unsubscribe = subscribeWake(() => {
+        maybeSpawnWorkers();
+      });
+    }
+
+    maybeSpawnWorkers();
+    if (activeWorkers === 0) {
+      finish();
+    }
+  });
+}
+
 export class ScraperOrchestrator extends EventEmitter {
   private rateLimiter: AdaptiveRateLimiter;
   private client: RetroGameTalkClient;
@@ -543,10 +640,14 @@ export class ScraperOrchestrator extends EventEmitter {
   private ratingsAutoPausedByUser = false;
   private ratingsAutoRefreshTimer: NodeJS.Timeout | null = null;
   private runFinishedWaiters: (() => void)[] = [];
+  private priorityDownloadQueueIds: number[] = [];
+  private priorityDownloadQueueSet = new Set<number>();
   private pendingDownloadQueueIds: number[] = [];
   private pendingDownloadQueueSet = new Set<number>();
   private inFlightDownloadIds = new Set<number>();
   private ruleFilteredDownloadIds = new Set<number>();
+  private activeDownloadQueueTotal = 0;
+  private downloadQueueWakeListeners = new Set<() => void>();
   private pendingRetryQueueEntries: Array<{ itemId: number; fileId?: number }> = [];
   private pendingRetryQueueKeySet = new Set<string>();
   private inFlightRetryItemIds = new Set<number>();
@@ -569,6 +670,23 @@ export class ScraperOrchestrator extends EventEmitter {
         listener();
       } catch {
         // Ignore runtime config listener errors
+      }
+    }
+  }
+
+  private subscribeDownloadQueueWake = (listener: () => void): (() => void) => {
+    this.downloadQueueWakeListeners.add(listener);
+    return () => {
+      this.downloadQueueWakeListeners.delete(listener);
+    };
+  };
+
+  private notifyDownloadQueueWake(): void {
+    for (const listener of Array.from(this.downloadQueueWakeListeners)) {
+      try {
+        listener();
+      } catch {
+        // Ignore download queue wake listener errors
       }
     }
   }
@@ -3844,14 +3962,16 @@ export class ScraperOrchestrator extends EventEmitter {
         marked.alreadyDownloadedIds.length + (filterPreview?.alreadyDownloadedCount ?? 0);
 
       if (newlyAddedIds.length > 0) {
+        this.activeDownloadQueueTotal += newlyAddedIds.length;
         if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
           this.setRunProgress(
             this.activeRunProgress.processed,
-            this.activeRunProgress.total + newlyAddedIds.length,
+            this.activeDownloadQueueTotal,
             'queue',
             null,
           );
         }
+        this.notifyDownloadQueueWake();
         this.log(
           'info',
           `Appended ${newlyAddedIds.length} release(s) to active download queue (Run #${this.activeRun.id})${
@@ -3889,10 +4009,13 @@ export class ScraperOrchestrator extends EventEmitter {
     }
 
     const run = createSyncRun('download', 'incremental', false);
+    this.priorityDownloadQueueIds = [];
+    this.priorityDownloadQueueSet.clear();
     this.pendingDownloadQueueIds = [...marked.queuedIds];
     this.pendingDownloadQueueSet = new Set(marked.queuedIds);
     this.inFlightDownloadIds.clear();
     this.ruleFilteredDownloadIds = isRuleScopedQueue ? new Set(marked.queuedIds) : new Set();
+    this.activeDownloadQueueTotal = marked.queuedIds.length;
     this.activeRun = run;
     this.setRunProgress(0, marked.queuedIds.length, 'queue', null);
     this.abortController = new AbortController();
@@ -3965,17 +4088,41 @@ export class ScraperOrchestrator extends EventEmitter {
       }
 
       let processedReleases = 0;
-      while (this.pendingDownloadQueueIds.length > 0 && !signal.aborted) {
-        const batchIds = this.pendingDownloadQueueIds.splice(0, this.pendingDownloadQueueIds.length);
-        const totalInQueue = processedReleases + batchIds.length;
+      const hasQueuedWork = (): boolean =>
+        this.priorityDownloadQueueIds.length > 0 || this.pendingDownloadQueueIds.length > 0;
+      const takeNextQueuedItem = (): number | undefined => {
+        if (this.priorityDownloadQueueIds.length > 0) {
+          const nextPriorityId = this.priorityDownloadQueueIds.shift()!;
+          this.priorityDownloadQueueSet.delete(nextPriorityId);
+          this.pendingDownloadQueueSet.delete(nextPriorityId);
+          return nextPriorityId;
+        }
+        if (this.pendingDownloadQueueIds.length > 0) {
+          const nextId = this.pendingDownloadQueueIds.shift()!;
+          this.pendingDownloadQueueSet.delete(nextId);
+          return nextId;
+        }
+        return undefined;
+      };
+      const subscribeQueueOrConfig = (onWake: () => void): (() => void) => {
+        const unsubCfg = this.subscribeRuntimeConfig(onWake);
+        const unsubQueue = this.subscribeDownloadQueueWake(onWake);
+        return () => {
+          unsubCfg();
+          unsubQueue();
+        };
+      };
 
-        await runWithConcurrency(
-          batchIds,
+      while (hasQueuedWork() && !signal.aborted) {
+        await runDynamicQueueWithConcurrency(
+          hasQueuedWork,
+          takeNextQueuedItem,
           () => getInternalConfig().maxConcurrency,
           signal,
           async (itemId) => {
           if (signal.aborted) return;
           this.inFlightDownloadIds.add(itemId);
+          this.priorityDownloadQueueSet.delete(itemId);
           this.pendingDownloadQueueSet.delete(itemId);
           const applyReleaseTypeFilter = this.ruleFilteredDownloadIds.has(itemId);
           try {
@@ -3993,7 +4140,7 @@ export class ScraperOrchestrator extends EventEmitter {
             );
 
             processedReleases += 1;
-            const liveQueueTotal = totalInQueue + this.pendingDownloadQueueIds.length;
+            const liveQueueTotal = Math.max(processedReleases, this.activeDownloadQueueTotal);
             this.setActiveSyncItemFromRecord(item);
             this.setRunProgress(processedReleases, liveQueueTotal, 'queue', null);
             this.currentPhase = `Queue (${processedReleases}/${liveQueueTotal}): ${item.systemName} / ${item.title}`;
@@ -4066,7 +4213,7 @@ export class ScraperOrchestrator extends EventEmitter {
             this.inFlightDownloadIds.delete(itemId);
             this.ruleFilteredDownloadIds.delete(itemId);
           }
-        }, this.subscribeRuntimeConfig);
+        }, subscribeQueueOrConfig);
       }
 
       const finalStatus = signal.aborted ? 'stopped' : 'completed';
@@ -4164,6 +4311,7 @@ export class ScraperOrchestrator extends EventEmitter {
       this.clearQueueAutoResumeStabilityTimer();
       const remainingUnprocessed = Array.from(
         new Set([
+          ...this.priorityDownloadQueueIds,
           ...this.pendingDownloadQueueIds,
           ...this.pendingDownloadQueueSet,
           ...this.inFlightDownloadIds,
@@ -4176,10 +4324,14 @@ export class ScraperOrchestrator extends EventEmitter {
           // ignore rollup cleanup errors during teardown
         }
       }
+      this.priorityDownloadQueueIds = [];
+      this.priorityDownloadQueueSet.clear();
       this.pendingDownloadQueueIds = [];
       this.pendingDownloadQueueSet.clear();
       this.inFlightDownloadIds.clear();
       this.ruleFilteredDownloadIds.clear();
+      this.activeDownloadQueueTotal = 0;
+      this.downloadQueueWakeListeners.clear();
       this.stopRequestedByUser = false;
       if (this.lowDiskHaltedRunId === run.id) {
         this.lowDiskHaltedRunId = null;
@@ -4643,40 +4795,87 @@ export class ScraperOrchestrator extends EventEmitter {
   private appendEntriesToActiveDownloadQueueForRetry(
     entries: Array<{ itemId: number; fileId?: number }>,
     label: string,
-  ): { addedCount: number } {
+  ): { addedCount: number; promotedCount: number } {
     if (!this.activeRun || this.activeRun.triggerType !== 'download') {
-      return { addedCount: 0 };
+      return { addedCount: 0, promotedCount: 0 };
     }
     const runId = this.activeRun.id;
-    const activeOrPendingIds = new Set<number>([
-      ...this.pendingDownloadQueueSet,
-      ...this.inFlightDownloadIds,
-    ]);
     const newlyAddedIds: number[] = [];
+    const promotedIds: number[] = [];
+    const alreadyPriorityIds: number[] = [];
+    const inFlightSkippedIds: number[] = [];
+    const alreadyDownloadedIds: number[] = [];
+    let touchedCatalogStatus = false;
 
-    const itemLevelIds: number[] = [];
+    const itemLevelIdsToQueue: number[] = [];
+
     for (const entry of entries) {
-      if (entry.fileId !== undefined) {
-        markReleaseFileQueuedForRetry(entry.itemId, entry.fileId, runId);
-        if (!this.pendingDownloadQueueSet.has(entry.itemId) && !this.inFlightDownloadIds.has(entry.itemId)) {
-          this.pendingDownloadQueueSet.add(entry.itemId);
-          this.pendingDownloadQueueIds.push(entry.itemId);
-          this.ruleFilteredDownloadIds.delete(entry.itemId);
-          newlyAddedIds.push(entry.itemId);
-        }
-      } else {
-        itemLevelIds.push(entry.itemId);
+      const id = entry.itemId;
+      if (this.inFlightDownloadIds.has(id)) {
+        inFlightSkippedIds.push(id);
+        continue;
       }
+
+      if (entry.fileId !== undefined) {
+        markReleaseFileQueuedForRetry(id, entry.fileId, runId);
+        touchedCatalogStatus = true;
+        if (this.priorityDownloadQueueSet.has(id)) {
+          alreadyPriorityIds.push(id);
+          continue;
+        }
+        if (this.pendingDownloadQueueSet.has(id)) {
+          this.pendingDownloadQueueIds = this.pendingDownloadQueueIds.filter((qId) => qId !== id);
+          this.priorityDownloadQueueIds.push(id);
+          this.priorityDownloadQueueSet.add(id);
+          this.ruleFilteredDownloadIds.delete(id);
+          promotedIds.push(id);
+          continue;
+        }
+        this.pendingDownloadQueueSet.add(id);
+        this.priorityDownloadQueueIds.push(id);
+        this.priorityDownloadQueueSet.add(id);
+        this.ruleFilteredDownloadIds.delete(id);
+        newlyAddedIds.push(id);
+        continue;
+      }
+
+      // Already at the front priority queue: still re-sync DB queued status in case a partial release
+      // needed rollup refresh, and log transparently at DEBUG level.
+      if (this.priorityDownloadQueueSet.has(id)) {
+        const refreshed = markCatalogItemsQueuedDetailed([id], runId);
+        if (refreshed.queuedIds.length > 0) touchedCatalogStatus = true;
+        alreadyPriorityIds.push(id);
+        continue;
+      }
+
+      // Already waiting further back in the normal download queue: promote to priority front!
+      if (this.pendingDownloadQueueSet.has(id)) {
+        const refreshed = markCatalogItemsQueuedDetailed([id], runId);
+        if (refreshed.queuedIds.length > 0) touchedCatalogStatus = true;
+        this.pendingDownloadQueueIds = this.pendingDownloadQueueIds.filter((qId) => qId !== id);
+        this.priorityDownloadQueueIds.push(id);
+        this.priorityDownloadQueueSet.add(id);
+        this.ruleFilteredDownloadIds.delete(id);
+        promotedIds.push(id);
+        continue;
+      }
+
+      itemLevelIdsToQueue.push(id);
     }
 
-    if (itemLevelIds.length > 0) {
-      const marked = markCatalogItemsQueuedDetailed(itemLevelIds, runId, {
-        activeOrPendingIds,
+    if (itemLevelIdsToQueue.length > 0) {
+      const marked = markCatalogItemsQueuedDetailed(itemLevelIdsToQueue, runId, {
+        activeOrPendingIds: this.inFlightDownloadIds,
       });
+      if (marked.alreadyDownloadedIds.length > 0) {
+        alreadyDownloadedIds.push(...marked.alreadyDownloadedIds);
+      }
       for (const id of marked.queuedIds) {
+        touchedCatalogStatus = true;
         if (!this.pendingDownloadQueueSet.has(id) && !this.inFlightDownloadIds.has(id)) {
           this.pendingDownloadQueueSet.add(id);
-          this.pendingDownloadQueueIds.push(id);
+          this.priorityDownloadQueueIds.push(id);
+          this.priorityDownloadQueueSet.add(id);
           this.ruleFilteredDownloadIds.delete(id);
           newlyAddedIds.push(id);
         }
@@ -4684,25 +4883,54 @@ export class ScraperOrchestrator extends EventEmitter {
     }
 
     if (newlyAddedIds.length > 0) {
+      this.activeDownloadQueueTotal += newlyAddedIds.length;
       if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
         this.setRunProgress(
           this.activeRunProgress.processed,
-          this.activeRunProgress.total + newlyAddedIds.length,
+          this.activeDownloadQueueTotal,
           'queue',
           null,
         );
       }
+      this.notifyDownloadQueueWake();
       this.log(
         'info',
-        `Queued ${label} (${newlyAddedIds.length} release${newlyAddedIds.length === 1 ? '' : 's'}) into active download queue (Run #${runId})`,
-        null,
+        `Queued ${label} (${newlyAddedIds.length} release${newlyAddedIds.length === 1 ? '' : 's'}) at front of active download queue (Run #${runId}) as next transfer`,
+        `ids=[${newlyAddedIds.join(', ')}], priorityQueueDepth=${this.priorityDownloadQueueIds.length}, regularQueueDepth=${this.pendingDownloadQueueIds.length}`,
         runId,
       );
+    }
+
+    if (promotedIds.length > 0) {
+      this.notifyDownloadQueueWake();
+      this.log(
+        'info',
+        `Promoted ${label} (${promotedIds.length} release${promotedIds.length === 1 ? '' : 's'}) to front of active download queue (Run #${runId}) as next transfer`,
+        `ids=[${promotedIds.join(', ')}], priorityQueueDepth=${this.priorityDownloadQueueIds.length}`,
+        runId,
+      );
+    }
+
+    if (
+      alreadyPriorityIds.length > 0 ||
+      inFlightSkippedIds.length > 0 ||
+      alreadyDownloadedIds.length > 0 ||
+      (newlyAddedIds.length === 0 && promotedIds.length === 0)
+    ) {
+      this.log(
+        'debug',
+        `[Retry] Processed ${label} for active download queue Run #${runId}`,
+        `added=${newlyAddedIds.length}, promoted=${promotedIds.length}, alreadyPriority=[${alreadyPriorityIds.join(', ')}], inFlight=[${inFlightSkippedIds.join(', ')}], alreadyDownloaded=[${alreadyDownloadedIds.join(', ')}], priorityQueueDepth=${this.priorityDownloadQueueIds.length}, regularQueueDepth=${this.pendingDownloadQueueIds.length}`,
+        runId,
+      );
+    }
+
+    if (newlyAddedIds.length > 0 || promotedIds.length > 0 || touchedCatalogStatus) {
       this.emitCatalogUpdated('items_queued');
       this.emitStatus();
     }
 
-    return { addedCount: newlyAddedIds.length };
+    return { addedCount: newlyAddedIds.length, promotedCount: promotedIds.length };
   }
 
   private appendEntriesToActiveRetryRun(
@@ -4722,10 +4950,26 @@ export class ScraperOrchestrator extends EventEmitter {
         ? 'retry run'
         : `${this.activeRun.triggerType} sync run`;
     let addedCount = 0;
+    const skippedAlreadyQueuedIds: number[] = [];
+    const skippedInFlightIds: number[] = [];
+    let touchedCatalogStatus = false;
 
     for (const entry of entries) {
       const key = `${entry.itemId}:${entry.fileId ?? 'all'}`;
-      if (this.pendingRetryQueueKeySet.has(key) || this.inFlightRetryItemIds.has(entry.itemId)) {
+      if (this.inFlightRetryItemIds.has(entry.itemId)) {
+        skippedInFlightIds.push(entry.itemId);
+        continue;
+      }
+      if (this.pendingRetryQueueKeySet.has(key)) {
+        // Still ensure DB queued status is synced in case a partial release needed rollup refresh
+        if (entry.fileId !== undefined) {
+          markReleaseFileQueuedForRetry(entry.itemId, entry.fileId, runId);
+          touchedCatalogStatus = true;
+        } else {
+          const refreshed = markCatalogItemsQueuedDetailed([entry.itemId], runId);
+          if (refreshed.queuedIds.length > 0) touchedCatalogStatus = true;
+        }
+        skippedAlreadyQueuedIds.push(entry.itemId);
         continue;
       }
       if (entry.fileId !== undefined) {
@@ -4733,6 +4977,7 @@ export class ScraperOrchestrator extends EventEmitter {
       } else {
         markCatalogItemsQueuedDetailed([entry.itemId], runId);
       }
+      touchedCatalogStatus = true;
       this.pendingRetryQueueKeySet.add(key);
       this.pendingRetryQueueEntries.push({ itemId: entry.itemId, fileId: entry.fileId });
       addedCount += 1;
@@ -4754,9 +4999,25 @@ export class ScraperOrchestrator extends EventEmitter {
       this.log(
         'info',
         `Queued ${label} (${addedCount} release${addedCount === 1 ? '' : 's'}) into active ${runKindLabel} #${runId}`,
-        null,
+        `pendingRetryDepth=${this.pendingRetryQueueEntries.length}`,
         runId,
       );
+    }
+
+    if (
+      skippedAlreadyQueuedIds.length > 0 ||
+      skippedInFlightIds.length > 0 ||
+      addedCount === 0
+    ) {
+      this.log(
+        'debug',
+        `[Retry] Processed ${label} for active ${runKindLabel} #${runId}`,
+        `added=${addedCount}, alreadyQueued=[${skippedAlreadyQueuedIds.join(', ')}], inFlight=[${skippedInFlightIds.join(', ')}], pendingRetryDepth=${this.pendingRetryQueueEntries.length}`,
+        runId,
+      );
+    }
+
+    if (addedCount > 0 || touchedCatalogStatus) {
       this.emitCatalogUpdated('items_queued');
       this.emitStatus();
     }

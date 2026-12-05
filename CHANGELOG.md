@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.51.7] - 2026-12-05
+
+- Fixed retrying **partial** or **failed** releases during an active Download Queue leaving items stuck in the Failed Queue drawer (`Missing local archive`) with no log output:
+  - **Queued Rollup & Missing-Archive Re-Queueing (`db.ts`)**: Updated `recomputeReleaseRollup` so releases with any queued child file immediately transition their parent status to `queued` (instead of rolling back to `partial`), and updated `markCatalogItemsQueuedDetailed` to re-queue child files whose recorded local archive is missing on disk.
+  - **Front-of-Queue Priority Retries & Transparent Logging (`orchestrator.ts`)**: Replaced the static download batch snapshot with a dynamic priority-first queue worker pool (`runDynamicQueueWithConcurrency`) so retried items jump straight to the front of the running Download Queue as the next transfers, promote already-pending items to priority front, and always emit clear `INFO`/`DEBUG` logs explaining queued, promoted, in-flight, or already-queued outcomes.
+
 ## [1.51.6] - 2026-12-04
 
 - Fixed parallel downloads appearing silently stuck on **Connecting…** with empty DEBUG logs when a mirror host is temporarily capped to a single active stream after a rate-limit/503 response:
