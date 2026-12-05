@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.51.6] - 2026-12-04
+
+- Fixed parallel downloads appearing silently stuck on **Connecting…** with empty DEBUG logs when a mirror host is temporarily capped to a single active stream after a rate-limit/503 response:
+  - **Mirror Slot & Pre-Connect Status Visibility (`rgtClient.ts`, `orchestrator.ts`, `OverviewPanel.tsx`)**: Added live transfer status labels (`Waiting for mirror slot…`, `Cooldown (Xs)…`, `Connecting (Xs)…`, `Retrying…`) with hover tooltips naming the mirror host and active transfer holding the single-stream slot instead of displaying `Connecting…` while queued behind another download.
+  - **Complete Download Connection DEBUG Logs (`rgtClient.ts`)**: Added `DEBUG` logs for single-stream host caps, mirror-slot wait start/60s heartbeats/slot acquisition, rate-limit cooldown waits, slow response-header 15s heartbeats, binary download redirects, HTTP response header connection, and retry backoff sleeps.
+
 ## [1.51.5] - 2026-12-04
 
 - Fixed **Sync Rule Readiness** pending counts (`n pending` / `Queue Pending (n)`) not dropping when rule-matched pending releases are added to the download queue:

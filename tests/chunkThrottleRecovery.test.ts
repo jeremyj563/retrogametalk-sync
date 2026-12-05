@@ -412,3 +412,179 @@ test('downloadFileAtomic wave throttle exhaustion caps at N/N without off-by-one
     'must never emit off-by-one Wave throttle 3/2 log',
   );
 });
+
+test('single-stream mirror slot serialization emits Waiting for mirror slot status and DEBUG logs instead of silently hanging on Connecting', async () => {
+  const payloadA = makePatternBuffer(512 * 1024);
+  const payloadB = makePatternBuffer(256 * 1024);
+  const limiter = new AdaptiveRateLimiter({
+    baseDelayMs: 20,
+    minDelayMs: 10,
+    maxDelayMs: 100,
+    backoffMultiplier: 1.5,
+  });
+  const client = new RetroGameTalkClient(limiter);
+  const config = makeConfig({
+    minDelayMs: 10,
+    baseDelayMs: 20,
+    maxDelayMs: 100,
+    downloadChunkConcurrency: 2,
+    downloadChunkMinSizeMb: 4,
+    maxConcurrency: 2,
+  });
+
+  // Simulate mirror host previously capped to 1 active stream after a 503 throttle
+  (client as unknown as {
+    recordHostChunkCap: (u: string, max: number) => void;
+  }).recordHostChunkCap('https://saturn.retrogametalk.com/download.php?file=seed.7z', 1);
+
+  let firstStartedResolve!: () => void;
+  const firstStarted = new Promise<void>((res) => {
+    firstStartedResolve = res;
+  });
+  let firstCompleted = false;
+  let secondRequestedBeforeFirstCompleted = false;
+
+  (client as unknown as { httpClient: { fetch: (...args: unknown[]) => Promise<unknown> } }).httpClient = {
+    fetch: async (url: unknown, init: unknown) => {
+      const urlStr = String(url);
+      const opts = (init ?? {}) as { signal?: AbortSignal };
+      if (urlStr.includes('Lunar')) {
+        firstStartedResolve();
+        return makeMockResponse(
+          200,
+          {
+            'content-type': 'application/octet-stream',
+            'content-length': String(payloadA.length),
+          },
+          makeChunkedStream(payloadA, {
+            chunkSize: 128 * 1024,
+            delayMs: 35,
+            signal: opts.signal,
+            onComplete: () => {
+              firstCompleted = true;
+            },
+          }),
+        );
+      }
+
+      if (!firstCompleted) {
+        secondRequestedBeforeFirstCompleted = true;
+      }
+      return makeMockResponse(
+        200,
+        {
+          'content-type': 'application/octet-stream',
+          'content-length': String(payloadB.length),
+        },
+        makeChunkedStream(payloadB, {
+          chunkSize: 128 * 1024,
+          delayMs: 0,
+          signal: opts.signal,
+        }),
+      );
+    },
+  };
+
+  const releaseA: DiscoveredRelease = {
+    remoteUrl: 'https://retrogametalk.com/repository/sega_saturn_isos/lunar/',
+    systemName: 'sega_saturn_isos',
+    releaseType: 'English Translation',
+    title: 'Lunar: Silver Star Story Complete (MPEG Edition)',
+    publishedAt: null,
+    filename: 'Lunar - Silver Star Story Complete (v0.75).7z',
+    remotePath: 'sega_saturn_isos/lunar/Lunar - Silver Star Story Complete (v0.75).7z',
+    downloadUrl: 'https://saturn.retrogametalk.com/download.php?file=Lunar.7z',
+    pageUrl: 'https://retrogametalk.com/repository/sega_saturn_isos/lunar/',
+  };
+
+  const releaseB: DiscoveredRelease = {
+    remoteUrl: 'https://retrogametalk.com/repository/sega_saturn_isos/langrisser/',
+    systemName: 'sega_saturn_isos',
+    releaseType: 'English Translation',
+    title: 'Langrisser: Dramatic Edition',
+    publishedAt: null,
+    filename: 'Langrisser - Dramatic Edition (Japan) (2M).7z',
+    remotePath: 'sega_saturn_isos/langrisser/Langrisser - Dramatic Edition (Japan) (2M).7z',
+    downloadUrl: 'https://saturn.retrogametalk.com/download.php?file=Langrisser.7z',
+    pageUrl: 'https://retrogametalk.com/repository/sega_saturn_isos/langrisser/',
+  };
+
+  const logsB: Array<{ level: string; message: string; details?: string | null }> = [];
+  const progressB: Array<{
+    bytesReceived: number;
+    totalBytes: number | null;
+    statusLabel?: string | null;
+    statusDetail?: string | null;
+  }> = [];
+
+  const controller = new AbortController();
+  const promiseA = client.downloadFileAtomic(
+    releaseA,
+    config,
+    controller.signal,
+    () => undefined,
+  );
+
+  // Wait until Worker A has acquired the host slot and started streaming
+  await firstStarted;
+
+  const promiseB = client.downloadFileAtomic(
+    releaseB,
+    config,
+    controller.signal,
+    (p) => {
+      progressB.push({
+        bytesReceived: p.bytesReceived,
+        totalBytes: p.totalBytes,
+        statusLabel: p.statusLabel,
+        statusDetail: p.statusDetail,
+      });
+    },
+    (level, message, details) => {
+      logsB.push({ level, message, details });
+    },
+  );
+
+  const [resA, resB] = await Promise.all([promiseA, promiseB]);
+  assert.equal(resA.outcome, 'downloaded');
+  assert.equal(resB.outcome, 'downloaded');
+  assert.equal(
+    secondRequestedBeforeFirstCompleted,
+    false,
+    'Worker B must wait for single-stream mirror slot until Worker A finishes',
+  );
+
+  // Worker B must have reported a clear Waiting for mirror slot status naming Worker A
+  const waitProgress = progressB.find((p) => p.statusLabel === 'Waiting for mirror slot…');
+  assert.ok(waitProgress, `expected Waiting for mirror slot status update, got ${JSON.stringify(progressB)}`);
+  assert.match(waitProgress.statusDetail ?? '', /saturn\.retrogametalk\.com/);
+  assert.match(waitProgress.statusDetail ?? '', /Lunar - Silver Star Story Complete \(v0\.75\)\.7z/);
+
+  // Once headers arrive, statusLabel clears to null alongside totalBytes
+  const connectedProgress = progressB.find((p) => p.totalBytes === payloadB.length && p.statusLabel === null);
+  assert.ok(connectedProgress, 'expected statusLabel to clear to null once HTTP 200 headers arrive');
+
+  // DEBUG logs must document wait start, slot acquisition, and HTTP connection
+  const debugLogs = logsB.filter((l) => l.level === 'debug');
+  assert.ok(
+    debugLogs.some(
+      (l) =>
+        l.message.includes('Waiting for single-stream mirror slot on saturn.retrogametalk.com') &&
+        (l.details ?? '').includes('Lunar - Silver Star Story Complete (v0.75).7z'),
+    ),
+    `expected waiting-for-slot DEBUG log, got ${JSON.stringify(debugLogs)}`,
+  );
+  assert.ok(
+    debugLogs.some((l) =>
+      l.message.includes('Acquired single-stream mirror slot on saturn.retrogametalk.com'),
+    ),
+    `expected slot-acquired DEBUG log, got ${JSON.stringify(debugLogs)}`,
+  );
+  assert.ok(
+    debugLogs.some((l) =>
+      l.message.includes('Connected HTTP 200 from saturn.retrogametalk.com'),
+    ),
+    `expected Connected HTTP 200 DEBUG log, got ${JSON.stringify(debugLogs)}`,
+  );
+});
+

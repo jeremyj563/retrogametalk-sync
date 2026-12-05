@@ -525,6 +525,8 @@ export interface ActiveTransferState {
   activeChunks?: number | null;
   activeWorkers?: number | null;
   resumed?: boolean;
+  statusLabel?: string | null;
+  statusDetail?: string | null;
   parallelTransfers?: ActiveTransferState[];
 }
 

@@ -2640,6 +2640,8 @@ export class ScraperOrchestrator extends EventEmitter {
       bytesPerSec: number;
       activeChunks?: number;
       resumed?: boolean;
+      statusLabel?: string | null;
+      statusDetail?: string | null;
     },
   ): void {
     const existing = this.activeTransfers.get(workerKey);
@@ -2652,6 +2654,16 @@ export class ScraperOrchestrator extends EventEmitter {
     }
     if (progress.resumed !== undefined) {
       existing.resumed = progress.resumed;
+    }
+    if (progress.statusLabel !== undefined) {
+      existing.statusLabel = progress.statusLabel;
+    } else if (progress.bytesReceived > 0 || progress.totalBytes !== null) {
+      existing.statusLabel = null;
+    }
+    if (progress.statusDetail !== undefined) {
+      existing.statusDetail = progress.statusDetail;
+    } else if (progress.bytesReceived > 0 || progress.totalBytes !== null) {
+      existing.statusDetail = null;
     }
     this.syncActiveTransferSnapshot(true);
   }

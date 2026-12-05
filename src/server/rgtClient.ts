@@ -557,6 +557,8 @@ export interface DownloadProgress {
   bytesPerSec: number;
   activeChunks?: number;
   resumed?: boolean;
+  statusLabel?: string | null;
+  statusDetail?: string | null;
 }
 
 class RangeThrottleError extends Error {
@@ -913,6 +915,8 @@ export class RetroGameTalkClient {
   private wpTypesCacheBaseUrl: string | null = null;
   private hostChunkCaps = new Map<string, { maxChunks: number; updatedAt: number }>();
   private hostStreamQueues = new Map<string, Promise<void>>();
+  private hostStreamHolders = new Map<string, { token: symbol; filename: string; acquiredAt: number }>();
+  private hostStreamWaiterCounts = new Map<string, number>();
   private authStatus: AuthSessionStatus = {
     configured: false,
     authenticated: false,
@@ -975,13 +979,33 @@ export class RetroGameTalkClient {
     return Math.max(1, Math.min(configured, entry.maxChunks));
   }
 
-  private recordHostChunkCap(urlStr: string, maxChunks: number): void {
+  private recordHostChunkCap(urlStr: string, maxChunks: number, log?: LoggerFn): void {
     const host = safeHostname(urlStr);
     const clamped = Math.max(1, Math.min(4, Math.round(maxChunks)));
     const existing = this.hostChunkCaps.get(host);
-    if (!existing || Date.now() - existing.updatedAt > 60 * 60_000 || clamped < existing.maxChunks) {
+    const isNewOrTighter = !existing || Date.now() - existing.updatedAt > 60 * 60_000 || clamped < existing.maxChunks;
+    if (isNewOrTighter) {
       this.hostChunkCaps.set(host, { maxChunks: clamped, updatedAt: Date.now() });
+      if (clamped <= 1) {
+        log?.(
+          'debug',
+          `[Download] Mirror host ${host} capped to 1 active stream for 60m after throttle`,
+          `concurrent workers targeting ${host} will queue behind the active stream to avoid HTTP 503/429 rejections`,
+        );
+      }
     }
+  }
+
+  private getHostChunkCapRemainingMs(urlStr: string): number {
+    const host = safeHostname(urlStr);
+    const entry = this.hostChunkCaps.get(host);
+    if (!entry) return 0;
+    const remaining = 60 * 60_000 - (Date.now() - entry.updatedAt);
+    if (remaining <= 0) {
+      this.hostChunkCaps.delete(host);
+      return 0;
+    }
+    return remaining;
   }
 
   private isHostSingleStreamLimited(urlStr: string): boolean {
@@ -995,9 +1019,29 @@ export class RetroGameTalkClient {
     return entry.maxChunks <= 1;
   }
 
-  private async acquireHostStreamSlot(urlStr: string, signal: AbortSignal): Promise<() => void> {
+  private async acquireHostStreamSlot(
+    urlStr: string,
+    signal: AbortSignal,
+    opts?: {
+      filename?: string;
+      log?: LoggerFn;
+      heartbeatMs?: number;
+      onWaitStart?: (info: {
+        host: string;
+        holderFilename: string | null;
+        holderElapsedSec: number | null;
+        queuePosition: number;
+        capRemainingMin: number;
+      }) => void;
+      onAcquired?: (info: { host: string; waitedMs: number }) => void;
+    },
+  ): Promise<() => void> {
     const host = safeHostname(urlStr);
-    const prev = this.hostStreamQueues.get(host) ?? Promise.resolve();
+    const filename = opts?.filename || 'transfer';
+    const token = Symbol(filename);
+    const existingTail = this.hostStreamQueues.get(host);
+    const contended = Boolean(existingTail);
+    const prev = existingTail ?? Promise.resolve();
     let release!: () => void;
     const current = new Promise<void>((res) => {
       release = res;
@@ -1005,9 +1049,66 @@ export class RetroGameTalkClient {
     const tail = prev.then(() => current, () => current);
     this.hostStreamQueues.set(host, tail);
 
+    const waitStartedAt = Date.now();
+    let heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    let countedAsWaiter = false;
+
+    if (contended) {
+      const nextWaiters = (this.hostStreamWaiterCounts.get(host) ?? 0) + 1;
+      this.hostStreamWaiterCounts.set(host, nextWaiters);
+      countedAsWaiter = true;
+
+      const holder = this.hostStreamHolders.get(host) ?? null;
+      const holderElapsedSec = holder ? Math.max(0, Math.round((Date.now() - holder.acquiredAt) / 1000)) : null;
+      const capRemainingMin = Math.max(1, Math.ceil(this.getHostChunkCapRemainingMs(urlStr) / 60_000));
+      opts?.log?.(
+        'debug',
+        `[Download] Waiting for single-stream mirror slot on ${host} for "${filename}"`,
+        `${holder ? `held by "${holder.filename}" (${holderElapsedSec}s elapsed)` : 'another transfer is currently active on this host'}, queuePos=${nextWaiters}, mirrorCapRemaining=${capRemainingMin}m`,
+      );
+      opts?.onWaitStart?.({
+        host,
+        holderFilename: holder?.filename ?? null,
+        holderElapsedSec,
+        queuePosition: nextWaiters,
+        capRemainingMin,
+      });
+
+      const heartbeatMs = Math.max(100, opts?.heartbeatMs ?? 60_000);
+      heartbeatTimer = setInterval(() => {
+        if (signal.aborted) return;
+        const waitedSec = Math.max(1, Math.round((Date.now() - waitStartedAt) / 1000));
+        const activeHolder = this.hostStreamHolders.get(host) ?? null;
+        const activeHolderSec = activeHolder
+          ? Math.max(0, Math.round((Date.now() - activeHolder.acquiredAt) / 1000))
+          : null;
+        opts?.log?.(
+          'debug',
+          `[Download] Still waiting for single-stream mirror slot on ${host} for "${filename}" (${waitedSec}s elapsed)`,
+          activeHolder
+            ? `currently held by "${activeHolder.filename}" (${activeHolderSec}s elapsed)`
+            : 'waiting for active mirror stream to finish',
+        );
+      }, heartbeatMs);
+      heartbeatTimer.unref?.();
+    }
+
+    const decrementWaiter = () => {
+      if (!countedAsWaiter) return;
+      countedAsWaiter = false;
+      const remaining = (this.hostStreamWaiterCounts.get(host) ?? 1) - 1;
+      if (remaining <= 0) {
+        this.hostStreamWaiterCounts.delete(host);
+      } else {
+        this.hostStreamWaiterCounts.set(host, remaining);
+      }
+    };
+
     try {
       await waitPromiseWithAbort(prev, signal);
     } catch (err) {
+      if (heartbeatTimer) clearInterval(heartbeatTimer);
+      decrementWaiter();
       release();
       if (this.hostStreamQueues.get(host) === tail) {
         this.hostStreamQueues.delete(host);
@@ -1015,10 +1116,27 @@ export class RetroGameTalkClient {
       throw err;
     }
 
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
+    decrementWaiter();
+    this.hostStreamHolders.set(host, { token, filename, acquiredAt: Date.now() });
+
+    const waitedMs = Date.now() - waitStartedAt;
+    if (contended) {
+      opts?.log?.(
+        'debug',
+        `[Download] Acquired single-stream mirror slot on ${host} for "${filename}" after ${(waitedMs / 1000).toFixed(1)}s`,
+      );
+      opts?.onAcquired?.({ host, waitedMs });
+    }
+
     let released = false;
     return () => {
       if (released) return;
       released = true;
+      const activeHolder = this.hostStreamHolders.get(host);
+      if (activeHolder && activeHolder.token === token) {
+        this.hostStreamHolders.delete(host);
+      }
       release();
       if (this.hostStreamQueues.get(host) === tail) {
         this.hostStreamQueues.delete(host);
@@ -1184,6 +1302,8 @@ export class RetroGameTalkClient {
     },
     headerTimeoutMs: number,
     signal?: AbortSignal,
+    onSlowHeaders?: (elapsedMs: number, timeoutMs: number) => void,
+    slowHeadersIntervalMs = 15_000,
   ): Promise<ImpitResponse> {
     if (signal?.aborted) {
       throw new DOMException('Aborted', 'AbortError');
@@ -1194,6 +1314,7 @@ export class RetroGameTalkClient {
     let timedOutHeaders = false;
     let fallbackController: AbortController | null = null;
     let onParentAbort: (() => void) | null = null;
+    const startedAt = Date.now();
 
     let effectiveSignal: AbortSignal;
     if (signal && typeof AbortSignal.any === 'function') {
@@ -1207,6 +1328,15 @@ export class RetroGameTalkClient {
     } else {
       effectiveSignal = headerController.signal;
     }
+
+    const slowInterval =
+      onSlowHeaders && slowHeadersIntervalMs > 0
+        ? setInterval(() => {
+            if (timedOutHeaders || signal?.aborted) return;
+            onSlowHeaders(Date.now() - startedAt, effectiveHeaderTimeoutMs);
+          }, slowHeadersIntervalMs)
+        : null;
+    slowInterval?.unref?.();
 
     const headerTimer = setTimeout(() => {
       timedOutHeaders = true;
@@ -1224,9 +1354,11 @@ export class RetroGameTalkClient {
         signal: effectiveSignal,
       });
       clearTimeout(headerTimer);
+      if (slowInterval) clearInterval(slowInterval);
       return res;
     } catch (err) {
       clearTimeout(headerTimer);
+      if (slowInterval) clearInterval(slowInterval);
       if (signal && onParentAbort) {
         signal.removeEventListener('abort', onParentAbort);
       }
@@ -1375,13 +1507,39 @@ export class RetroGameTalkClient {
     timeoutMsOverride?: number,
     escalateGlobalThrottle = true,
     headersOnlyTimeout = false,
+    onWaitStatus?: (statusLabel: string, statusDetail: string) => void,
   ): Promise<{ response: ImpitResponse; finalUrl: string; latencyMs: number }> {
     let currentUrl = url;
     let attempt = 0;
 
     while (true) {
       const activeConfig = this.resolveLiveRuntimeConfig(config);
+      const currentHost = safeHostname(currentUrl);
+      const pendingCooldownMs = this.rateLimiter.getCooldownRemainingMs();
+      if (pendingCooldownMs >= 1000) {
+        const secs = Math.ceil(pendingCooldownMs / 1000);
+        log?.(
+          'debug',
+          `[HTTP] Waiting ${secs}s for active rate-limit cooldown before ${(init.method || 'GET').toUpperCase()} ${currentHost}`,
+          currentUrl,
+        );
+        onWaitStatus?.(
+          `Cooldown (${secs}s)…`,
+          `Waiting ${secs}s for global rate-limit cooldown before connecting to ${currentHost}`,
+        );
+      }
+      const gateStartedAt = Date.now();
       await this.rateLimiter.acquire(signal);
+      const gateWaitMs = Date.now() - gateStartedAt;
+      if (gateWaitMs >= 1500) {
+        log?.(
+          'debug',
+          `[HTTP] Rate-limiter gate cleared after ${(gateWaitMs / 1000).toFixed(1)}s for ${(init.method || 'GET').toUpperCase()} ${currentHost}`,
+        );
+      }
+      if (headersOnlyTimeout) {
+        onWaitStatus?.('Connecting…', `Requesting response headers from ${currentHost}…`);
+      }
 
       const started = performance.now();
       let cookieHeader = await this.jar.getCookieString(currentUrl);
@@ -1429,6 +1587,19 @@ export class RetroGameTalkClient {
             },
             effectiveTimeoutMs,
             signal,
+            (elapsedMs, timeoutMs) => {
+              const elapsedSec = Math.round(elapsedMs / 1000);
+              const timeoutSec = Math.round(timeoutMs / 1000);
+              log?.(
+                'debug',
+                `[Download] Still waiting for response headers from ${currentHost} (${elapsedSec}s / ${timeoutSec}s timeout)`,
+                currentUrl,
+              );
+              onWaitStatus?.(
+                `Connecting (${elapsedSec}s)…`,
+                `Waiting for HTTP response headers from ${currentHost} (${elapsedSec}s elapsed; header timeout ${timeoutSec}s)`,
+              );
+            },
           );
         } else {
           res = await this.httpClient.fetch(currentUrl, {
@@ -1542,6 +1713,13 @@ export class RetroGameTalkClient {
           throw new Error(`Too many redirects while fetching ${url}`);
         }
         logServer('HTTP', 'debug', `Redirect HTTP ${res.status} -> ${nextUrl}`, `from=${currentUrl}`);
+        if (headersOnlyTimeout) {
+          log?.(
+            'debug',
+            `[Download] Redirect HTTP ${res.status} ${safeHostname(currentUrl)} -> ${safeHostname(nextUrl)} (${Math.round(latency)}ms)`,
+            nextUrl,
+          );
+        }
         currentUrl = nextUrl;
         maxRedirects -= 1;
         if (res.status === 301 || res.status === 302 || res.status === 303) {
@@ -1573,6 +1751,13 @@ export class RetroGameTalkClient {
         `${(init.method || 'GET').toUpperCase()} ${currentUrl} -> HTTP ${res.status} (${Math.round(latency)}ms)`,
         storedCookies > 0 ? `storedCookies=${storedCookies}` : null,
       );
+      if (headersOnlyTimeout) {
+        log?.(
+          'debug',
+          `[Download] Connected HTTP ${res.status} from ${safeHostname(currentUrl)} in ${Math.round(latency)}ms`,
+          `contentRange=${res.headers.get('content-range') || 'none'}, contentLength=${res.headers.get('content-length') || 'unknown'}, contentType=${res.headers.get('content-type') || 'unset'}`,
+        );
+      }
       this.rateLimiter.recordSuccess(latency);
       return { response: res, finalUrl: currentUrl, latencyMs: latency };
     }
@@ -3601,8 +3786,33 @@ export class RetroGameTalkClient {
 
       let partPath: string | null = null;
       let keepPartialOnError = false;
+      const emitPreTransferStatus = (statusLabel: string, statusDetail: string) => {
+        onProgress({
+          bytesReceived: 0,
+          totalBytes: null,
+          bytesPerSec: 0,
+          activeChunks: effectiveChunks,
+          resumed: false,
+          statusLabel,
+          statusDetail,
+        });
+      };
       const releaseHostSlot = this.isHostSingleStreamLimited(activeDownloadUrl)
-        ? await this.acquireHostStreamSlot(activeDownloadUrl, signal)
+        ? await this.acquireHostStreamSlot(activeDownloadUrl, signal, {
+            filename: release.filename,
+            log,
+            onWaitStart: ({ host, holderFilename, capRemainingMin }) => {
+              emitPreTransferStatus(
+                'Waiting for mirror slot…',
+                holderFilename
+                  ? `Mirror ${host} is capped to 1 active stream after a rate-limit response (${capRemainingMin}m left) — waiting for "${holderFilename}" to finish`
+                  : `Mirror ${host} is capped to 1 active stream after a rate-limit response (${capRemainingMin}m left) — waiting for the active stream to finish`,
+              );
+            },
+            onAcquired: ({ host }) => {
+              emitPreTransferStatus('Connecting…', `Acquired mirror slot on ${host}; opening HTTP connection…`);
+            },
+          })
         : null;
 
       try {
@@ -3672,6 +3882,7 @@ export class RetroGameTalkClient {
           headerTimeoutMs,
           effectiveChunks <= 1,
           true,
+          emitPreTransferStatus,
         );
 
         // Stale resume range (e.g. remote file shrunk): discard .part and restart cleanly
@@ -3759,8 +3970,8 @@ export class RetroGameTalkClient {
             if (wasMultiChunkProbe) {
               mirrorBurstTriggeredInTransfer = true;
             }
-            this.recordHostChunkCap(finalUrl, 1);
-            this.recordHostChunkCap(activeDownloadUrl, 1);
+            this.recordHostChunkCap(finalUrl, 1, log);
+            this.recordHostChunkCap(activeDownloadUrl, 1, log);
             if (fs.existsSync(expectedPartPath)) {
               partPath = expectedPartPath;
               keepPartialOnError = true;
@@ -4236,8 +4447,8 @@ export class RetroGameTalkClient {
                         siblingThrottlePreservedPrimary = true;
                         effectiveChunks = 1;
                         mirrorBurstTriggeredInTransfer = true;
-                        this.recordHostChunkCap(finalUrl, 1);
-                        this.recordHostChunkCap(activeDownloadUrl, 1);
+                        this.recordHostChunkCap(finalUrl, 1, log);
+                        this.recordHostChunkCap(activeDownloadUrl, 1, log);
                         siblingController.abort(err);
                       } else {
                         waveController.abort(err);
@@ -4278,8 +4489,8 @@ export class RetroGameTalkClient {
                 const throttleErr = waveThrottleError as RangeThrottleError;
                 const steppedDownFromMultiChunk = waveConfiguredChunks > 1 || activeWorkersCount > 1;
                 effectiveChunks = 1;
-                this.recordHostChunkCap(finalUrl, 1);
-                this.recordHostChunkCap(activeDownloadUrl, 1);
+                this.recordHostChunkCap(finalUrl, 1, log);
+                this.recordHostChunkCap(activeDownloadUrl, 1, log);
                 if (steppedDownFromMultiChunk || throttleErr.isLocalMirrorLimit) {
                   mirrorBurstTriggeredInTransfer = true;
                 }
@@ -4414,6 +4625,15 @@ export class RetroGameTalkClient {
 
         let bytesReceived = 0;
         let lastEmitAt = 0;
+        onProgress({
+          bytesReceived: 0,
+          totalBytes,
+          bytesPerSec: 0,
+          activeChunks: 1,
+          resumed: false,
+          statusLabel: null,
+          statusDetail: null,
+        });
         log?.(
           'debug',
           `[Download] Writing single stream to disk "${activePartPath}"`,
@@ -4534,12 +4754,39 @@ export class RetroGameTalkClient {
         );
         if (err instanceof RangeThrottleError) {
           if (err.isLocalMirrorLimit) {
+            const secs = Math.max(1, Math.ceil(err.cooldownMs / 1000));
+            log?.(
+              'debug',
+              `[Download] Waiting ${secs}s for local mirror settle on ${err.hostname} before retry ${streamAttempt + 1}/${maxStreamAttempts} of "${release.filename}"`,
+            );
+            emitPreTransferStatus(
+              `Cooldown (${secs}s)…`,
+              `Mirror ${err.hostname} requested a brief settle after connection limit — retrying in ${secs}s`,
+            );
             await sleepWithAbort(err.cooldownMs, signal);
           } else {
+            const remMs = this.rateLimiter.getCooldownRemainingMs();
+            const secs = Math.max(1, Math.ceil(remMs / 1000));
+            log?.(
+              'debug',
+              `[Download] Waiting ${secs}s for global rate-limit cooldown before retry ${streamAttempt + 1}/${maxStreamAttempts} of "${release.filename}"`,
+            );
+            emitPreTransferStatus(
+              `Cooldown (${secs}s)…`,
+              `Waiting ${secs}s for upstream rate-limit cooldown before retrying "${release.filename}"`,
+            );
             await this.rateLimiter.waitForCooldown(signal);
           }
         } else {
           const retryWaitMs = Math.min(2000, Math.max(100, config.minDelayMs) * streamAttempt);
+          log?.(
+            'debug',
+            `[Download] Waiting ${retryWaitMs}ms before retry attempt ${streamAttempt + 1}/${maxStreamAttempts} for "${release.filename}"`,
+          );
+          emitPreTransferStatus(
+            'Retrying…',
+            `Retrying "${release.filename}" (attempt ${streamAttempt + 1}/${maxStreamAttempts}) after: ${errMsg}`,
+          );
           await sleepWithAbort(retryWaitMs, signal);
         }
       } finally {

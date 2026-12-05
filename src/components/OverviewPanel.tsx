@@ -949,6 +949,7 @@ export function OverviewPanel({
         ? Math.min(100, Math.round((bytesReceived / totalBytes) * 100))
         : null;
 
+    const statusEntry = parallelTransfers.find((e) => Boolean(e.statusLabel));
     return {
       workerCount: parallelTransfers.length,
       bytesReceived,
@@ -956,6 +957,8 @@ export function OverviewPanel({
       bytesPerSec,
       pct,
       totalChunks,
+      statusLabel: statusEntry?.statusLabel ?? null,
+      statusDetail: statusEntry?.statusDetail ?? null,
     };
   }, [parallelTransfers]);
 
@@ -1366,12 +1369,27 @@ export function OverviewPanel({
         </div>
 
         <div className="flex items-center gap-2 text-crt-muted tabular-nums whitespace-nowrap shrink-0">
-          <span>
+          <span
+            className={
+              !(combinedTransfer.bytesReceived > 0 || combinedTransfer.totalBytes) &&
+              combinedTransfer.statusLabel &&
+              combinedTransfer.statusLabel !== 'Connecting…'
+                ? 'text-crt-amber cursor-help'
+                : combinedTransfer.statusDetail
+                  ? 'cursor-help'
+                  : undefined
+            }
+            title={
+              !(combinedTransfer.bytesReceived > 0 || combinedTransfer.totalBytes)
+                ? combinedTransfer.statusDetail || undefined
+                : undefined
+            }
+          >
             {combinedTransfer.bytesReceived > 0 || combinedTransfer.totalBytes
               ? `${formatBytes(combinedTransfer.bytesReceived)}${
                   combinedTransfer.totalBytes ? ` / ${formatBytes(combinedTransfer.totalBytes)}` : ''
                 }`
-              : 'Connecting…'}
+              : combinedTransfer.statusLabel || 'Connecting…'}
           </span>
           {combinedTransfer.bytesPerSec > 0 && (
             <>
@@ -1928,12 +1946,27 @@ export function OverviewPanel({
                                         )}
                                       </div>
                                       <div className="flex items-center gap-2.5 text-crt-muted tabular-nums whitespace-nowrap shrink-0">
-                                        <span>
+                                        <span
+                                          className={
+                                            !(item.bytesReceived > 0 || item.totalBytes) &&
+                                            item.statusLabel &&
+                                            item.statusLabel !== 'Connecting…'
+                                              ? 'text-crt-amber cursor-help'
+                                              : !(item.bytesReceived > 0 || item.totalBytes) && item.statusDetail
+                                                ? 'cursor-help'
+                                                : undefined
+                                          }
+                                          title={
+                                            !(item.bytesReceived > 0 || item.totalBytes)
+                                              ? item.statusDetail || undefined
+                                              : undefined
+                                          }
+                                        >
                                           {item.bytesReceived > 0 || item.totalBytes
                                             ? `${formatBytes(item.bytesReceived)}${
                                                 item.totalBytes ? ` / ${formatBytes(item.totalBytes)}` : ''
                                               }`
-                                            : 'Connecting…'}
+                                            : item.statusLabel || 'Connecting…'}
                                         </span>
                                         {item.bytesPerSec > 0 && (
                                           <span className="hidden sm:inline">
