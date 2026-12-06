@@ -633,6 +633,9 @@ export interface ServiceStatusSnapshot {
     downloadDir: string;
     dataDir: string;
     writable: boolean;
+    availability?: import('./shared/storageGuardrails').StorageAvailability;
+    errorCode?: string | null;
+    errorMessage?: string | null;
     totalFilesOnDisk: number;
     totalBytesOnDisk: number;
     sqliteBytes: number;

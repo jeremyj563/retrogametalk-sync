@@ -55,6 +55,8 @@ smb:
     - noserverino
     - mfsymlinks
     - actimeo=30
+    - soft                # Return EHOSTDOWN/EIO cleanly instead of hanging indefinitely if NAS drops
+    - echo_interval=15    # Detect dead SMB server in ~30s instead of Linux default ~120s
   credentials:
     # Recommended: reference a pre-created Secret containing `username`, `password`, and optional `domain`:
     #   kubectl -n rgt-sync create secret generic rgt-smb-credentials \

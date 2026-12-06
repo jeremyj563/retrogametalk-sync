@@ -4,6 +4,13 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.55.0] - 2026-12-05
+
+- Added full **NAS / CIFS / SMB Outage Resilience** across health probes, download pipelines, UI telemetry, and Helm defaults so an unexpected NAS shutdown or LAN disconnect never crashes the pod or burns through queued downloads:
+  - **Non-Blocking, Timeout-Bounded Storage Health Probing (`storageHealth.ts`, `orchestrator.ts`, `server.ts`)**: Replaced synchronous `DOWNLOAD_DIR` writability/`statfsSync` checks with a deduplicated async `StorageHealthProber` capped at 3–3.5s (`STORAGE_PROBE_TIMEOUT`) so a stalled SMB share consumes at most one libuv threadpool slot and never freezes the UI or triggers `/healthz` liveness restarts. Updated `GET /readyz` to return structured `503` readiness states (`storageState`, `errorCode`) and added `POST /api/storage/probe` for manual re-checks.
+  - **Storage-Offline Guardrail & Automatic Queue Resume (`storageGuardrails.ts`, `rangeDownload.ts`, `rgtClient.ts`, `orchestrator.ts`)**: Classified local/mounted filesystem outage errors (`EHOSTDOWN`, `EHOSTUNREACH`, `ENETDOWN`, `ENETUNREACH`, `ESTALE`, `EIO`, `ENOTCONN`, `ENODEV`, `ETIMEDOUT`, `EROFS`) into `StorageUnavailableGuardrailError` (strictly scoped to disk syscalls, never HTTP errors). Active downloads cleanly pause without deleting `.part` files or marking queued items `failed`, monitor the volume every 10s, and automatically resume once writable while respecting explicit user Stop/Pause/Clear actions.
+  - **Volume Offline UI & Helm CIFS Outage Tuning (`OverviewPanel.tsx`, `ServiceTelemetrySidebar.tsx`, `SystemSettingsPanel.tsx`, `values.yaml`, `examples/smb-overrides.yaml`, `docs/deploy/kubernetes-helm.md`)**: Replaced misleading `Read-Only` labels with accurate `Volume Offline` + errno diagnostics, added an inline offline alert banner with a **Check Now** probe button and `Waiting for Storage Volume` queue recovery status, and added `soft` + `echo_interval=15` to default Helm `smb.mountOptions` (cutting dead-NAS detection from ~120s to ~30s).
+
 ## [1.54.2] - 2026-12-05
 
 - Trimmed the default bundled `csi-driver-smb` subchart footprint in the Helm chart (`values.yaml`, `examples/smb-overrides.yaml`, `docs/deploy/kubernetes-helm.md`, `.github/workflows/docker-publish.yml`):

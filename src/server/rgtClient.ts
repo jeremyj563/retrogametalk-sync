@@ -45,6 +45,10 @@ import {
   DiskSpaceGuardrailError,
   evaluateDiskSpaceGuardrail,
 } from '../shared/diskGuardrails.ts';
+import {
+  StorageUnavailableGuardrailError,
+  toStorageGuardrailError,
+} from '../shared/storageGuardrails.ts';
 import type {
   AuthSessionStatus,
   AuthTestResult,
@@ -3891,10 +3895,10 @@ export class RetroGameTalkClient {
     bytes: number;
     resolvedDownloadUrl?: string;
   }> {
-    // 1. Pre-request filename deduplication check at mirrored local path
+    // 1. Pre-request filename deduplication check at mirrored local path (non-blocking)
     const expectedLocalPath = path.resolve(config.downloadDir, release.remotePath);
-    if (fs.existsSync(expectedLocalPath)) {
-      const stat = fs.statSync(expectedLocalPath);
+    try {
+      const stat = await fs.promises.stat(expectedLocalPath);
       if (stat.size > 0) {
         log?.('debug', `[Download] Deduplicated existing archive before request: ${release.remotePath}`, `${stat.size} bytes at "${expectedLocalPath}"`);
         return {
@@ -3904,6 +3908,11 @@ export class RetroGameTalkClient {
           filename: path.basename(expectedLocalPath),
           bytes: stat.size,
         };
+      }
+    } catch (statErr) {
+      const storageErr = toStorageGuardrailError(statErr, config.downloadDir);
+      if (storageErr) {
+        throw storageErr;
       }
     }
 
@@ -4389,9 +4398,9 @@ export class RetroGameTalkClient {
           throw new Error(`Resolved download path escapes root: ${finalRemotePath}`);
         }
 
-        // 3. Filename-only deduplication after Content-Disposition resolution
-        if (fs.existsSync(finalLocalPath)) {
-          const stat = fs.statSync(finalLocalPath);
+        // 3. Filename-only deduplication after Content-Disposition resolution (non-blocking)
+        try {
+          const stat = await fs.promises.stat(finalLocalPath);
           if (stat.size > 0) {
             await response.body?.cancel().catch(() => undefined);
             await removePartialTransferFiles(`${finalLocalPath}.part`);
@@ -4405,14 +4414,25 @@ export class RetroGameTalkClient {
               resolvedDownloadUrl: activeDownloadUrl,
             };
           }
+        } catch (statErr) {
+          const storageErr = toStorageGuardrailError(statErr, config.downloadDir);
+          if (storageErr) {
+            await response.body?.cancel().catch(() => undefined);
+            throw storageErr;
+          }
         }
 
         // 4. Prepare .part path & inspect Range / resume capabilities
         const targetDir = path.dirname(finalLocalPath);
         try {
-          fs.mkdirSync(targetDir, { recursive: true });
+          await fs.promises.mkdir(targetDir, { recursive: true });
         } catch (mkdirErr) {
           log?.('debug', `[Download] Failed creating target directory "${targetDir}"`, formatErrorDetails(mkdirErr));
+          const storageErr = toStorageGuardrailError(mkdirErr, config.downloadDir);
+          if (storageErr) {
+            await response.body?.cancel().catch(() => undefined);
+            throw storageErr;
+          }
           throw mkdirErr;
         }
         const activePartPath = `${finalLocalPath}.part`;
@@ -4504,16 +4524,24 @@ export class RetroGameTalkClient {
           // Runtime disk-space guardrail BEFORE pre-allocating multi-chunk sparse file
           const latestChunkCfg = this.resolveLiveRuntimeConfig(config);
           let existingAllocatedBytes = 0;
-          if (isResuming && fs.existsSync(activePartPath)) {
+          let partExists = false;
+          if (isResuming) {
             try {
-              existingAllocatedBytes = fs.statSync(activePartPath).size;
-            } catch {
+              const partStat = await fs.promises.stat(activePartPath);
+              existingAllocatedBytes = partStat.size;
+              partExists = true;
+            } catch (statErr) {
+              const storageErr = toStorageGuardrailError(statErr, config.downloadDir);
+              if (storageErr) {
+                await response.body.cancel().catch(() => undefined);
+                throw storageErr;
+              }
               existingAllocatedBytes = 0;
             }
           }
           const additionalBytesNeeded = Math.max(0, totalBytes - existingAllocatedBytes);
           try {
-            const fsStat = fs.statfsSync(path.dirname(activePartPath));
+            const fsStat = await fs.promises.statfs(path.dirname(activePartPath));
             const diskFreeBytes = Number(fsStat.bavail) * Number(fsStat.bsize);
             const diskEval = evaluateDiskSpaceGuardrail({
               diskFreeBytes,
@@ -4528,20 +4556,34 @@ export class RetroGameTalkClient {
             if (statErr instanceof DiskSpaceGuardrailError) {
               throw statErr;
             }
-            // Optional on platforms without statfsSync
+            const storageErr = toStorageGuardrailError(statErr, config.downloadDir);
+            if (storageErr) {
+              await response.body.cancel().catch(() => undefined);
+              throw storageErr;
+            }
+            // Optional on platforms without statfs
           }
 
           let fileHandle: fs.promises.FileHandle;
-          if (isResuming && fs.existsSync(activePartPath)) {
-            fileHandle = await fs.promises.open(activePartPath, 'r+');
-            const st = await fileHandle.stat();
-            if (st.size !== totalBytes) {
+          try {
+            if (isResuming && partExists) {
+              fileHandle = await fs.promises.open(activePartPath, 'r+');
+              const st = await fileHandle.stat();
+              if (st.size !== totalBytes) {
+                await fileHandle.truncate(totalBytes);
+              }
+            } else {
+              await removePartialTransferFiles(activePartPath);
+              fileHandle = await fs.promises.open(activePartPath, 'w+');
               await fileHandle.truncate(totalBytes);
             }
-          } else {
-            await removePartialTransferFiles(activePartPath);
-            fileHandle = await fs.promises.open(activePartPath, 'w+');
-            await fileHandle.truncate(totalBytes);
+          } catch (openErr) {
+            await response.body.cancel().catch(() => undefined);
+            const storageErr = toStorageGuardrailError(openErr, config.downloadDir);
+            if (storageErr) {
+              throw storageErr;
+            }
+            throw openErr;
           }
 
           let metaFlushChain: Promise<void> = Promise.resolve();
@@ -4681,6 +4723,7 @@ export class RetroGameTalkClient {
                       },
                       {
                         idleTimeoutMs: streamIdleTimeoutMs,
+                        storageDir: config.downloadDir,
                         onIdleTimeout: () => {
                           try {
                             response.abort();
@@ -4776,6 +4819,7 @@ export class RetroGameTalkClient {
                     },
                     {
                       idleTimeoutMs: streamIdleTimeoutMs,
+                      storageDir: config.downloadDir,
                       onIdleTimeout: () => {
                         try {
                           sliceRes.abort();
@@ -4846,8 +4890,12 @@ export class RetroGameTalkClient {
                 disposeWave();
               }
 
+              if (firstWaveError instanceof StorageUnavailableGuardrailError) {
+                throw firstWaveError;
+              }
+
               // Flush all partial progress before deciding next step
-              await flushMeta(false);
+              await flushMeta(false).catch(() => undefined);
 
               if (signal.aborted) {
                 throw new DOMException('Aborted', 'AbortError');
@@ -4925,7 +4973,15 @@ export class RetroGameTalkClient {
             await fileHandle.sync().catch(() => undefined);
             await fileHandle.close();
 
-            await fs.promises.rename(activePartPath, finalLocalPath);
+            try {
+              await fs.promises.rename(activePartPath, finalLocalPath);
+            } catch (renameErr) {
+              const storageErr = toStorageGuardrailError(renameErr, config.downloadDir);
+              if (storageErr) {
+                throw storageErr;
+              }
+              throw renameErr;
+            }
             await fs.promises.unlink(getPartialMetaPath(activePartPath)).catch(() => undefined);
             partPath = null;
             keepPartialOnError = false;
@@ -4972,7 +5028,7 @@ export class RetroGameTalkClient {
         // Runtime disk-space guardrail BEFORE writing single-stream archive to disk
         const latestStreamCfg = this.resolveLiveRuntimeConfig(config);
         try {
-          const fsStat = fs.statfsSync(path.dirname(activePartPath));
+          const fsStat = await fs.promises.statfs(path.dirname(activePartPath));
           const diskFreeBytes = Number(fsStat.bavail) * Number(fsStat.bsize);
           const diskEval = evaluateDiskSpaceGuardrail({
             diskFreeBytes,
@@ -4987,11 +5043,26 @@ export class RetroGameTalkClient {
           if (statErr instanceof DiskSpaceGuardrailError) {
             throw statErr;
           }
-          // Optional on platforms without statfsSync
+          const storageErr = toStorageGuardrailError(statErr, config.downloadDir);
+          if (storageErr) {
+            await response.body.cancel().catch(() => undefined);
+            throw storageErr;
+          }
+          // Optional on platforms without statfs
         }
 
-        await removePartialTransferFiles(activePartPath);
-        const fileHandle = await fs.promises.open(activePartPath, 'w+');
+        let fileHandle: fs.promises.FileHandle;
+        try {
+          await removePartialTransferFiles(activePartPath);
+          fileHandle = await fs.promises.open(activePartPath, 'w+');
+        } catch (openErr) {
+          await response.body.cancel().catch(() => undefined);
+          const storageErr = toStorageGuardrailError(openErr, config.downloadDir);
+          if (storageErr) {
+            throw storageErr;
+          }
+          throw openErr;
+        }
         keepPartialOnError = canResumeLater;
 
         let bytesReceived = 0;
@@ -5035,6 +5106,7 @@ export class RetroGameTalkClient {
             },
             {
               idleTimeoutMs: streamIdleTimeoutMs,
+              storageDir: config.downloadDir,
               onIdleTimeout: () => {
                 try {
                   response.abort();
@@ -5052,7 +5124,15 @@ export class RetroGameTalkClient {
             throw new Error(`Unexpected EOF for "${finalFilename}" after ${bytesReceived}/${totalBytes} bytes`);
           }
 
-          await fs.promises.rename(activePartPath, finalLocalPath);
+          try {
+            await fs.promises.rename(activePartPath, finalLocalPath);
+          } catch (renameErr) {
+            const storageErr = toStorageGuardrailError(renameErr, config.downloadDir);
+            if (storageErr) {
+              throw storageErr;
+            }
+            throw renameErr;
+          }
           await fs.promises.unlink(getPartialMetaPath(activePartPath)).catch(() => undefined);
           partPath = null;
           keepPartialOnError = false;
@@ -5097,6 +5177,11 @@ export class RetroGameTalkClient {
           throw streamErr;
         }
       } catch (err) {
+        if (err instanceof StorageUnavailableGuardrailError) {
+          // Do not attempt to delete .part files on an offline/read-only share, and do not
+          // burn retries — let the orchestrator pause the queue and auto-resume once online.
+          throw err;
+        }
         if (partPath && !keepPartialOnError) {
           await removePartialTransferFiles(partPath).catch((unlinkErr) => {
             log?.('debug', `[Download] Failed cleaning up partial file "${partPath}"`, formatErrorDetails(unlinkErr));

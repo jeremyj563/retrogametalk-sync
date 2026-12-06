@@ -108,8 +108,10 @@ smb:
   # Default permissive file/dir modes allow the container's non-root `rgt` system user to write
   # and rename `.part` downloads across TrueNAS, Synology, Unraid, Samba, and Windows shares
   # (CIFS ignores Kubernetes `fsGroup`). `actimeo=30` caches directory attributes for faster
-  # catalog scans on NAS shares. For older SMB2-only NAS appliances (e.g. WD My Cloud Mirror),
-  # override `vers=3.0` with `vers=2.1`.
+  # catalog scans on NAS shares. `soft` + `echo_interval=15` cut dead-NAS detection from ~120s
+  # to ~30s so syscalls return EHOSTDOWN/EIO cleanly to RetroGameTalk Sync's storage-offline
+  # guardrail instead of hanging indefinitely. For older SMB2-only NAS appliances (e.g. WD My
+  # Cloud Mirror), override `vers=3.0` with `vers=2.1`.
   mountOptions:
     - dir_mode=0777
     - file_mode=0666
@@ -117,6 +119,8 @@ smb:
     - noserverino
     - mfsymlinks
     - actimeo=30
+    - soft
+    - echo_interval=15
   # Optional CIFS share authentication (`nodeStageSecretRef`).
   # Leave all fields empty for guest/anonymous intranet shares.
   credentials:

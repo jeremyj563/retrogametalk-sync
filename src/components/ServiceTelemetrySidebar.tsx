@@ -4,6 +4,7 @@ import {
   evaluateDiskSpaceGuardrail,
   formatReserveGbLabel,
 } from '../shared/diskGuardrails';
+import { formatStorageStatusLabel } from '../shared/storageGuardrails';
 import type { ScraperConfigPublic, ServiceStatusSnapshot, SyncRunRecord } from '../types';
 import {
   formatBytes,
@@ -287,7 +288,7 @@ export function ServiceTelemetrySidebar({
                 >
                   {status.storage.writable
                     ? formatBytes(status.storage.totalBytesOnDisk)
-                    : 'Read-Only'}
+                    : formatStorageStatusLabel(status.storage, 'short')}
                 </span>
               </div>
               {status.storage.totalBytesOnDisk > 0 && onReclaimSpaceInCatalog && (
@@ -744,7 +745,9 @@ export function ServiceTelemetrySidebar({
                 </div>
                 <div className="text-[11px] font-mono text-crt-muted truncate">
                   <span className={status.storage.writable ? 'text-crt-phosphor' : 'text-crt-crimson'}>
-                    {status.storage.writable ? 'Read / Write' : 'Read-Only Mount'}
+                    {status.storage.writable
+                      ? 'Read / Write'
+                      : `${formatStorageStatusLabel(status.storage, 'long')}${status.storage.errorCode ? ` (${status.storage.errorCode})` : ''}`}
                   </span>
                   <span aria-hidden="true"> · </span>
                   <span>
@@ -752,6 +755,11 @@ export function ServiceTelemetrySidebar({
                     {status.storage.totalFilesOnDisk === 1 ? '' : 's'}
                   </span>
                 </div>
+                {!status.storage.writable && status.storage.errorMessage && (
+                  <p className="text-[11px] font-mono text-crt-crimson/90 leading-snug pt-0.5 break-words">
+                    {status.storage.errorMessage}
+                  </p>
+                )}
               </div>
 
               {volumeStats && (

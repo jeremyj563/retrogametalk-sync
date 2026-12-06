@@ -39,6 +39,10 @@ import {
   formatAutoResumeDuration,
   formatInterruptionCauseLabel,
 } from '../shared/queueAutoResume';
+import {
+  formatStorageStatusLabel,
+  resolveStorageAvailability,
+} from '../shared/storageGuardrails';
 import type { SmartRomFilterContext } from '../shared/smartRomPicker';
 import type {
   ActiveTransferState,
@@ -589,6 +593,8 @@ export function OverviewPanel({
   const [clearingQueue, setClearingQueue] = useState(false);
   const [confirmClearQueue, setConfirmClearQueue] = useState(false);
   const [pausedQueueNotice, setPausedQueueNotice] = useState<string | null>(null);
+  const [probingStorage, setProbingStorage] = useState(false);
+  const [storageProbeNotice, setStorageProbeNotice] = useState<string | null>(null);
   const [indexerBusy, setIndexerBusy] = useState(false);
   const [activeDetailItem, setActiveDetailItem] = useState<RepositoryItemRecord | null>(null);
   const [slowLoadingDetailId, setSlowLoadingDetailId] = useState<number | null>(null);
@@ -804,6 +810,39 @@ export function OverviewPanel({
       setPausedQueueNotice(err instanceof Error ? err.message : String(err));
     } finally {
       setClearingQueue(false);
+    }
+  };
+
+  const handleProbeStorageNow = async () => {
+    if (probingStorage) return;
+    setProbingStorage(true);
+    setStorageProbeNotice(null);
+    try {
+      const res = await fetch('/api/storage/probe', {
+        method: 'POST',
+        headers: {
+          'X-Requested-With': 'RetroGameTalkSync',
+        },
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        storage?: ServiceStatusSnapshot['storage'];
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `Storage probe failed (HTTP ${res.status})`);
+      }
+      await onRefreshStatus();
+      if (data.storage?.writable) {
+        setStorageProbeNotice('Storage volume is back online and writable.');
+      } else {
+        const code = data.storage?.errorCode ? ` (${data.storage.errorCode})` : '';
+        const label = formatStorageStatusLabel(data.storage, 'long');
+        setStorageProbeNotice(`${label}${code} — still unreachable.`);
+      }
+    } catch (err) {
+      setStorageProbeNotice(err instanceof Error ? err.message : String(err));
+    } finally {
+      setProbingStorage(false);
     }
   };
 
@@ -1674,6 +1713,66 @@ export function OverviewPanel({
         </div>
       ) : null}
 
+      {/* Storage Volume Offline / Read-Only Banner */}
+      {!status.storage.writable && (() => {
+        const storageState = resolveStorageAvailability(status.storage);
+        const isOffline = storageState === 'offline';
+        return (
+          <div
+            role="alert"
+            className="flex flex-wrap items-start justify-between gap-4 border border-crt-crimson/45 bg-crt-crimson/5 px-5 py-3.5 rounded-md"
+          >
+            <div className="flex items-start gap-3 text-sm text-crt-text min-w-0 flex-1">
+              <AlertTriangle className="h-4 w-4 text-crt-crimson shrink-0 mt-0.5" />
+              <div className="min-w-0 space-y-1">
+                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs">
+                  <span className="font-semibold text-crt-crimson">
+                    {isOffline ? 'Storage Volume Offline' : 'Storage Volume Read-Only'}
+                  </span>
+                  {status.storage.errorCode && (
+                    <span className="text-crt-crimson/85">· {status.storage.errorCode}</span>
+                  )}
+                  <span className="text-crt-muted truncate">{status.storage.downloadDir}</span>
+                </div>
+                <p className="text-xs font-mono text-crt-muted break-words">
+                  {status.storage.errorMessage ||
+                    (isOffline
+                      ? 'The mounted archive share is currently unreachable.'
+                      : 'Write access to the mounted archive share is currently denied.')}{' '}
+                  Catalog metadata in SQLite remains safe
+                  {isOffline
+                    ? status.totals.queuedItems > 0
+                      ? ' — queued downloads are preserved and will auto-resume once writable.'
+                      : ' — monitoring every 10s until the volume reconnects.'
+                    : ' — restore write access before resuming downloads.'}
+                </p>
+                <EphemeralNotice
+                  message={storageProbeNotice}
+                  tone={status.storage.writable ? 'phosphor' : 'amber'}
+                  variant="compact"
+                  autoDismissMs={5000}
+                  onDismiss={() => setStorageProbeNotice(null)}
+                  surfaceClassName="text-[11px]"
+                />
+              </div>
+            </div>
+            <button
+              type="button"
+              disabled={probingStorage}
+              onClick={() => void handleProbeStorageNow()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono font-medium border border-crt-crimson/60 bg-crt-bg text-crt-text hover:border-crt-crimson hover:text-crt-crimson rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+            >
+              {probingStorage ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+              ) : (
+                <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+              )}
+              <span>{probingStorage ? 'Checking...' : 'Check Now'}</span>
+            </button>
+          </div>
+        );
+      })()}
+
       {/* Active Runner Phase Status Panel (Hero Showcase) */}
       <section className="relative crt-panel-living crt-panel-hero border border-crt-border bg-crt-surface rounded-md p-5">
         <div aria-hidden="true" className="crt-edge-beam">
@@ -2278,6 +2377,7 @@ export function OverviewPanel({
         {!status.activeRun && status.totals.queuedItems > 0 && (onResumeDownloadQueue || onClearDownloadQueue) && (() => {
           const autoResume = status.queueAutoResume;
           const isScheduled = autoResume?.phase === 'scheduled';
+          const isWaitingStorage = autoResume?.phase === 'waiting_storage';
           const isCircuitOpen = autoResume?.phase === 'circuit_open';
           const isBlockedAuth = autoResume?.phase === 'blocked_auth';
           const remainingMs =
@@ -2297,7 +2397,7 @@ export function OverviewPanel({
               className={`mt-3.5 pt-3 border-t flex flex-wrap items-center justify-between gap-3 ${
                 isScheduled
                   ? 'border-crt-phosphor/45'
-                  : isCircuitOpen
+                  : isCircuitOpen || isWaitingStorage
                     ? 'border-crt-crimson/45'
                     : 'border-crt-amber/40'
               }`}
@@ -2308,7 +2408,7 @@ export function OverviewPanel({
                     className={`inline-flex items-center gap-1.5 font-mono font-semibold ${
                       isScheduled
                         ? 'text-crt-phosphor'
-                        : isCircuitOpen
+                        : isCircuitOpen || isWaitingStorage
                           ? 'text-crt-crimson'
                           : 'text-crt-amber'
                     }`}
@@ -2318,16 +2418,20 @@ export function OverviewPanel({
                       className={`h-1.5 w-1.5 rounded-full ${
                         isScheduled
                           ? 'bg-crt-phosphor animate-pulse'
-                          : isCircuitOpen
-                            ? 'bg-crt-crimson'
-                            : 'bg-crt-amber'
+                          : isWaitingStorage
+                            ? 'bg-crt-crimson animate-pulse'
+                            : isCircuitOpen
+                              ? 'bg-crt-crimson'
+                              : 'bg-crt-amber'
                       }`}
                     />
                     {isScheduled
                       ? 'Auto-Resuming Queue'
-                      : isCircuitOpen
-                        ? 'Auto-Resume Paused · Backoff Limit'
-                        : 'Paused Download Queue'}
+                      : isWaitingStorage
+                        ? 'Waiting for Storage Volume'
+                        : isCircuitOpen
+                          ? 'Auto-Resume Paused · Backoff Limit'
+                          : 'Paused Download Queue'}
                   </span>
                   <span className="font-mono text-crt-text tabular-nums">
                     · {status.totals.queuedItems.toLocaleString()} release
@@ -2337,14 +2441,17 @@ export function OverviewPanel({
                 <p className="text-xs font-mono text-crt-muted tabular-nums">
                   {isScheduled
                     ? `${causeLabel} — resuming automatically in ${formatAutoResumeDuration(remainingMs)}${attemptSuffix}.`
-                    : isCircuitOpen
+                    : isWaitingStorage
                       ? autoResume?.reason ||
-                        'Interrupted repeatedly without stabilizing — auto-resume paused to prevent a restart loop.'
-                      : isBlockedAuth
-                        ? 'Verify repository login in System Settings to automatically resume downloads.'
-                        : autoResume?.phase === 'user_paused'
-                          ? 'Paused by user — resume where it left off or clear back to available.'
-                          : 'Left pending after a stop or container restart — resume where it left off or clear back to available.'}
+                        'Storage volume is offline — checking periodically and will auto-resume once writable.'
+                      : isCircuitOpen
+                        ? autoResume?.reason ||
+                          'Interrupted repeatedly without stabilizing — auto-resume paused to prevent a restart loop.'
+                        : isBlockedAuth
+                          ? 'Verify repository login in System Settings to automatically resume downloads.'
+                          : autoResume?.phase === 'user_paused'
+                            ? 'Paused by user — resume where it left off or clear back to available.'
+                            : 'Left pending after a stop or container restart — resume where it left off or clear back to available.'}
                 </p>
                 <EphemeralNotice
                   message={pausedQueueNotice}
@@ -2360,14 +2467,22 @@ export function OverviewPanel({
                 {onResumeDownloadQueue && (
                   <button
                     type="button"
-                    disabled={!status.auth.hasCompletedLogin || resumingQueue || clearingQueue || pausingAutoResume}
+                    disabled={
+                      !status.auth.hasCompletedLogin ||
+                      !status.storage.writable ||
+                      resumingQueue ||
+                      clearingQueue ||
+                      pausingAutoResume
+                    }
                     onClick={() => void handleResumePausedQueueAction()}
                     title={
-                      !status.auth.hasCompletedLogin
-                        ? 'Verify login in System Settings before resuming downloads'
-                        : isScheduled
-                          ? `Skip countdown and resume downloading ${status.totals.queuedItems.toLocaleString()} queued release${status.totals.queuedItems === 1 ? '' : 's'} immediately`
-                          : `Resume downloading ${status.totals.queuedItems.toLocaleString()} paused queued release${status.totals.queuedItems === 1 ? '' : 's'}`
+                      !status.storage.writable
+                        ? `${formatStorageStatusLabel(status.storage, 'long')} — wait for storage to reconnect or click Check Now`
+                        : !status.auth.hasCompletedLogin
+                          ? 'Verify login in System Settings before resuming downloads'
+                          : isScheduled
+                            ? `Skip countdown and resume downloading ${status.totals.queuedItems.toLocaleString()} queued release${status.totals.queuedItems === 1 ? '' : 's'} immediately`
+                            : `Resume downloading ${status.totals.queuedItems.toLocaleString()} paused queued release${status.totals.queuedItems === 1 ? '' : 's'}`
                     }
                     className="crt-cta-beam inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-crt-phosphor text-crt-bg hover:brightness-110 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer tabular-nums"
                   >
@@ -2385,7 +2500,7 @@ export function OverviewPanel({
                     </span>
                   </button>
                 )}
-                {isScheduled && onPauseQueueAutoResume && (
+                {(isScheduled || isWaitingStorage) && onPauseQueueAutoResume && (
                   <button
                     type="button"
                     disabled={pausingAutoResume || resumingQueue || clearingQueue}
@@ -2893,16 +3008,22 @@ export function OverviewPanel({
               </p>
               <p
                 className={`text-xs font-mono tabular-nums ${
-                  footprintGuardrail.belowReserveNow ? 'text-crt-amber' : 'text-crt-muted'
+                  !status.storage.writable
+                    ? 'text-crt-crimson'
+                    : footprintGuardrail.belowReserveNow
+                      ? 'text-crt-amber'
+                      : 'text-crt-muted'
                 }`}
               >
-                {status.storage.diskFreeBytes !== null
-                  ? `${formatBytes(status.storage.diskFreeBytes)} free${
-                      footprintGuardrail.belowReserveNow
-                        ? ` (< ${formatReserveGbLabel(footprintGuardrail.reserveGb)} reserve)`
-                        : ' on volume'
-                    }`
-                  : status.storage.writable ? 'Volume writable' : 'Volume read-only'}
+                {!status.storage.writable
+                  ? `${formatStorageStatusLabel(status.storage, 'long')}${status.storage.errorCode ? ` (${status.storage.errorCode})` : ''}`
+                  : status.storage.diskFreeBytes !== null
+                    ? `${formatBytes(status.storage.diskFreeBytes)} free${
+                        footprintGuardrail.belowReserveNow
+                          ? ` (< ${formatReserveGbLabel(footprintGuardrail.reserveGb)} reserve)`
+                          : ' on volume'
+                      }`
+                    : 'Volume writable'}
               </p>
             </div>
           );

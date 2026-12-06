@@ -98,17 +98,27 @@ async function bootstrap() {
     res.status(200).json({ status: 'ok', timestamp: new Date().toISOString() });
   });
 
-  // Kubernetes readiness probe (verifies SQLite + writable DOWNLOAD_DIR without walking disk)
-  app.get('/readyz', (_req, res) => {
+  // Kubernetes readiness probe (non-blocking, timeout-bounded DOWNLOAD_DIR check without walking disk)
+  app.get('/readyz', async (_req, res) => {
     try {
-      const readiness = orchestrator.getReadinessSnapshot();
+      const readiness = await orchestrator.getReadinessSnapshotAsync();
       if (!readiness.writable) {
-        res.status(503).json({ status: 'not_ready', reason: 'DOWNLOAD_DIR not writable' });
+        res.status(503).json({
+          status: 'not_ready',
+          storageState: readiness.availability,
+          errorCode: readiness.errorCode,
+          reason:
+            readiness.errorMessage ||
+            (readiness.availability === 'offline'
+              ? 'DOWNLOAD_DIR storage volume is offline'
+              : 'DOWNLOAD_DIR not writable'),
+        });
         return;
       }
       res.status(200).json({
         status: 'ready',
         podId: readiness.podId,
+        storageState: readiness.availability,
         schemaVersion: readiness.schemaVersion,
       });
     } catch (err) {
@@ -553,6 +563,16 @@ async function bootstrap() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       res.status(409).json({ error: msg });
+    }
+  });
+
+  app.post('/api/storage/probe', async (_req, res) => {
+    try {
+      const storage = await orchestrator.probeStorageNow();
+      res.json({ ok: true, storage });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg });
     }
   });
 

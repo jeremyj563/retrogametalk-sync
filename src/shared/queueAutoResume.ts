@@ -4,6 +4,7 @@ export type QueueInterruptionCause =
   | 'crash_or_kill'
   | 'unknown_interruption'
   | 'user_stopped'
+  | 'storage_offline'
   | null;
 
 export interface PersistedQueueRecoveryState {
@@ -30,7 +31,8 @@ export type QueueAutoResumePhase =
   | 'scheduled'
   | 'user_paused'
   | 'circuit_open'
-  | 'blocked_auth';
+  | 'blocked_auth'
+  | 'waiting_storage';
 
 export interface QueueAutoResumeStatus {
   phase: QueueAutoResumePhase;
@@ -109,6 +111,7 @@ const VALID_CAUSES = new Set<string>([
   'crash_or_kill',
   'unknown_interruption',
   'user_stopped',
+  'storage_offline',
 ]);
 
 export function normalizePersistedQueueRecoveryState(raw: unknown): PersistedQueueRecoveryState {
@@ -182,6 +185,8 @@ export function formatInterruptionCauseLabel(cause: QueueInterruptionCause): str
       return 'Interrupted by unexpected shutdown';
     case 'user_stopped':
       return 'Paused by user';
+    case 'storage_offline':
+      return 'Paused while storage volume was offline';
     case 'unknown_interruption':
     default:
       return 'Interrupted before restart';

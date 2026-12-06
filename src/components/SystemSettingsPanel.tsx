@@ -36,6 +36,7 @@ import {
   type PacingProfileDefinition,
 } from '../shared/requestPacing';
 import { formatLiveReloadRunLabel } from '../shared/syncRuleMatcher';
+import { formatStorageStatusLabel } from '../shared/storageGuardrails';
 import type {
   AuthTestResult,
   ConfigBackupImportResult,
@@ -877,8 +878,14 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
                 className="w-full px-3 py-2 text-sm font-mono bg-crt-bg border border-crt-border rounded text-crt-text focus:outline-none focus:border-crt-phosphor disabled:opacity-70"
               />
               <p className="text-[11px] font-mono text-crt-muted tabular-nums">
-                Status: {status.storage.writable ? 'Writable' : 'Read-Only'} ·{' '}
-                {formatBytes(status.storage.totalBytesOnDisk)} mirrored across{' '}
+                Status:{' '}
+                <span className={status.storage.writable ? '' : 'text-crt-crimson'}>
+                  {formatStorageStatusLabel(status.storage, 'short')}
+                  {!status.storage.writable && status.storage.errorCode
+                    ? ` (${status.storage.errorCode})`
+                    : ''}
+                </span>{' '}
+                · {formatBytes(status.storage.totalBytesOnDisk)} mirrored across{' '}
                 {status.storage.totalFilesOnDisk} files
               </p>
             </div>

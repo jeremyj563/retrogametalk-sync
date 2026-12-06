@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import { Readable } from 'node:stream';
+import { toStorageGuardrailError } from '../shared/storageGuardrails.ts';
 
 export type ByteRange = [number, number]; // inclusive [start, end]
 
@@ -334,6 +335,8 @@ export interface StreamResponseOptions {
   idleTimeoutMs?: number;
   /** Optional hook invoked right when an idle stall timeout fires (e.g. to abort the underlying HTTP socket). */
   onIdleTimeout?: () => void;
+  /** Target download root used to enrich StorageUnavailableGuardrailError messages on disk write failures. */
+  storageDir?: string;
 }
 
 /**
@@ -438,12 +441,22 @@ export async function streamResponseToFileOffset(
           }
           let offsetInBuf = 0;
           while (offsetInBuf < sliceToWrite.length) {
-            const { bytesWritten } = await fileHandle.write(
-              sliceToWrite,
-              offsetInBuf,
-              sliceToWrite.length - offsetInBuf,
-              cursor,
-            );
+            let bytesWritten = 0;
+            try {
+              const writeRes = await fileHandle.write(
+                sliceToWrite,
+                offsetInBuf,
+                sliceToWrite.length - offsetInBuf,
+                cursor,
+              );
+              bytesWritten = writeRes.bytesWritten;
+            } catch (writeErr) {
+              const storageErr = toStorageGuardrailError(writeErr, options?.storageDir || 'DOWNLOAD_DIR');
+              if (storageErr) {
+                throw storageErr;
+              }
+              throw writeErr;
+            }
             cursor += bytesWritten;
             writtenInSlice += bytesWritten;
             offsetInBuf += bytesWritten;

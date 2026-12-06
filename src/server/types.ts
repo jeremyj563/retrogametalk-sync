@@ -534,6 +534,9 @@ export interface StorageStats {
   downloadDir: string;
   dataDir: string;
   writable: boolean;
+  availability?: import('../shared/storageGuardrails.ts').StorageAvailability;
+  errorCode?: string | null;
+  errorMessage?: string | null;
   totalFilesOnDisk: number;
   totalBytesOnDisk: number;
   sqliteBytes: number;

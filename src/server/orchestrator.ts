@@ -136,6 +136,14 @@ import {
   type DiskSpaceEvaluation,
 } from '../shared/diskGuardrails.ts';
 import {
+  STORAGE_RECOVERY_POLL_INTERVAL_MS,
+  StorageUnavailableGuardrailError,
+  toStorageGuardrailError,
+  type StorageAvailability,
+  type StorageHealthSnapshot,
+} from '../shared/storageGuardrails.ts';
+import { StorageHealthProber } from './storageHealth.ts';
+import {
   type DiscoveredRelease,
   type LoggerFn,
   RetroGameTalkClient,
@@ -702,11 +710,24 @@ export class ScraperOrchestrator extends EventEmitter {
   private diskStatsRefreshPromise: Promise<void> | null = null;
   private diskReconciliationPromise: Promise<{ releasesImported: number; filesImported: number }> | null = null;
   private diskStatsDirty = true;
-  private lastWritableCheck: { downloadDir: string; checkedAtMs: number; writable: boolean } | null = null;
+  private storageProber: StorageHealthProber;
+  private storageOfflineHaltedRunId: number | null = null;
+  private storageOfflineHaltedError: {
+    availability: 'offline' | 'read_only';
+    code: string;
+    reason: string;
+  } | null = null;
+  private storageOfflineAutoResumePending = false;
+  private storageRecoveryTimer: ReturnType<typeof setInterval> | null = null;
+  private storageResumeSettleTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastLoggedStorageUnavailableKey: string | null = null;
 
   constructor() {
     super();
     const cfg = getInternalConfig();
+    this.storageProber = new StorageHealthProber({
+      onSnapshotChange: (snap) => this.handleStorageHealthChange(snap),
+    });
     this.rateLimiter = new AdaptiveRateLimiter({
       baseDelayMs: cfg.baseDelayMs,
       minDelayMs: cfg.minDelayMs,
@@ -739,6 +760,8 @@ export class ScraperOrchestrator extends EventEmitter {
     );
 
     this.reconfigureScheduler(cfg);
+    // Warm the non-blocking storage health cache without ever stalling startup on an offline NAS
+    void this.storageProber.probe(cfg.downloadDir, { force: true }).catch(() => undefined);
     this.scheduleBackgroundDiskReconciliation(cfg);
     this.scheduleStartupQueueAutoResume(cfg, authSnap.hasCompletedLogin);
 
@@ -1470,39 +1493,202 @@ export class ScraperOrchestrator extends EventEmitter {
     return result;
   }
 
-  private checkDownloadDirWritable(downloadDir: string, ttlMs = 15_000): boolean {
-    const now = Date.now();
-    if (
-      this.lastWritableCheck &&
-      this.lastWritableCheck.downloadDir === downloadDir &&
-      now - this.lastWritableCheck.checkedAtMs < ttlMs
-    ) {
-      return this.lastWritableCheck.writable;
+  private handleStorageHealthChange(snap: StorageHealthSnapshot): void {
+    if (this.shuttingDown) return;
+
+    if (!snap.writable) {
+      this.ensureStorageRecoveryWatcher();
+      const transitionKey = `${snap.downloadDir}|${snap.availability}|${snap.errorCode || ''}`;
+      if (this.lastLoggedStorageUnavailableKey !== transitionKey) {
+        this.lastLoggedStorageUnavailableKey = transitionKey;
+        const label = snap.availability === 'read_only' ? 'read-only' : 'offline';
+        this.log(
+          'warn',
+          `Storage volume "${snap.downloadDir}" is ${label} (${snap.errorCode || 'EIO'})`,
+          snap.errorMessage || 'Checking periodically until the volume becomes writable again.',
+        );
+      }
+      this.emitStatus();
+      return;
     }
-    let writable = false;
-    try {
-      fs.mkdirSync(downloadDir, { recursive: true });
-      const probeFile = path.join(downloadDir, `.probe-${process.pid}`);
-      fs.writeFileSync(probeFile, 'ok');
-      fs.unlinkSync(probeFile);
-      writable = true;
-    } catch {
-      writable = false;
+
+    // Storage is online and writable
+    this.stopStorageRecoveryWatcher();
+    const recoveredFromOutage = this.lastLoggedStorageUnavailableKey !== null;
+    if (recoveredFromOutage) {
+      this.lastLoggedStorageUnavailableKey = null;
+      this.log(
+        'info',
+        `Storage volume "${snap.downloadDir}" is back online and writable`,
+        this.storageOfflineAutoResumePending
+          ? 'Checking paused download queue for automatic resume.'
+          : null,
+      );
+      this.diskStatsDirty = true;
+      this.scheduleDiskStatsRefresh(snap.downloadDir, true);
     }
-    this.lastWritableCheck = { downloadDir, checkedAtMs: now, writable };
-    return writable;
+
+    if (this.storageOfflineAutoResumePending && !this.activeRun) {
+      this.storageOfflineAutoResumePending = false;
+      this.scheduleStorageRecoveryAutoResume();
+    } else if (this.queueAutoResumeStatus.phase === 'waiting_storage' && !this.activeRun) {
+      this.queueAutoResumeStatus = { ...IDLE_QUEUE_AUTO_RESUME_STATUS };
+    }
+
+    this.emitStatus();
   }
 
-  private collectLightweightStorageMetadata(downloadDir: string): {
-    dataDir: string;
-    writable: boolean;
-    sqliteBytes: number;
-    diskFreeBytes: number | null;
-    diskTotalBytes: number | null;
-  } {
-    const dataDir = getDataDir();
-    const writable = this.checkDownloadDirWritable(downloadDir);
+  private ensureStorageRecoveryWatcher(): void {
+    if (this.shuttingDown || this.storageRecoveryTimer) return;
+    this.storageRecoveryTimer = setInterval(() => {
+      if (this.shuttingDown) {
+        this.stopStorageRecoveryWatcher();
+        return;
+      }
+      const cfg = getInternalConfig();
+      void this.storageProber.probe(cfg.downloadDir, { force: true }).catch(() => undefined);
+    }, STORAGE_RECOVERY_POLL_INTERVAL_MS);
+    this.storageRecoveryTimer.unref?.();
+  }
 
+  private stopStorageRecoveryWatcher(): void {
+    if (this.storageRecoveryTimer) {
+      clearInterval(this.storageRecoveryTimer);
+      this.storageRecoveryTimer = null;
+    }
+  }
+
+  private clearStorageResumeSettleTimer(): void {
+    if (this.storageResumeSettleTimer) {
+      clearTimeout(this.storageResumeSettleTimer);
+      this.storageResumeSettleTimer = null;
+    }
+  }
+
+  private scheduleStorageRecoveryAutoResume(): void {
+    this.clearStorageResumeSettleTimer();
+    const pausedIds = listPausedQueuedReleaseIds();
+    if (pausedIds.length === 0 || this.shuttingDown || this.activeRun) {
+      if (this.queueAutoResumeStatus.phase === 'waiting_storage') {
+        this.queueAutoResumeStatus = { ...IDLE_QUEUE_AUTO_RESUME_STATUS };
+        this.emitStatus();
+      }
+      return;
+    }
+
+    const persisted = getQueueRecoveryState();
+    if (persisted.userPaused) {
+      this.queueAutoResumeStatus = {
+        phase: 'user_paused',
+        attempt: 0,
+        maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+        delayMs: 0,
+        resumeAt: null,
+        reason: 'Paused by user — resume where it left off or clear back to available.',
+        lastInterruptionCause: 'user_stopped',
+      };
+      this.emitStatus();
+      return;
+    }
+
+    const settleMs = 1_500;
+    const resumeAt = new Date(Date.now() + settleMs).toISOString();
+    this.queueAutoResumeStatus = {
+      phase: 'scheduled',
+      attempt: 1,
+      maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+      delayMs: settleMs,
+      resumeAt,
+      reason: 'Storage volume reconnected — resuming paused download queue…',
+      lastInterruptionCause: 'storage_offline',
+    };
+    this.emitStatus();
+
+    this.storageResumeSettleTimer = setTimeout(() => {
+      this.storageResumeSettleTimer = null;
+      void this.resumeDownloadQueueAfterStorageRecovery();
+    }, settleMs);
+    this.storageResumeSettleTimer.unref?.();
+  }
+
+  private async resumeDownloadQueueAfterStorageRecovery(): Promise<void> {
+    if (this.shuttingDown || this.activeRun) return;
+    const persisted = getQueueRecoveryState();
+    if (persisted.userPaused) return;
+    const pausedIds = listPausedQueuedReleaseIds();
+    if (pausedIds.length === 0) {
+      this.queueAutoResumeStatus = { ...IDLE_QUEUE_AUTO_RESUME_STATUS };
+      this.emitStatus();
+      return;
+    }
+
+    const cfg = getInternalConfig();
+    const health = await this.storageProber.probe(cfg.downloadDir, { force: true });
+    if (!health.writable) {
+      this.storageOfflineAutoResumePending = health.availability === 'offline';
+      this.queueAutoResumeStatus = {
+        phase: 'waiting_storage',
+        attempt: 0,
+        maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+        delayMs: STORAGE_RECOVERY_POLL_INTERVAL_MS,
+        resumeAt: null,
+        reason: `Storage volume ${health.availability === 'read_only' ? 'read-only' : 'offline'} (${health.errorCode || 'EIO'}) — checking every ${Math.round(STORAGE_RECOVERY_POLL_INTERVAL_MS / 1000)}s and will auto-resume when writable.`,
+        lastInterruptionCause: 'storage_offline',
+      };
+      this.ensureStorageRecoveryWatcher();
+      this.emitStatus();
+      return;
+    }
+
+    const auth = this.client.getAuthStatus(cfg, getLastAuthenticatedAt());
+    if (!auth.hasCompletedLogin) {
+      this.queueAutoResumeStatus = {
+        phase: 'blocked_auth',
+        attempt: 0,
+        maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+        delayMs: 0,
+        resumeAt: null,
+        reason: 'Storage is back online — verify repository login in System Settings to resume downloads.',
+        lastInterruptionCause: 'storage_offline',
+      };
+      this.emitStatus();
+      return;
+    }
+
+    this.queueAutoResumeStatus = { ...IDLE_QUEUE_AUTO_RESUME_STATUS };
+    this.log(
+      'info',
+      `Storage volume "${cfg.downloadDir}" reconnected — automatically resuming ${pausedIds.length} paused download${pausedIds.length === 1 ? '' : 's'}`,
+    );
+    try {
+      await this.queueCatalogDownloads({ ids: pausedIds, source: 'auto_resume' });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.log('warn', `Auto-resume after storage reconnect deferred: ${msg}`);
+    }
+  }
+
+  private getCachedStorageHealth(downloadDir: string): StorageHealthSnapshot {
+    const cached = this.storageProber.getCached(downloadDir);
+    if (!this.shuttingDown) {
+      void this.storageProber.probe(downloadDir).catch(() => undefined);
+    }
+    if (cached) {
+      return cached;
+    }
+    return {
+      downloadDir,
+      checkedAtMs: 0,
+      writable: true,
+      availability: 'online',
+      errorCode: null,
+      errorMessage: null,
+      diskFreeBytes: null,
+      diskTotalBytes: null,
+    };
+  }
+
+  private readSqliteBytes(dataDir: string): number {
     let sqliteBytes = 0;
     for (const dbFile of ['scraper.db', 'scraper.db-wal', 'scraper.db-shm']) {
       try {
@@ -1514,26 +1700,65 @@ export class ScraperOrchestrator extends EventEmitter {
         // Ignore absent WAL/SHM files
       }
     }
+    return sqliteBytes;
+  }
 
-    let diskFreeBytes: number | null = null;
-    let diskTotalBytes: number | null = null;
-    try {
-      const fsStat = fs.statfsSync(downloadDir);
-      diskFreeBytes = Number(fsStat.bavail) * Number(fsStat.bsize);
-      diskTotalBytes = Number(fsStat.blocks) * Number(fsStat.bsize);
-    } catch {
-      // Optional on platforms without statfsSync
-    }
+  private collectLightweightStorageMetadata(downloadDir: string): {
+    dataDir: string;
+    writable: boolean;
+    availability: StorageAvailability;
+    errorCode: string | null;
+    errorMessage: string | null;
+    sqliteBytes: number;
+    diskFreeBytes: number | null;
+    diskTotalBytes: number | null;
+  } {
+    const dataDir = getDataDir();
+    const health = this.getCachedStorageHealth(downloadDir);
+    const sqliteBytes = this.readSqliteBytes(dataDir);
 
-    return { dataDir, writable, sqliteBytes, diskFreeBytes, diskTotalBytes };
+    return {
+      dataDir,
+      writable: health.writable,
+      availability: health.availability,
+      errorCode: health.errorCode,
+      errorMessage: health.errorMessage,
+      sqliteBytes,
+      diskFreeBytes: health.diskFreeBytes,
+      diskTotalBytes: health.diskTotalBytes,
+    };
   }
 
   private async collectStorageAndSystemDiskStatsAsync(downloadDir: string): Promise<{
     storage: StorageStats;
     systemDiskUsage: Map<string, { filesOnDisk: number; bytesOnDisk: number }>;
   }> {
-    const { dataDir, writable, sqliteBytes, diskFreeBytes, diskTotalBytes } =
-      this.collectLightweightStorageMetadata(downloadDir);
+    const dataDir = getDataDir();
+    const sqliteBytes = this.readSqliteBytes(dataDir);
+    const health = await this.storageProber.probe(downloadDir);
+
+    if (!health.writable) {
+      const prevCache =
+        this.diskStatsCache && this.diskStatsCache.downloadDir === downloadDir
+          ? this.diskStatsCache
+          : null;
+      return {
+        storage: {
+          downloadDir,
+          dataDir,
+          writable: false,
+          availability: health.availability,
+          errorCode: health.errorCode,
+          errorMessage: health.errorMessage,
+          totalFilesOnDisk: prevCache?.storage.totalFilesOnDisk ?? 0,
+          totalBytesOnDisk: prevCache?.storage.totalBytesOnDisk ?? 0,
+          sqliteBytes,
+          diskFreeBytes: health.diskFreeBytes,
+          diskTotalBytes: health.diskTotalBytes,
+        },
+        systemDiskUsage: prevCache?.systemDiskUsage ?? new Map(),
+      };
+    }
 
     let totalFilesOnDisk = 0;
     let totalBytesOnDisk = 0;
@@ -1549,7 +1774,10 @@ export class ScraperOrchestrator extends EventEmitter {
       let entries: fs.Dirent[];
       try {
         entries = await fs.promises.readdir(dir, { withFileTypes: true });
-      } catch {
+      } catch (readErr) {
+        if (toStorageGuardrailError(readErr, downloadDir)) {
+          this.storageProber.markUnavailable(downloadDir, readErr);
+        }
         return;
       }
       for (const entry of entries) {
@@ -1602,16 +1830,21 @@ export class ScraperOrchestrator extends EventEmitter {
       // Directory does not exist yet
     }
 
+    const latestHealth = this.storageProber.getCached(downloadDir) ?? health;
+
     return {
       storage: {
         downloadDir,
         dataDir,
-        writable,
+        writable: latestHealth.writable,
+        availability: latestHealth.availability,
+        errorCode: latestHealth.errorCode,
+        errorMessage: latestHealth.errorMessage,
         totalFilesOnDisk,
         totalBytesOnDisk,
         sqliteBytes,
-        diskFreeBytes,
-        diskTotalBytes,
+        diskFreeBytes: latestHealth.diskFreeBytes,
+        diskTotalBytes: latestHealth.diskTotalBytes,
       },
       systemDiskUsage,
     };
@@ -1655,23 +1888,32 @@ export class ScraperOrchestrator extends EventEmitter {
     systemDiskUsage: Map<string, { filesOnDisk: number; bytesOnDisk: number }>;
   } {
     this.scheduleDiskStatsRefresh(downloadDir, false);
+    const health = this.getCachedStorageHealth(downloadDir);
     if (this.diskStatsCache && this.diskStatsCache.downloadDir === downloadDir) {
       return {
         storage: {
           ...this.diskStatsCache.storage,
-          writable: this.checkDownloadDirWritable(downloadDir),
+          writable: health.writable,
+          availability: health.availability,
+          errorCode: health.errorCode,
+          errorMessage: health.errorMessage,
+          diskFreeBytes: health.diskFreeBytes ?? this.diskStatsCache.storage.diskFreeBytes,
+          diskTotalBytes: health.diskTotalBytes ?? this.diskStatsCache.storage.diskTotalBytes,
         },
         systemDiskUsage: this.diskStatsCache.systemDiskUsage,
       };
     }
 
-    const { dataDir, writable, sqliteBytes, diskFreeBytes, diskTotalBytes } =
+    const { dataDir, writable, availability, errorCode, errorMessage, sqliteBytes, diskFreeBytes, diskTotalBytes } =
       this.collectLightweightStorageMetadata(downloadDir);
     return {
       storage: {
         downloadDir,
         dataDir,
         writable,
+        availability,
+        errorCode,
+        errorMessage,
         totalFilesOnDisk: 0,
         totalBytesOnDisk: 0,
         sqliteBytes,
@@ -1682,14 +1924,60 @@ export class ScraperOrchestrator extends EventEmitter {
     };
   }
 
-  getReadinessSnapshot(): { podId: string; writable: boolean; schemaVersion: number } {
+  getReadinessSnapshot(): {
+    podId: string;
+    writable: boolean;
+    availability: StorageAvailability;
+    errorCode: string | null;
+    errorMessage: string | null;
+    schemaVersion: number;
+  } {
     const cfg = getInternalConfig();
     const schema = getSchemaMigrationReport();
+    const health = this.getCachedStorageHealth(cfg.downloadDir);
     return {
       podId: POD_ID,
-      writable: this.checkDownloadDirWritable(cfg.downloadDir),
+      writable: health.writable,
+      availability: health.availability,
+      errorCode: health.errorCode,
+      errorMessage: health.errorMessage,
       schemaVersion: schema.currentVersion,
     };
+  }
+
+  async getReadinessSnapshotAsync(): Promise<{
+    podId: string;
+    writable: boolean;
+    availability: StorageAvailability;
+    errorCode: string | null;
+    errorMessage: string | null;
+    schemaVersion: number;
+  }> {
+    const cfg = getInternalConfig();
+    const schema = getSchemaMigrationReport();
+    const health = await this.storageProber.probe(cfg.downloadDir, { timeoutMs: 3_000 });
+    return {
+      podId: POD_ID,
+      writable: health.writable,
+      availability: health.availability,
+      errorCode: health.errorCode,
+      errorMessage: health.errorMessage,
+      schemaVersion: schema.currentVersion,
+    };
+  }
+
+  async probeStorageNow(): Promise<StorageStats> {
+    const cfg = getInternalConfig();
+    const health = await this.storageProber.probe(cfg.downloadDir, {
+      force: true,
+      timeoutMs: 3_500,
+    });
+    if (health.writable) {
+      this.diskStatsDirty = true;
+      this.scheduleDiskStatsRefresh(cfg.downloadDir, true);
+    }
+    this.emitStatus();
+    return this.getStorageStats(cfg.downloadDir);
   }
 
   getStorageStats(downloadDir: string): StorageStats {
@@ -1868,23 +2156,83 @@ export class ScraperOrchestrator extends EventEmitter {
 
   private lowDiskHaltedRunId: number | null = null;
 
-  private checkRuntimeDiskSpaceGuardrail(
+  private async checkRuntimeStorageAndDiskGuardrailAsync(
     downloadDir: string,
     minFreeDiskGb: number,
     requiredBytes = 0,
-  ): DiskSpaceEvaluation {
-    let diskFreeBytes: number | null = null;
+  ): Promise<DiskSpaceEvaluation> {
+    const health = await this.storageProber.assertWritableOrThrow(downloadDir, {
+      timeoutMs: 3_500,
+    });
+
+    let diskFreeBytes: number | null = health.diskFreeBytes;
     try {
-      const fsStat = fs.statfsSync(downloadDir);
+      const fsStat = await fs.promises.statfs(downloadDir);
       diskFreeBytes = Number(fsStat.bavail) * Number(fsStat.bsize);
-    } catch {
-      diskFreeBytes = null;
+    } catch (statErr) {
+      const storageErr = toStorageGuardrailError(statErr, downloadDir);
+      if (storageErr) {
+        throw storageErr;
+      }
     }
     return evaluateDiskSpaceGuardrail({
       diskFreeBytes,
       estimatedBytes: requiredBytes,
       minFreeDiskGb,
     });
+  }
+
+  private triggerStorageOfflineHalt(
+    runId: number,
+    err: StorageUnavailableGuardrailError,
+    contextLabel: string,
+    runLogger?: LoggerFn,
+  ): void {
+    this.storageProber.markUnavailable(err.downloadDir, err);
+    this.ensureStorageRecoveryWatcher();
+
+    if (this.storageOfflineHaltedRunId === runId) {
+      return;
+    }
+    this.storageOfflineHaltedRunId = runId;
+    this.storageOfflineHaltedError = {
+      availability: err.availability,
+      code: err.code,
+      reason: err.reason,
+    };
+
+    const isDownloadQueue = this.activeRun?.triggerType === 'download';
+    const willAutoResume = isDownloadQueue && err.availability === 'offline';
+    if (willAutoResume) {
+      this.storageOfflineAutoResumePending = true;
+    }
+
+    const stateLabel = err.availability === 'read_only' ? 'read-only' : 'offline';
+    const msg = `Storage-${stateLabel} guardrail paused active ${isDownloadQueue ? 'download queue' : 'sync run'} before/during "${contextLabel}" (${err.code}): ${err.reason}`;
+    const detail = willAutoResume
+      ? `Queued items were preserved (not marked failed). Monitoring "${err.downloadDir}" every ${Math.round(STORAGE_RECOVERY_POLL_INTERVAL_MS / 1000)}s and will auto-resume once writable.`
+      : 'Queued items were preserved (not marked failed). Restore write access to the storage volume before resuming.';
+    if (runLogger) {
+      runLogger('warn', msg, detail);
+    } else {
+      this.log('warn', msg, detail);
+    }
+
+    if (isDownloadQueue) {
+      saveQueueRecoveryState({
+        ...DEFAULT_QUEUE_RECOVERY_STATE,
+        userPaused: err.availability === 'read_only',
+        lastInterruptionCause: err.availability === 'read_only' ? 'user_stopped' : 'storage_offline',
+        lastInterruptedAt: new Date().toISOString(),
+      });
+    }
+
+    this.currentPhase =
+      err.availability === 'read_only'
+        ? `Paused · Storage volume read-only (${err.code})`
+        : `Paused · Storage volume offline (${err.code})`;
+    this.emitStatus();
+    this.abortController?.abort();
   }
 
   private triggerLowDiskHalt(
@@ -3864,6 +4212,31 @@ export class ScraperOrchestrator extends EventEmitter {
       return;
     }
 
+    // Verify storage volume is online BEFORE incrementing crash-loop attempt counter so
+    // a pod restart during a NAS outage waits cleanly for storage instead of tripping backoff.
+    const startupCfg = getInternalConfig();
+    const startupStorageHealth = await this.storageProber.probe(startupCfg.downloadDir, {
+      timeoutMs: 3_500,
+    });
+    if (!startupStorageHealth.writable) {
+      this.storageOfflineAutoResumePending = startupStorageHealth.availability === 'offline';
+      this.ensureStorageRecoveryWatcher();
+      this.queueAutoResumeStatus = {
+        phase: 'waiting_storage',
+        attempt: 0,
+        maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+        delayMs: STORAGE_RECOVERY_POLL_INTERVAL_MS,
+        resumeAt: null,
+        reason:
+          startupStorageHealth.availability === 'read_only'
+            ? `Storage volume is read-only (${startupStorageHealth.errorCode || 'EROFS'}) — restore write access before resuming.`
+            : `Storage volume offline (${startupStorageHealth.errorCode || 'EIO'}) — checking every ${Math.round(STORAGE_RECOVERY_POLL_INTERVAL_MS / 1000)}s and will auto-resume when writable.`,
+        lastInterruptionCause: 'storage_offline',
+      };
+      this.emitStatus();
+      return;
+    }
+
     // Persist the incremented attempt counter BEFORE starting downloads so an immediate
     // OOM/SIGKILL/crash inside the download worker escalates backoff on the next boot.
     saveQueueRecoveryState({
@@ -3910,6 +4283,8 @@ export class ScraperOrchestrator extends EventEmitter {
   }
 
   pauseQueueAutoResume(): { paused: boolean; status: QueueAutoResumeStatus } {
+    this.storageOfflineAutoResumePending = false;
+    this.clearStorageResumeSettleTimer();
     const pausedStatus: QueueAutoResumeStatus = {
       phase: 'user_paused',
       attempt: 0,
@@ -3944,6 +4319,19 @@ export class ScraperOrchestrator extends EventEmitter {
     if (pausedIds.length === 0) {
       throw new Error('No paused queued releases to resume.');
     }
+    const cfg = getInternalConfig();
+    const storageHealth = await this.storageProber.probe(cfg.downloadDir, {
+      force: true,
+      timeoutMs: 3_500,
+    });
+    if (!storageHealth.writable) {
+      const stateLabel = storageHealth.availability === 'read_only' ? 'read-only' : 'offline';
+      throw new Error(
+        `Storage volume "${cfg.downloadDir}" is currently ${stateLabel} (${storageHealth.errorCode || 'EIO'}). Reconnect storage before resuming.`,
+      );
+    }
+    this.storageOfflineAutoResumePending = false;
+    this.clearStorageResumeSettleTimer();
     this.cancelPendingQueueAutoResume();
     saveQueueRecoveryState({ ...DEFAULT_QUEUE_RECOVERY_STATE });
     return this.queueCatalogDownloads({ ids: pausedIds, source: 'manual_resume' });
@@ -3955,6 +4343,8 @@ export class ScraperOrchestrator extends EventEmitter {
         `Stop the active download queue (Run #${this.activeRun!.id}) before clearing queued releases.`,
       );
     }
+    this.storageOfflineAutoResumePending = false;
+    this.clearStorageResumeSettleTimer();
     this.cancelPendingQueueAutoResume();
     saveQueueRecoveryState({ ...DEFAULT_QUEUE_RECOVERY_STATE });
     const result = clearPausedQueuedReleases();
@@ -4322,15 +4712,24 @@ export class ScraperOrchestrator extends EventEmitter {
 
       const finalStatus = signal.aborted ? 'stopped' : 'completed';
       const haltedByLowDisk = this.lowDiskHaltedRunId === run.id;
+      const haltedByStorage = this.storageOfflineHaltedRunId === run.id;
+      const haltedStorageInfo = haltedByStorage ? this.storageOfflineHaltedError : null;
+      const storageHaltSummary = haltedStorageInfo
+        ? haltedStorageInfo.availability === 'read_only'
+          ? `Paused: storage volume read-only (${haltedStorageInfo.code})`
+          : `Paused by storage-offline guardrail (${haltedStorageInfo.code})`
+        : 'Paused by storage-offline guardrail';
       const stopReasonSummary =
         finalStatus === 'stopped'
-          ? haltedByLowDisk
-            ? 'Paused by low disk space guardrail'
-            : this.stopRequestedByUser
-              ? 'Stopped by user'
-              : this.shutdownSignal
-                ? `Interrupted by ${this.shutdownSignal}`
-                : 'Stopped'
+          ? haltedByStorage
+            ? storageHaltSummary
+            : haltedByLowDisk
+              ? 'Paused by low disk space guardrail'
+              : this.stopRequestedByUser
+                ? 'Stopped by user'
+                : this.shutdownSignal
+                  ? `Interrupted by ${this.shutdownSignal}`
+                  : 'Stopped'
           : undefined;
       updateSyncRun(run.id, {
         status: finalStatus,
@@ -4353,6 +4752,27 @@ export class ScraperOrchestrator extends EventEmitter {
         this.queueAutoResumeStatus = { ...IDLE_QUEUE_AUTO_RESUME_STATUS };
         recordAchievementCounter('runs_completed', 1, 'increment');
         this.evaluateAndEmitAchievements();
+      } else if (haltedByStorage) {
+        this.queueAutoResumeStatus =
+          haltedStorageInfo?.availability === 'read_only'
+            ? {
+                phase: 'waiting_storage',
+                attempt: 0,
+                maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+                delayMs: 0,
+                resumeAt: null,
+                reason: `Storage volume is read-only (${haltedStorageInfo.code}) — restore write access before resuming.`,
+                lastInterruptionCause: 'storage_offline',
+              }
+            : {
+                phase: 'waiting_storage',
+                attempt: 0,
+                maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+                delayMs: STORAGE_RECOVERY_POLL_INTERVAL_MS,
+                resumeAt: null,
+                reason: `Storage volume offline (${haltedStorageInfo?.code || 'EIO'}) — checking every ${Math.round(STORAGE_RECOVERY_POLL_INTERVAL_MS / 1000)}s and will auto-resume when writable.`,
+                lastInterruptionCause: 'storage_offline',
+              };
       } else if (haltedByLowDisk) {
         this.queueAutoResumeStatus = {
           phase: 'user_paused',
@@ -4378,25 +4798,55 @@ export class ScraperOrchestrator extends EventEmitter {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const haltedByLowDisk = this.lowDiskHaltedRunId === run.id;
+      const haltedByStorage = this.storageOfflineHaltedRunId === run.id;
+      const haltedStorageInfo = haltedByStorage ? this.storageOfflineHaltedError : null;
+      const storageHaltSummary = haltedStorageInfo
+        ? haltedStorageInfo.availability === 'read_only'
+          ? `Paused: storage volume read-only (${haltedStorageInfo.code})`
+          : `Paused by storage-offline guardrail (${haltedStorageInfo.code})`
+        : 'Paused by storage-offline guardrail';
       updateSyncRun(run.id, {
         status: signal.aborted ? 'stopped' : 'failed',
         finishedAt: new Date().toISOString(),
         newFound: attemptedFiles,
         downloadedCount: downloaded,
         skippedCount: skipped,
-        failedCount: haltedByLowDisk ? failed : Math.max(1, failed),
+        failedCount: haltedByLowDisk || haltedByStorage ? failed : Math.max(1, failed),
         bytesDownloaded: bytes,
         errorSummary: signal.aborted
-          ? haltedByLowDisk
-            ? 'Paused by low disk space guardrail'
-            : this.stopRequestedByUser
-              ? 'Stopped by user'
-              : this.shutdownSignal
-                ? `Interrupted by ${this.shutdownSignal}`
-                : msg
+          ? haltedByStorage
+            ? storageHaltSummary
+            : haltedByLowDisk
+              ? 'Paused by low disk space guardrail'
+              : this.stopRequestedByUser
+                ? 'Stopped by user'
+                : this.shutdownSignal
+                  ? `Interrupted by ${this.shutdownSignal}`
+                  : msg
           : msg,
       });
-      if (haltedByLowDisk) {
+      if (haltedByStorage) {
+        this.queueAutoResumeStatus =
+          haltedStorageInfo?.availability === 'read_only'
+            ? {
+                phase: 'waiting_storage',
+                attempt: 0,
+                maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+                delayMs: 0,
+                resumeAt: null,
+                reason: `Storage volume is read-only (${haltedStorageInfo.code}) — restore write access before resuming.`,
+                lastInterruptionCause: 'storage_offline',
+              }
+            : {
+                phase: 'waiting_storage',
+                attempt: 0,
+                maxAttempts: AUTO_RESUME_MAX_ATTEMPTS,
+                delayMs: STORAGE_RECOVERY_POLL_INTERVAL_MS,
+                resumeAt: null,
+                reason: `Storage volume offline (${haltedStorageInfo?.code || 'EIO'}) — checking every ${Math.round(STORAGE_RECOVERY_POLL_INTERVAL_MS / 1000)}s and will auto-resume when writable.`,
+                lastInterruptionCause: 'storage_offline',
+              };
+      } else if (haltedByLowDisk) {
         this.queueAutoResumeStatus = {
           phase: 'user_paused',
           attempt: 0,
@@ -4440,6 +4890,10 @@ export class ScraperOrchestrator extends EventEmitter {
       if (this.lowDiskHaltedRunId === run.id) {
         this.lowDiskHaltedRunId = null;
       }
+      if (this.storageOfflineHaltedRunId === run.id) {
+        this.storageOfflineHaltedRunId = null;
+        this.storageOfflineHaltedError = null;
+      }
       if (this.lockRenewTimer) {
         clearInterval(this.lockRenewTimer);
         this.lockRenewTimer = null;
@@ -4452,6 +4906,13 @@ export class ScraperOrchestrator extends EventEmitter {
       this.emitCatalogUpdated('queue_finished');
       this.emitStatus();
       this.notifyActiveRunFinished();
+      if (this.storageOfflineAutoResumePending && !this.shuttingDown) {
+        const latestHealth = this.storageProber.getCached(getInternalConfig().downloadDir);
+        if (latestHealth?.writable) {
+          this.storageOfflineAutoResumePending = false;
+          this.scheduleStorageRecoveryAutoResume();
+        }
+      }
     }
   }
 
@@ -5750,6 +6211,8 @@ export class ScraperOrchestrator extends EventEmitter {
   stopActiveRun(): boolean {
     if (!this.activeRun || !this.abortController) return false;
     this.stopRequestedByUser = true;
+    this.storageOfflineAutoResumePending = false;
+    this.clearStorageResumeSettleTimer();
     if (this.hasActiveDownloadQueue()) {
       saveQueueRecoveryState({
         ...DEFAULT_QUEUE_RECOVERY_STATE,
@@ -8037,6 +8500,13 @@ export class ScraperOrchestrator extends EventEmitter {
 
       const finalStatus = signal.aborted ? 'stopped' : 'completed';
       const haltedByLowDisk = this.lowDiskHaltedRunId === run.id;
+      const haltedByStorage = this.storageOfflineHaltedRunId === run.id;
+      const haltedStorageInfo = haltedByStorage ? this.storageOfflineHaltedError : null;
+      const storageHaltSummary = haltedStorageInfo
+        ? haltedStorageInfo.availability === 'read_only'
+          ? `Paused: storage volume read-only (${haltedStorageInfo.code})`
+          : `Paused by storage-offline guardrail (${haltedStorageInfo.code})`
+        : 'Paused by storage-offline guardrail';
       const rl = this.rateLimiter.getTelemetry();
       updateSyncRun(run.id, {
         status: finalStatus,
@@ -8050,7 +8520,11 @@ export class ScraperOrchestrator extends EventEmitter {
         rateLimitHits: Math.max(0, rl.rateLimitHits - startRateHits),
         avgDelayMs: rl.currentDelayMs,
         summary: runSummarySnapshot,
-        ...(haltedByLowDisk ? { errorSummary: 'Paused by low disk space guardrail' } : {}),
+        ...(haltedByStorage
+          ? { errorSummary: storageHaltSummary }
+          : haltedByLowDisk
+            ? { errorSummary: 'Paused by low disk space guardrail' }
+            : {}),
       });
 
       const typeSkipDetail = skippedByTypeCount > 0 ? ` (${skippedByTypeCount} filtered by type)` : '';
@@ -8081,6 +8555,13 @@ export class ScraperOrchestrator extends EventEmitter {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const haltedByLowDisk = this.lowDiskHaltedRunId === run.id;
+      const haltedByStorage = this.storageOfflineHaltedRunId === run.id;
+      const haltedStorageInfo = haltedByStorage ? this.storageOfflineHaltedError : null;
+      const storageHaltSummary = haltedStorageInfo
+        ? haltedStorageInfo.availability === 'read_only'
+          ? `Paused: storage volume read-only (${haltedStorageInfo.code})`
+          : `Paused by storage-offline guardrail (${haltedStorageInfo.code})`
+        : 'Paused by storage-offline guardrail';
       updateSyncRun(run.id, {
         status: signal.aborted ? 'stopped' : 'failed',
         finishedAt: new Date().toISOString(),
@@ -8090,9 +8571,13 @@ export class ScraperOrchestrator extends EventEmitter {
         skippedCount,
         failedCount,
         bytesDownloaded,
-        errorSummary: haltedByLowDisk ? 'Paused by low disk space guardrail' : msg,
+        errorSummary: haltedByStorage
+          ? storageHaltSummary
+          : haltedByLowDisk
+            ? 'Paused by low disk space guardrail'
+            : msg,
       });
-      if (!(signal.aborted && haltedByLowDisk)) {
+      if (!(signal.aborted && (haltedByLowDisk || haltedByStorage))) {
         runLogger('error', `Run #${run.id} failed: ${msg}`);
       }
     } finally {
@@ -8108,6 +8593,10 @@ export class ScraperOrchestrator extends EventEmitter {
       this.inFlightRetryItemIds.clear();
       if (this.lowDiskHaltedRunId === run.id) {
         this.lowDiskHaltedRunId = null;
+      }
+      if (this.storageOfflineHaltedRunId === run.id) {
+        this.storageOfflineHaltedRunId = null;
+        this.storageOfflineHaltedError = null;
       }
       if (this.lockRenewTimer) {
         clearInterval(this.lockRenewTimer);
@@ -8159,7 +8648,7 @@ export class ScraperOrchestrator extends EventEmitter {
       siblingFilenames,
     });
 
-    // Runtime disk-space guardrail BEFORE starting download or marking file active
+    // Runtime storage-availability + disk-space guardrail BEFORE starting download or marking file active
     const liveDiskCfg = getInternalConfig();
     const matchedKnownFile =
       targetFileId !== undefined
@@ -8171,14 +8660,22 @@ export class ScraperOrchestrator extends EventEmitter {
       matchedKnownFile && matchedKnownFile.fileSizeBytes > 0
         ? matchedKnownFile.fileSizeBytes
         : 0;
-    const preflightDiskEval = this.checkRuntimeDiskSpaceGuardrail(
-      liveDiskCfg.downloadDir,
-      liveDiskCfg.minFreeDiskGb,
-      knownFileBytes,
-    );
-    if (preflightDiskEval.exceedsUsable) {
-      this.triggerLowDiskHalt(runId, preflightDiskEval, release.filename, runLogger);
-      return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+    try {
+      const preflightDiskEval = await this.checkRuntimeStorageAndDiskGuardrailAsync(
+        liveDiskCfg.downloadDir,
+        liveDiskCfg.minFreeDiskGb,
+        knownFileBytes,
+      );
+      if (preflightDiskEval.exceedsUsable) {
+        this.triggerLowDiskHalt(runId, preflightDiskEval, release.filename, runLogger);
+        return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+      }
+    } catch (preflightErr) {
+      if (preflightErr instanceof StorageUnavailableGuardrailError) {
+        this.triggerStorageOfflineHalt(runId, preflightErr, release.filename, runLogger);
+        return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+      }
+      throw preflightErr;
     }
 
     const initial = upsertReleaseFile({
@@ -8314,7 +8811,10 @@ export class ScraperOrchestrator extends EventEmitter {
           { fallbackMirrorHosts },
         );
       } catch (firstErr) {
-        if (firstErr instanceof DiskSpaceGuardrailError) {
+        if (
+          firstErr instanceof DiskSpaceGuardrailError ||
+          firstErr instanceof StorageUnavailableGuardrailError
+        ) {
           throw firstErr;
         }
         const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
@@ -8507,6 +9007,26 @@ export class ScraperOrchestrator extends EventEmitter {
       return { downloaded: true, skipped: false, failed: false, bytes: res.bytes };
     } catch (err) {
       unregisterWorker();
+      if (err instanceof StorageUnavailableGuardrailError) {
+        const pausedStatus = this.activeRun?.triggerType === 'download' ? 'queued' : 'available';
+        upsertReleaseFile({
+          releaseId,
+          targetFileId: initial.file.id,
+          remoteUrl: release.remoteUrl,
+          downloadUrl: release.downloadUrl,
+          remotePath,
+          localPath: initial.file.localPath,
+          filename: release.filename,
+          displayLabel,
+          fileRole,
+          status: pausedStatus,
+          errorMessage: null,
+          lastRunId: runId,
+        });
+        this.triggerStorageOfflineHalt(runId, err, release.filename, runLogger);
+        this.emitCatalogUpdated('file_aborted', releaseId);
+        return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+      }
       if (err instanceof DiskSpaceGuardrailError) {
         const pausedStatus = this.activeRun?.triggerType === 'download' ? 'queued' : 'available';
         upsertReleaseFile({
@@ -8604,7 +9124,11 @@ export class ScraperOrchestrator extends EventEmitter {
   async shutdown(signal: string = 'SIGTERM'): Promise<void> {
     this.shuttingDown = true;
     this.shutdownSignal = signal;
-    const hadScheduledAutoResume = this.queueAutoResumeStatus.phase === 'scheduled';
+    this.stopStorageRecoveryWatcher();
+    this.clearStorageResumeSettleTimer();
+    const hadScheduledAutoResume =
+      this.queueAutoResumeStatus.phase === 'scheduled' ||
+      this.queueAutoResumeStatus.phase === 'waiting_storage';
     this.cancelPendingQueueAutoResume();
     this.clearQueueAutoResumeStabilityTimer();
 
