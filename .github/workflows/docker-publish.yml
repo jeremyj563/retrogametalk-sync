@@ -79,6 +79,8 @@ jobs:
             -f k8s/charts/retrogametalk-sync/examples/smb-overrides.yaml)"
           printf '%s\n' "$SMB_BUNDLED" | grep -q 'kind: CSIDriver'
           printf '%s\n' "$SMB_BUNDLED" | grep -q 'name: "rgt-smb-credentials"'
+          printf '%s\n' "$SMB_BUNDLED" | grep -q 'replicas: 0'
+          ! printf '%s\n' "$SMB_BUNDLED" | grep -q 'name: csi-smb-node-win'
           # Verify SMB with existingClaim skips PV/PVC creation
           ! helm template rgt-sync k8s/charts/retrogametalk-sync --namespace rgt-sync \
             --set smb.enabled=true \

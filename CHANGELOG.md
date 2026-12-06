@@ -4,6 +4,11 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.54.2] - 2026-12-05
+
+- Trimmed the default bundled `csi-driver-smb` subchart footprint in the Helm chart (`values.yaml`, `examples/smb-overrides.yaml`, `docs/deploy/kubernetes-helm.md`, `.github/workflows/docker-publish.yml`):
+  - Defaulted `csi-driver-smb.controller.replicas: 0` (since static SMB PVs set `attachRequired: false` and mount directly via `csi-smb-node`, removing 4 unused dynamic-provisioning/resizer containers) and `csi-driver-smb.windows.enabled: false` (omitting the unused Windows DaemonSet on Linux clusters), while keeping both settings trivially overridable.
+
 ## [1.54.1] - 2026-12-05
 
 - Fixed opaque Rust `hyper_util` DNS errors on broken upstream RetroGameTalk download links (such as `psx-iso/yume-nikki-ps-demo`, whose upstream `server_id: 71` produces an unresolvable `download.php` host) and added automatic mirror-host recovery:

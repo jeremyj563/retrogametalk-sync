@@ -23,11 +23,15 @@ persistence:
 # Toggle the bundled official `csi-driver-smb` v1.20.4 subchart.
 # - Set `enabled: true` if your cluster does NOT already run `csi-driver-smb`.
 # - Set `enabled: false` if your cluster already has `csi-driver-smb` installed cluster-wide.
+# Chart defaults keep `controller.replicas: 0` (not needed for static SMB PVs) and
+# `windows.enabled: false`, running only the Linux `csi-smb-node` DaemonSet.
 csi-driver-smb:
   enabled: true
   # Optional upstream subchart overrides:
+  # controller:
+  #   replicas: 1                  # Enable only if you also use dynamic SMB StorageClasses
   # windows:
-  #   enabled: false
+  #   enabled: true                # Enable only on clusters with Windows worker nodes
   # linux:
   #   kubelet: /var/snap/microk8s/common/var/lib/kubelet   # Uncomment for MicroK8s
 
