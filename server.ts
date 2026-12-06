@@ -1702,7 +1702,7 @@ async function bootstrap() {
     res.json(result);
   });
 
-  app.post('/api/items/evict-files', (req, res) => {
+  app.post('/api/items/evict-files', async (req, res) => {
     const rawList = Array.isArray(req.body?.ids) ? req.body.ids : [];
     const ids: number[] = Array.from(
       new Set<number>(
@@ -1714,25 +1714,37 @@ async function bootstrap() {
       return;
     }
     const ignoreInSync = req.body?.ignoreInSync === true;
-    res.json(orchestrator.evictCatalogItemsLocalFiles(ids, { ignoreInSync }));
+    try {
+      res.json(await orchestrator.evictCatalogItemsLocalFiles(ids, { ignoreInSync }));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
-  app.delete('/api/items', (req, res) => {
+  app.delete('/api/items', async (req, res) => {
     const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number) : [];
     if (ids.length === 0) {
       res.status(400).json({ error: 'Provide one or more item IDs to delete' });
       return;
     }
-    res.json(orchestrator.deleteCatalogItems(ids));
+    try {
+      res.json(await orchestrator.deleteCatalogItems(ids));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
-  app.delete('/api/items/:id', (req, res) => {
+  app.delete('/api/items/:id', async (req, res) => {
     const itemId = Number(req.params.id);
     if (!Number.isInteger(itemId) || itemId <= 0) {
       res.status(400).json({ error: 'Invalid item ID' });
       return;
     }
-    res.json(orchestrator.deleteCatalogItems([itemId]));
+    try {
+      res.json(await orchestrator.deleteCatalogItems([itemId]));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // Local filesystem tree browser & deletion inside DOWNLOAD_DIR

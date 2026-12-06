@@ -325,3 +325,86 @@ test('evictLocalFilesForReleaseIds removes archives & .part sidecars, prunes emp
   assert.equal(fs.existsSync(outsideSecret), true, 'file outside DOWNLOAD_DIR must never be deleted');
   assert.equal(fs.readFileSync(outsideSecret, 'utf8'), 'protected-data');
 });
+
+test('evictLocalFilesForReleaseIdsAsync removes archives & sidecars asynchronously without blocking the event loop', async () => {
+  const db = await import('../src/server/db.ts');
+  const relADir = path.join(tempDownloadDir, 'snes-rom', 'async-chrono');
+  const relBDir = path.join(tempDownloadDir, 'snes-rom', 'async-metroid');
+  fs.mkdirSync(relADir, { recursive: true });
+  fs.mkdirSync(relBDir, { recursive: true });
+
+  const relAArchive = path.join(relADir, 'Async Chrono.7z');
+  const relAPart = `${relAArchive}.part`;
+  const relAPartMeta = `${relAArchive}.part.meta.json`;
+  fs.writeFileSync(relAArchive, Buffer.alloc(3072, 1));
+  fs.writeFileSync(relAPart, Buffer.alloc(512, 2));
+  fs.writeFileSync(relAPartMeta, '{}');
+
+  const relBArchive = path.join(relBDir, 'Async Metroid.7z');
+  const relBCover = path.join(relBDir, 'cover.jpg');
+  fs.writeFileSync(relBArchive, Buffer.alloc(2048, 3));
+  fs.writeFileSync(relBCover, 'cover-bytes');
+
+  const relA = db.upsertCatalogRelease({
+    remoteUrl: 'https://retrogametalk.com/repo/snes-rom/async-chrono/',
+    remotePath: '/repo/snes-rom/async-chrono/',
+    localPath: relADir,
+    systemName: 'snes-rom',
+    title: 'Async Chrono',
+    status: 'downloaded',
+  });
+  db.upsertReleaseFile({
+    releaseId: relA.id,
+    remoteUrl: relA.remoteUrl,
+    downloadUrl: 'https://retrogametalk.com/download/async-chrono.7z',
+    remotePath: '/download/async-chrono.7z',
+    localPath: relAArchive,
+    filename: 'Async Chrono.7z',
+    fileSizeBytes: 3072,
+    status: 'downloaded',
+  });
+
+  const relB = db.upsertCatalogRelease({
+    remoteUrl: 'https://retrogametalk.com/repo/snes-rom/async-metroid/',
+    remotePath: '/repo/snes-rom/async-metroid/',
+    localPath: relBDir,
+    systemName: 'snes-rom',
+    title: 'Async Metroid',
+    status: 'downloaded',
+  });
+  db.upsertReleaseFile({
+    releaseId: relB.id,
+    remoteUrl: relB.remoteUrl,
+    downloadUrl: 'https://retrogametalk.com/download/async-metroid.7z',
+    remotePath: '/download/async-metroid.7z',
+    localPath: relBArchive,
+    filename: 'Async Metroid.7z',
+    fileSizeBytes: 2048,
+    status: 'downloaded',
+  });
+
+  let eventLoopTickedWhileEvicting = false;
+  const evictPromise = db.evictLocalFilesForReleaseIdsAsync([relA.id, relB.id], {
+    ignoreInSync: true,
+    downloadDir: tempDownloadDir,
+  });
+  setImmediate(() => {
+    eventLoopTickedWhileEvicting = true;
+  });
+
+  const result = await evictPromise;
+  assert.equal(eventLoopTickedWhileEvicting, true, 'event loop must remain responsive during async eviction');
+  assert.equal(result.evictedItemsCount, 2);
+  assert.equal(result.deletedFilesCount, 2);
+  assert.equal(result.ignoredInSyncCount, 2);
+  assert.ok(result.freedBytes >= 3072 + 512 + 2048);
+
+  assert.equal(fs.existsSync(relAArchive), false);
+  assert.equal(fs.existsSync(relAPart), false);
+  assert.equal(fs.existsSync(relAPartMeta), false);
+  assert.equal(fs.existsSync(relADir), false, 'empty dir should be pruned asynchronously');
+
+  assert.equal(fs.existsSync(relBArchive), false);
+  assert.equal(fs.existsSync(relBCover), true, 'cover.jpg must stay preserved');
+  assert.equal(fs.existsSync(relBDir), true, 'dir with preserved cover must remain');
+});

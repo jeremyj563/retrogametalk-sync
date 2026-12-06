@@ -15,7 +15,7 @@ import {
   createSyncRun,
   deleteRepositoryItemsByIds,
   deleteRepositoryItemsByLocalPaths,
-  evictLocalFilesForReleaseIds,
+  evictLocalFilesForReleaseIdsAsync,
   getCatalogReleaseCountsBySystem,
   getCatalogTotalsAndSystems,
   listQueuedReleaseByteEntries,
@@ -1963,7 +1963,10 @@ export class ScraperOrchestrator extends EventEmitter {
   }> {
     const cfg = getInternalConfig();
     const schema = getSchemaMigrationReport();
-    const health = await this.storageProber.probe(cfg.downloadDir, { timeoutMs: 6_000 });
+    // Keep /readyz strictly below Kubernetes readiness probe timeoutSeconds (10s default,
+    // 5s on older chart installs) while relying on StorageHealthProber's 2-strike hysteresis
+    // so a single slow NAS flush keeps the pod Ready instead of tripping a 503 ingress drop.
+    const health = await this.storageProber.probe(cfg.downloadDir, { timeoutMs: 4_000 });
     return {
       podId: POD_ID,
       writable: health.writable,
@@ -1978,7 +1981,6 @@ export class ScraperOrchestrator extends EventEmitter {
     const cfg = getInternalConfig();
     const health = await this.storageProber.probe(cfg.downloadDir, {
       force: true,
-      timeoutMs: 3_500,
     });
     if (health.writable) {
       this.diskStatsDirty = true;
@@ -2061,58 +2063,89 @@ export class ScraperOrchestrator extends EventEmitter {
     };
   }
 
-  deleteCatalogItems(ids: number[]): { deletedCount: number; filesRemoved: number } {
+  async deleteCatalogItems(ids: number[]): Promise<{ deletedCount: number; filesRemoved: number }> {
     const cfg = getInternalConfig();
     const root = path.resolve(cfg.downloadDir);
     const removedItems = deleteRepositoryItemsByIds(ids);
     let filesRemoved = 0;
 
-    for (const item of removedItems) {
-      for (const file of item.files) {
-        if (!file.localPath) continue;
-        const target = path.resolve(file.localPath);
-        if (target.startsWith(root + path.sep)) {
-          if (fs.existsSync(target)) {
+    const WORKER_COUNT = Math.min(8, Math.max(1, removedItems.length));
+    let idx = 0;
+    const runWorker = async () => {
+      while (idx < removedItems.length) {
+        const item = removedItems[idx++];
+        if (!item) break;
+        for (const file of item.files) {
+          if (!file.localPath) continue;
+          const target = path.resolve(file.localPath);
+          if (target.startsWith(root + path.sep)) {
             try {
-              fs.rmSync(target, { recursive: true, force: true });
+              await fs.promises.lstat(target);
+              await fs.promises.rm(target, { recursive: true, force: true });
               filesRemoved += 1;
             } catch (rmErr) {
-              this.log('debug', `Non-fatal error deleting catalog file ${target}`, formatErrorDetails(rmErr));
+              const code =
+                rmErr && typeof rmErr === 'object' && 'code' in rmErr
+                  ? String((rmErr as { code?: unknown }).code || '')
+                  : '';
+              if (code !== 'ENOENT') {
+                this.log(
+                  'debug',
+                  `Non-fatal error deleting catalog file ${target}`,
+                  formatErrorDetails(rmErr),
+                );
+              }
             }
-          }
-          for (const sidecar of [`${target}.part`, `${target}.part.meta.json`, `${target}.part.meta.json.tmp`]) {
-            if (fs.existsSync(sidecar)) {
-              fs.rmSync(sidecar, { force: true });
+            for (const sidecar of [
+              `${target}.part`,
+              `${target}.part.meta.json`,
+              `${target}.part.meta.json.tmp`,
+            ]) {
+              await fs.promises.rm(sidecar, { force: true }).catch(() => undefined);
             }
           }
         }
-      }
 
-      const releaseDir = this.resolveReleaseDir(item, root);
-      if (
-        releaseDir &&
-        releaseDir.startsWith(root + path.sep) &&
-        releaseDir !== root &&
-        countSiblingItemsInDir(releaseDir) === 0
-      ) {
-        try {
-          fs.rmSync(path.join(releaseDir, 'metadata.json'), { force: true });
-          fs.rmSync(path.join(releaseDir, 'screenshots'), { recursive: true, force: true });
-          for (const ext of ['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif', '.bmp']) {
-            fs.rmSync(path.join(releaseDir, `cover${ext}`), { force: true });
+        const releaseDir = this.resolveReleaseDir(item, root);
+        if (
+          releaseDir &&
+          releaseDir.startsWith(root + path.sep) &&
+          releaseDir !== root &&
+          countSiblingItemsInDir(releaseDir) === 0
+        ) {
+          try {
+            await fs.promises.rm(path.join(releaseDir, 'metadata.json'), { force: true });
+            await fs.promises.rm(path.join(releaseDir, 'screenshots'), {
+              recursive: true,
+              force: true,
+            });
+            for (const ext of ['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif', '.bmp']) {
+              await fs.promises.rm(path.join(releaseDir, `cover${ext}`), { force: true });
+            }
+            const remaining = await fs.promises.readdir(releaseDir).catch(() => null);
+            if (remaining && remaining.length === 0) {
+              await fs.promises.rmdir(releaseDir).catch(() => undefined);
+            }
+          } catch (cleanupErr) {
+            this.log(
+              'debug',
+              `Non-fatal error cleaning release directory ${releaseDir}`,
+              formatErrorDetails(cleanupErr),
+            );
           }
-          if (fs.existsSync(releaseDir) && fs.readdirSync(releaseDir).length === 0) {
-            fs.rmdirSync(releaseDir);
-          }
-        } catch (cleanupErr) {
-          this.log('debug', `Non-fatal error cleaning release directory ${releaseDir}`, formatErrorDetails(cleanupErr));
         }
+        for (const ext of ['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif', '.bmp']) {
+          await fs.promises
+            .rm(path.join(this.getCoverCacheDir(), `${item.id}${ext}`), { force: true })
+            .catch(() => undefined);
+        }
+        await fs.promises
+          .rm(this.getScreenshotCacheDir(item.id), { recursive: true, force: true })
+          .catch(() => undefined);
       }
-      for (const ext of ['.jpg', '.jpeg', '.png', '.webp', '.avif', '.gif', '.bmp']) {
-        fs.rmSync(path.join(this.getCoverCacheDir(), `${item.id}${ext}`), { force: true });
-      }
-      fs.rmSync(this.getScreenshotCacheDir(item.id), { recursive: true, force: true });
-    }
+    };
+
+    await Promise.all(Array.from({ length: WORKER_COUNT }, () => runWorker()));
 
     if (removedItems.length > 0) {
       this.log(
@@ -2129,12 +2162,12 @@ export class ScraperOrchestrator extends EventEmitter {
     };
   }
 
-  evictCatalogItemsLocalFiles(
+  async evictCatalogItemsLocalFiles(
     ids: number[],
     options?: { ignoreInSync?: boolean },
-  ): EvictLocalFilesResult {
+  ): Promise<EvictLocalFilesResult> {
     const cfg = getInternalConfig();
-    const result = evictLocalFilesForReleaseIds(ids, {
+    const result = await evictLocalFilesForReleaseIdsAsync(ids, {
       ignoreInSync: options?.ignoreInSync === true,
       downloadDir: cfg.downloadDir,
     });
@@ -2169,9 +2202,7 @@ export class ScraperOrchestrator extends EventEmitter {
     minFreeDiskGb: number,
     requiredBytes = 0,
   ): Promise<DiskSpaceEvaluation> {
-    const health = await this.storageProber.assertWritableOrThrow(downloadDir, {
-      timeoutMs: 3_500,
-    });
+    const health = await this.storageProber.assertWritableOrThrow(downloadDir);
 
     let diskFreeBytes: number | null = health.diskFreeBytes;
     try {
@@ -4531,9 +4562,7 @@ export class ScraperOrchestrator extends EventEmitter {
     // Verify storage volume is online BEFORE incrementing crash-loop attempt counter so
     // a pod restart during a NAS outage waits cleanly for storage instead of tripping backoff.
     const startupCfg = getInternalConfig();
-    const startupStorageHealth = await this.storageProber.probe(startupCfg.downloadDir, {
-      timeoutMs: 3_500,
-    });
+    const startupStorageHealth = await this.storageProber.probe(startupCfg.downloadDir);
     if (!startupStorageHealth.writable) {
       this.storageOfflineAutoResumePending = startupStorageHealth.availability === 'offline';
       this.ensureStorageRecoveryWatcher();
@@ -4638,7 +4667,6 @@ export class ScraperOrchestrator extends EventEmitter {
     const cfg = getInternalConfig();
     const storageHealth = await this.storageProber.probe(cfg.downloadDir, {
       force: true,
-      timeoutMs: 3_500,
     });
     if (!storageHealth.writable) {
       const stateLabel = storageHealth.availability === 'read_only' ? 'read-only' : 'offline';

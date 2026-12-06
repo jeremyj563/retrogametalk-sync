@@ -779,6 +779,7 @@ export function CatalogPanel({
   const [confirmBulkEvict, setConfirmBulkEvict] = useState(false);
   const [bulkEvictIgnoreInSync, setBulkEvictIgnoreInSync] = useState(false);
   const [evictingLocalFiles, setEvictingLocalFiles] = useState(false);
+  const [evictProgress, setEvictProgress] = useState<{ done: number; total: number } | null>(null);
 
   // On-demand download queueing & background indexer UI state
   const [queueingIds, setQueueingIds] = useState<Set<number>>(new Set());
@@ -2688,30 +2689,65 @@ export function CatalogPanel({
     options?: { ignoreInSync?: boolean; clearSelection?: boolean },
   ): Promise<EvictLocalFilesResult | undefined> => {
     if (ids.length === 0) return undefined;
+    const EVICT_BATCH_SIZE = 150;
     setEvictingLocalFiles(true);
+    setEvictProgress(ids.length > EVICT_BATCH_SIZE ? { done: 0, total: ids.length } : null);
+    const aggregated: EvictLocalFilesResult = {
+      evictedItemsCount: 0,
+      deletedFilesCount: 0,
+      freedBytes: 0,
+      skippedActiveIds: [],
+      ignoredInSyncCount: 0,
+      items: [],
+    };
+    let processedCount = 0;
     try {
-      const res = await fetch('/api/items/evict-files', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Requested-With': 'rgt-sync',
-        },
-        body: JSON.stringify({
-          ids,
-          ignoreInSync: options?.ignoreInSync === true,
-        }),
-      });
-      const parsed = await readJsonSafely<EvictLocalFilesResult & { error?: string }>(res);
-      if (!parsed.ok || !parsed.data) {
-        const errMsg = parsed.data?.error || parsed.errorMessage || `HTTP ${res.status}`;
-        setQueueNotice(`Could not free local disk space: ${errMsg}`);
-        throw new Error(errMsg);
-      }
-      const data = parsed.data;
-      if (activeDetailItem) {
-        const updatedActive = data.items.find((u) => u.id === activeDetailItem.id);
-        if (updatedActive) {
-          setActiveDetailItem(updatedActive);
+      for (let offset = 0; offset < ids.length; offset += EVICT_BATCH_SIZE) {
+        const batch = ids.slice(offset, offset + EVICT_BATCH_SIZE);
+        const res = await fetch('/api/items/evict-files', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Requested-With': 'rgt-sync',
+          },
+          body: JSON.stringify({
+            ids: batch,
+            ignoreInSync: options?.ignoreInSync === true,
+          }),
+        });
+        const parsed = await readJsonSafely<EvictLocalFilesResult & { error?: string }>(res);
+        if (!parsed.ok || !parsed.data) {
+          const errMsg = parsed.data?.error || parsed.errorMessage || `HTTP ${res.status}`;
+          const partialPrefix =
+            aggregated.evictedItemsCount > 0
+              ? `Partially freed ${formatBytes(aggregated.freedBytes)} from ${aggregated.evictedItemsCount.toLocaleString()} games before error: `
+              : 'Could not free local disk space: ';
+          setQueueNotice(`${partialPrefix}${errMsg}`);
+          if (aggregated.evictedItemsCount > 0) {
+            await Promise.all([loadCatalog(false, { softRefresh: true }), onRefreshStatus()]);
+          }
+          throw new Error(errMsg);
+        }
+        const batchData = parsed.data;
+        aggregated.evictedItemsCount += batchData.evictedItemsCount;
+        aggregated.deletedFilesCount += batchData.deletedFilesCount;
+        aggregated.freedBytes += batchData.freedBytes;
+        aggregated.ignoredInSyncCount += batchData.ignoredInSyncCount;
+        if (batchData.skippedActiveIds.length > 0) {
+          aggregated.skippedActiveIds.push(...batchData.skippedActiveIds);
+        }
+        if (activeDetailItem) {
+          const updatedActive = batchData.items.find((u) => u.id === activeDetailItem.id);
+          if (updatedActive) {
+            setActiveDetailItem(updatedActive);
+          }
+        }
+        if (ids.length <= EVICT_BATCH_SIZE) {
+          aggregated.items = batchData.items;
+        }
+        processedCount += batch.length;
+        if (ids.length > EVICT_BATCH_SIZE) {
+          setEvictProgress({ done: processedCount, total: ids.length });
         }
       }
       if (options?.clearSelection) {
@@ -2719,26 +2755,29 @@ export function CatalogPanel({
         setConfirmBulkEvict(false);
         setBulkEvictIgnoreInSync(false);
       }
-      const freedText = data.freedBytes > 0 ? formatBytes(data.freedBytes) : null;
+      const freedText = aggregated.freedBytes > 0 ? formatBytes(aggregated.freedBytes) : null;
       const ignoreSuffix =
-        data.ignoredInSyncCount > 0 ? ` · ${data.ignoredInSyncCount} ignored in Auto-Sync` : '';
+        aggregated.ignoredInSyncCount > 0
+          ? ` · ${aggregated.ignoredInSyncCount} ignored in Auto-Sync`
+          : '';
       const skippedSuffix =
-        data.skippedActiveIds.length > 0
-          ? ` (${data.skippedActiveIds.length} actively downloading skipped)`
+        aggregated.skippedActiveIds.length > 0
+          ? ` (${aggregated.skippedActiveIds.length} actively downloading skipped)`
           : '';
       setQueueNotice(
         freedText
-          ? `Freed ${freedText} from ${data.evictedItemsCount.toLocaleString()} game${
-              data.evictedItemsCount === 1 ? '' : 's'
+          ? `Freed ${freedText} from ${aggregated.evictedItemsCount.toLocaleString()} game${
+              aggregated.evictedItemsCount === 1 ? '' : 's'
             } (metadata & install history preserved${ignoreSuffix})${skippedSuffix}.`
-          : `Removed local files from ${data.evictedItemsCount.toLocaleString()} game${
-              data.evictedItemsCount === 1 ? '' : 's'
+          : `Removed local files from ${aggregated.evictedItemsCount.toLocaleString()} game${
+              aggregated.evictedItemsCount === 1 ? '' : 's'
             } (metadata & install history preserved${ignoreSuffix})${skippedSuffix}.`,
       );
       await Promise.all([loadCatalog(false, { softRefresh: true }), onRefreshStatus()]);
-      return data;
+      return aggregated;
     } finally {
       setEvictingLocalFiles(false);
+      setEvictProgress(null);
     }
   };
 
@@ -5464,7 +5503,9 @@ export function CatalogPanel({
                       <HardDrive className="h-3.5 w-3.5 shrink-0" />
                     )}
                     {evictingLocalFiles
-                      ? 'Freeing Space...'
+                      ? evictProgress
+                        ? `Freeing ${evictProgress.done.toLocaleString()}/${evictProgress.total.toLocaleString()}…`
+                        : 'Freeing Space...'
                       : selectedEvictableSummary.knownBytes > 0
                         ? `Confirm Free ${selectedEvictableSummary.allKnown ? '' : '≥'}${formatBytes(selectedEvictableSummary.knownBytes)} (${selectedEvictableSummary.ids.length.toLocaleString()})`
                         : `Confirm Free Space (${selectedEvictableSummary.ids.length.toLocaleString()})`}

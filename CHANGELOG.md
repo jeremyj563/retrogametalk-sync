@@ -4,6 +4,13 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.58.2] - 2026-12-06
+
+- Fixed bulk **Free Space** (`POST /api/items/evict-files`) freezing the Node.js event loop on SMB/NAS shares, causing Kubernetes `/healthz` liveness restarts and `no available server` (`503`) ingress errors:
+  - **Non-Blocking Async Bulk Eviction & Deletion (`db.ts`, `orchestrator.ts`, `server.ts`)**: Added `evictLocalFilesForReleaseIdsAsync` using `fs.promises` with bounded concurrency (8 workers), cached per-directory `readdir` listings (skipping nonexistent `.part*` sidecars with zero extra SMB syscalls), cached `realpath` lookups, and async empty-directory pruning—eliminating thousands of blocking synchronous SMB syscalls during large evictions so `/healthz`, `/readyz`, and SSE streams stay instantaneous. Also converted `deleteCatalogItems` (`DELETE /api/items`) to non-blocking async `fs.promises`.
+  - **Chunked Bulk Free Space Requests (`CatalogPanel.tsx`)**: Split large **Free Space** operations (>150 games) into sequential 150-item batches with live button progress (`Freeing 300/1,592…`) so reverse proxies and ingress controllers never time out on multi-thousand-game cleanups.
+  - **Kubernetes Probe & Storage Timeout Alignment (`orchestrator.ts`, `k8s/charts/retrogametalk-sync/values.yaml`)**: Bounded `/readyz` storage probes to `4s` (strictly below K8s readiness `timeoutSeconds`, relying on 2-strike hysteresis to absorb single NAS flushes), raised default Helm chart `liveness.timeoutSeconds` and `readiness.timeoutSeconds` from `5s` to `10s`, and removed four leftover hardcoded `3.5s` storage probe timeout overrides in `orchestrator.ts` so they inherit the `8s` NAS-friendly default.
+
 ## [1.58.1] - 2026-12-06
 
 - Fixed **Users Score Sync** showing `0 rated` for every console after RetroGameTalk redesigned its repository card markup:

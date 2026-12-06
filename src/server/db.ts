@@ -6895,6 +6895,256 @@ export function evictLocalFilesForReleaseIds(
   };
 }
 
+async function pruneEmptyAncestorsInsideRootAsync(
+  startDir: string,
+  rootDir: string,
+  knownNonEmptyDirs: Set<string>,
+): Promise<void> {
+  const resolvedRoot = path.resolve(rootDir);
+  let cursor = path.resolve(startDir);
+  while (isStrictlyInsideDir(cursor, resolvedRoot)) {
+    if (knownNonEmptyDirs.has(cursor)) break;
+    try {
+      const entries = await fs.promises.readdir(cursor);
+      if (entries.length > 0) {
+        knownNonEmptyDirs.add(cursor);
+        break;
+      }
+      await fs.promises.rmdir(cursor);
+      cursor = path.dirname(cursor);
+    } catch (err) {
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: unknown }).code || '')
+          : '';
+      if (code === 'ENOENT') {
+        cursor = path.dirname(cursor);
+        continue;
+      }
+      if (code === 'ENOTEMPTY' || code === 'EEXIST') {
+        knownNonEmptyDirs.add(cursor);
+      }
+      break;
+    }
+  }
+}
+
+/**
+ * Async, non-blocking counterpart to `evictLocalFilesForReleaseIds`.
+ *
+ * Uses `fs.promises` with cached per-directory listings + realpath lookups and bounded
+ * concurrency so evicting hundreds or thousands of releases on an SMB/NAS share never
+ * blocks the Node.js event loop, `/healthz`, `/readyz`, or SSE clients.
+ */
+export async function evictLocalFilesForReleaseIdsAsync(
+  ids: number[],
+  options?: { ignoreInSync?: boolean; downloadDir?: string },
+): Promise<EvictLocalFilesResult> {
+  const validIds = Array.from(new Set(ids.filter((id) => Number.isInteger(id) && id > 0)));
+  if (validIds.length === 0) {
+    return {
+      evictedItemsCount: 0,
+      deletedFilesCount: 0,
+      freedBytes: 0,
+      skippedActiveIds: [],
+      ignoredInSyncCount: 0,
+      items: [],
+    };
+  }
+
+  const root = path.resolve(options?.downloadDir || getInternalConfig().downloadDir);
+  let realRoot = root;
+  try {
+    realRoot = await fs.promises.realpath(root);
+  } catch {
+    realRoot = root;
+  }
+  const ignoreInSync = options?.ignoreInSync === true;
+  const placeholders = validIds.map(() => '?').join(',');
+  const rows = getDb()
+    .prepare(`SELECT * FROM catalog_releases WHERE id IN (${placeholders})`)
+    .all(...validIds) as Record<string, unknown>[];
+  const filesMap = loadFilesByReleaseIds(validIds);
+  const loadedItems = rows.map((r) => mapReleaseRow(r, filesMap.get(Number(r.id)) || []));
+
+  const skippedActiveIds: number[] = [];
+  const evictableItems: RepositoryItemRecord[] = [];
+  for (const item of loadedItems) {
+    if (item.status === 'downloading') {
+      skippedActiveIds.push(item.id);
+      continue;
+    }
+    evictableItems.push(item);
+  }
+
+  let deletedFilesCount = 0;
+  let freedBytes = 0;
+  const dirsToPrune = new Set<string>();
+  const unlinkedPaths = new Set<string>();
+  const dirRealpathCache = new Map<string, Promise<string | null>>();
+  const dirEntriesCache = new Map<string, Promise<Set<string> | null>>();
+
+  const getCachedDirRealpath = (dirPath: string): Promise<string | null> => {
+    const existing = dirRealpathCache.get(dirPath);
+    if (existing) return existing;
+    const p = fs.promises.realpath(dirPath).catch(() => null);
+    dirRealpathCache.set(dirPath, p);
+    return p;
+  };
+
+  const getCachedDirEntries = (dirPath: string): Promise<Set<string> | null> => {
+    const existing = dirEntriesCache.get(dirPath);
+    if (existing) return existing;
+    const p = fs.promises
+      .readdir(dirPath)
+      .then((list) => new Set(list))
+      .catch(() => null);
+    dirEntriesCache.set(dirPath, p);
+    return p;
+  };
+
+  const unlinkSingleFileIfSafeAsync = async (
+    rawPath: string,
+    countAsArchiveFile: boolean,
+  ): Promise<boolean> => {
+    const resolved = path.resolve(rawPath);
+    if (unlinkedPaths.has(resolved)) return false;
+    if (!isStrictlyInsideDir(resolved, root)) return false;
+    const basename = path.basename(resolved);
+    if (PRESERVED_RELEASE_ASSET_BASENAMES.has(basename.toLowerCase())) {
+      return false;
+    }
+    const parentDir = path.dirname(resolved);
+    try {
+      const parentEntries = await getCachedDirEntries(parentDir);
+      if (!parentEntries || !parentEntries.has(basename)) {
+        return false;
+      }
+      const parentReal = await getCachedDirRealpath(parentDir);
+      if (!parentReal || (parentReal !== realRoot && !isStrictlyInsideDir(parentReal, realRoot))) {
+        return false;
+      }
+      const st = await fs.promises.lstat(resolved);
+      if (st.isDirectory()) return false;
+      const bytes = st.isFile() ? Math.max(0, Number(st.size || 0)) : 0;
+      await fs.promises.rm(resolved, { force: true });
+      unlinkedPaths.add(resolved);
+      parentEntries.delete(basename);
+      freedBytes += bytes;
+      if (countAsArchiveFile) {
+        deletedFilesCount += 1;
+      }
+      dirsToPrune.add(parentDir);
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const WORKER_COUNT = Math.min(8, Math.max(1, evictableItems.length));
+  let cursorIdx = 0;
+  const runWorker = async () => {
+    while (cursorIdx < evictableItems.length) {
+      const item = evictableItems[cursorIdx++];
+      if (!item) break;
+      const fileCandidates = new Set<string>();
+      for (const file of item.files) {
+        if (file.localPath && file.localPath.trim()) {
+          fileCandidates.add(path.resolve(file.localPath));
+        }
+      }
+      if (item.localPath && item.localPath.trim()) {
+        const resolvedItemPath = path.resolve(item.localPath);
+        if (isStrictlyInsideDir(resolvedItemPath, root)) {
+          try {
+            const st = await fs.promises.lstat(resolvedItemPath);
+            if (st.isDirectory()) {
+              dirsToPrune.add(resolvedItemPath);
+            } else if (
+              !PRESERVED_RELEASE_ASSET_BASENAMES.has(path.basename(resolvedItemPath).toLowerCase())
+            ) {
+              fileCandidates.add(resolvedItemPath);
+            }
+          } catch {
+            // ignore missing/inaccessible paths
+          }
+        }
+      }
+
+      for (const target of fileCandidates) {
+        const removedMain = await unlinkSingleFileIfSafeAsync(target, true);
+        const removedPart = await unlinkSingleFileIfSafeAsync(`${target}.part`, !removedMain);
+        await unlinkSingleFileIfSafeAsync(`${target}.part.meta.json`, false);
+        await unlinkSingleFileIfSafeAsync(`${target}.part.meta.json.tmp`, false);
+        if (removedMain || removedPart) {
+          dirsToPrune.add(path.dirname(target));
+        }
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: WORKER_COUNT }, () => runWorker()));
+
+  const sortedDirs = Array.from(dirsToPrune).sort((a, b) => b.length - a.length);
+  const knownNonEmptyDirs = new Set<string>();
+  const PRUNE_WORKERS = Math.min(8, Math.max(1, sortedDirs.length));
+  let pruneIdx = 0;
+  const runPruneWorker = async () => {
+    while (pruneIdx < sortedDirs.length) {
+      const dir = sortedDirs[pruneIdx++];
+      if (!dir) break;
+      await pruneEmptyAncestorsInsideRootAsync(dir, root, knownNonEmptyDirs);
+    }
+  };
+  await Promise.all(Array.from({ length: PRUNE_WORKERS }, () => runPruneWorker()));
+
+  let ignoredInSyncCount = 0;
+  const updatedItems: RepositoryItemRecord[] = [];
+  const resetFilesStmt = getDb().prepare(
+    `UPDATE catalog_release_files
+     SET status = 'available', downloaded_at = NULL, error_message = NULL
+     WHERE release_id = ?`,
+  );
+  const resetReleaseStmt = getDb().prepare(
+    `UPDATE catalog_releases
+     SET status = 'available',
+         downloaded_at = NULL,
+         error_message = NULL,
+         size_is_estimated = CASE WHEN file_size_bytes > 0 THEN 1 ELSE 0 END
+     WHERE id = ?`,
+  );
+  const setIgnoreStmt = getDb().prepare(
+    `UPDATE catalog_releases SET sync_override = 'ignore' WHERE id = ?`,
+  );
+
+  const tx = getDb().transaction(() => {
+    for (const item of evictableItems) {
+      resetFilesStmt.run(item.id);
+      resetReleaseStmt.run(item.id);
+      if (ignoreInSync) {
+        if ((item.syncOverride || 'default') !== 'ignore') {
+          setIgnoreStmt.run(item.id);
+        }
+        ignoredInSyncCount += 1;
+      }
+      const recomputed = recomputeReleaseRollup(item.id);
+      if (recomputed) {
+        updatedItems.push(recomputed);
+      }
+    }
+  });
+  tx();
+
+  return {
+    evictedItemsCount: updatedItems.length,
+    deletedFilesCount,
+    freedBytes,
+    skippedActiveIds,
+    ignoredInSyncCount,
+    items: updatedItems,
+  };
+}
+
 export function deleteRepositoryItemsByLocalPaths(absPaths: string[]): number {
   let deleted = 0;
   const affectedReleaseIds = new Set<number>();
