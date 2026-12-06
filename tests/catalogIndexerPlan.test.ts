@@ -11,7 +11,10 @@ import {
   type CatalogIndexCursorRecord,
   type PlannedCatalogIndexTarget,
 } from '../src/shared/catalogIndexerPlan.ts';
-import { DEFAULT_INDEX_STALE_MS } from '../src/shared/syncRuleMatcher.ts';
+import {
+  classifySystemIndexFreshness,
+  DEFAULT_INDEX_STALE_MS,
+} from '../src/shared/syncRuleMatcher.ts';
 
 const NOW_ISO = '2026-11-22T12:00:00.000Z';
 const NOW_MS = Date.parse(NOW_ISO);
@@ -540,5 +543,72 @@ test('reconcileActiveCatalogIndexQueue returns changed=false when already-comple
     ['gba-roms'],
   );
 });
+
+test('buildUpdatedSystemIndexCursor reconciles completed full scans against localCatalogCount so unindexed count decrements per console', () => {
+  const indexState: Record<string, CatalogIndexCursorRecord> = {};
+  const counts: Record<string, number> = {
+    snes: 420,
+    gba: 0,
+  };
+
+  // Before snes completes, both snes and gba are unindexed (2 remaining)
+  const before = classifySystemIndexFreshness(['snes', 'gba'], indexState, NOW_MS, DEFAULT_INDEX_STALE_MS, counts);
+  assert.deepEqual(before.unindexed, ['snes', 'gba']);
+  assert.deepEqual(before.fresh, []);
+
+  // Simulate WP pagination overlap returning 422 posts across pages that deduplicate to 420 unique local rows
+  indexState.snes = buildUpdatedSystemIndexCursor({
+    existingCursor: null,
+    strategy: 'full',
+    scope: 'filtered',
+    scanStartedAtIso: NOW_ISO,
+    totalPostsFetched: 422,
+    newPostsDiscovered: 420,
+    totalPagesFetched: 5,
+    pagesIndexed: 5,
+    completed: true,
+    headerTotalPosts: 422,
+    localCatalogCount: 420,
+  });
+
+  assert.equal(indexState.snes.fullyIndexed, true);
+  assert.equal(indexState.snes.totalWpPosts, 420);
+
+  // Immediately after snes finishes, unindexed count decrements from 2 -> 1
+  const afterSnes = classifySystemIndexFreshness(['snes', 'gba'], indexState, NOW_MS, DEFAULT_INDEX_STALE_MS, counts);
+  assert.deepEqual(afterSnes.fresh, ['snes']);
+  assert.deepEqual(afterSnes.unindexed, ['gba']);
+});
+
+test('buildUpdatedSystemIndexCursor decrements stale console count one console at a time on completed delta checks', () => {
+  const indexState: Record<string, CatalogIndexCursorRecord> = {
+    snes: { lastIndexedAt: STALE_ISO, fullyIndexed: true, totalWpPosts: 500, totalPages: 5, pagesIndexed: 5 },
+    gba: { lastIndexedAt: STALE_ISO, fullyIndexed: true, totalWpPosts: 800, totalPages: 8, pagesIndexed: 8 },
+  };
+  const counts: Record<string, number> = {
+    snes: 499, // e.g. 1 deleted or merged item locally
+    gba: 800,
+  };
+
+  // Complete delta check for snes with 0 new posts
+  indexState.snes = buildUpdatedSystemIndexCursor({
+    existingCursor: indexState.snes,
+    strategy: 'delta',
+    scope: 'filtered',
+    scanStartedAtIso: NOW_ISO,
+    totalPostsFetched: 0,
+    newPostsDiscovered: 0,
+    totalPagesFetched: 1,
+    pagesIndexed: 0,
+    completed: true,
+    localCatalogCount: counts.snes,
+  });
+
+  const afterFirst = classifySystemIndexFreshness(['snes', 'gba'], indexState, NOW_MS, DEFAULT_INDEX_STALE_MS, counts);
+  assert.deepEqual(afterFirst.fresh, ['snes']);
+  assert.deepEqual(afterFirst.stale, ['gba']);
+  assert.deepEqual(afterFirst.unindexed, []);
+});
+
 
 

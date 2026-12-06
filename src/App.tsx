@@ -999,6 +999,27 @@ export default function App() {
     }
   }, []);
 
+  const refreshSystemIndexState = useCallback(async () => {
+    try {
+      const res = await fetch('/api/config');
+      if (!res.ok) return;
+      const d = (await res.json()) as { config?: ScraperConfigPublic };
+      if (!d?.config) return;
+      const nextConfig = d.config;
+      setConfig((prev) =>
+        prev
+          ? {
+              ...prev,
+              systemIndexState: nextConfig.systemIndexState,
+              discoveredSystems: nextConfig.discoveredSystems,
+            }
+          : nextConfig,
+      );
+    } catch {
+      // Non-fatal index-cursor refresh error
+    }
+  }, []);
+
   const loadInitialData = useCallback(async () => {
     try {
       const [statusRes, configRes, runsRes, logsRes, preflightRes] = await Promise.all([
@@ -1072,13 +1093,32 @@ export default function App() {
     source.onopen = () => setSseConnected(true);
     source.onerror = () => setSseConnected(false);
 
+    const INDEX_CURSOR_REFRESH_REASONS = new Set([
+      'indexer_system_completed',
+      'indexer_finished',
+      'sync_system_indexed',
+      'sync_rules_updated',
+    ]);
+
     let catalogBumpTimer: ReturnType<typeof setTimeout> | null = null;
-    const scheduleCatalogRefresh = () => {
+    let pendingIndexStateRefresh = false;
+    let prevIndexerActive: boolean | null = null;
+    let prevIndexerCompleted: number | null = null;
+
+    const scheduleCatalogRefresh = (refreshIndexState = false) => {
+      if (refreshIndexState) {
+        pendingIndexStateRefresh = true;
+      }
       if (catalogBumpTimer) return;
       catalogBumpTimer = setTimeout(() => {
         catalogBumpTimer = null;
+        const shouldRefreshIndexState = pendingIndexStateRefresh;
+        pendingIndexStateRefresh = false;
         setCatalogRevision((rev) => rev + 1);
         void loadPreflightSummary();
+        if (shouldRefreshIndexState) {
+          void refreshSystemIndexState();
+        }
       }, 250);
     };
 
@@ -1087,6 +1127,18 @@ export default function App() {
         const nextStatus = JSON.parse((ev as MessageEvent).data) as ServiceStatusSnapshot;
         const prevRun = prevActiveRunRef.current;
         prevActiveRunRef.current = nextStatus.activeRun;
+
+        const nextIndexerActive = Boolean(nextStatus.indexer?.active);
+        const nextIndexerCompleted = Number(nextStatus.indexer?.systemsCompleted ?? 0);
+        if (
+          prevIndexerActive !== null &&
+          ((prevIndexerActive && !nextIndexerActive) ||
+            (prevIndexerCompleted !== null && nextIndexerCompleted !== prevIndexerCompleted))
+        ) {
+          scheduleCatalogRefresh(true);
+        }
+        prevIndexerActive = nextIndexerActive;
+        prevIndexerCompleted = nextIndexerCompleted;
 
         setStatus(nextStatus);
         setConfig((prev) =>
@@ -1217,8 +1269,17 @@ export default function App() {
       }
     });
 
-    source.addEventListener('catalog_updated', () => {
-      scheduleCatalogRefresh();
+    source.addEventListener('catalog_updated', (ev) => {
+      let shouldRefreshIndexState = false;
+      try {
+        const payload = JSON.parse((ev as MessageEvent).data) as { reason?: string };
+        if (payload?.reason && INDEX_CURSOR_REFRESH_REASONS.has(payload.reason)) {
+          shouldRefreshIndexState = true;
+        }
+      } catch {
+        // Ignore malformed payload; still refresh catalog + preflight
+      }
+      scheduleCatalogRefresh(shouldRefreshIndexState);
     });
 
     source.addEventListener('runs_cleared', () => {
@@ -1241,7 +1302,14 @@ export default function App() {
       if (catalogBumpTimer) clearTimeout(catalogBumpTimer);
       source.close();
     };
-  }, [appAuthReadyAndUnlocked, loadInitialData, enqueueUnlockedTrophies, refreshAchievements]);
+  }, [
+    appAuthReadyAndUnlocked,
+    loadInitialData,
+    loadPreflightSummary,
+    refreshSystemIndexState,
+    enqueueUnlockedTrophies,
+    refreshAchievements,
+  ]);
 
   // Quietly load trophy progress on initial mount (never triggers toasts on startup)
   // and listen for client-reported achievement unlocks

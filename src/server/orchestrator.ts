@@ -114,6 +114,7 @@ import {
   diffRuntimeSyncSettings,
   diffSyncRules,
   doesCatalogReleaseMatchSyncRules,
+  findLocalCatalogCountForSystem,
   formatSyncRuleScopeSummary,
   isConsoleAllowedBySyncRules,
   isSyncRunEligibleForLiveRuleReload,
@@ -3691,6 +3692,7 @@ export class ScraperOrchestrator extends EventEmitter {
       };
 
       const indexedRestBases = new Set<string>();
+      const indexedRestBaseCursors = new Map<string, ReturnType<typeof buildUpdatedSystemIndexCursor>>();
       let totalNewDiscovered = 0;
       let totalExistingUpdated = 0;
       try {
@@ -3728,14 +3730,24 @@ export class ScraperOrchestrator extends EventEmitter {
             if (systemSignal.aborted || this.shuttingDown) {
               continue;
             }
-            if (restBase && indexedRestBases.has(restBase.toLowerCase())) {
+            const restBaseKey = restBase ? restBase.toLowerCase() : null;
+            if (restBaseKey && indexedRestBases.has(restBaseKey)) {
+              const sharedCursor = indexedRestBaseCursors.get(restBaseKey);
+              if (sharedCursor) {
+                updateSystemIndexCursor(systemSlug, sharedCursor);
+              }
               activeRun.completedSlugs.add(systemSlug);
               activeRun.systemsCompleted += 1;
               this.indexerState.systemsCompleted = activeRun.systemsCompleted;
               this.indexerState.systemsTotal = activeRun.systemsCompleted + activeRun.queue.length;
+              this.indexerState.remainingUnindexedSystems = this.computeRemainingUnindexedSystemsCount(
+                getInternalConfig(),
+              );
+              this.emitCatalogUpdated('indexer_system_completed');
+              this.emitStatus();
               continue;
             }
-            if (restBase) indexedRestBases.add(restBase.toLowerCase());
+            if (restBaseKey) indexedRestBases.add(restBaseKey);
 
             this.indexerState = {
               ...this.indexerState,
@@ -3750,7 +3762,7 @@ export class ScraperOrchestrator extends EventEmitter {
 
             const scanStartedAtIso = new Date().toISOString();
             let pagesForSystem = 0;
-            let postsForSystem = 0;
+            const seenUrlsForSystem = new Set<string>();
             let newPostsForSystem = 0;
             const res = await this.client.listConsoleReleasesViaWpRest(systemSlug, activeCfg, {
               modifiedAfterIso: planned.modifiedAfterIso,
@@ -3773,13 +3785,14 @@ export class ScraperOrchestrator extends EventEmitter {
                   if (systemSignal.aborted) return;
                   if (!post.link) continue;
                   const canonicalLink = post.link.split('#')[0];
+                  const isDuplicateInRun = seenUrlsForSystem.has(canonicalLink);
+                  seenUrlsForSystem.add(canonicalLink);
                   const existedBefore =
                     planned.strategy === 'delta'
                       ? Boolean(getRepositoryItemByRemoteUrl(canonicalLink))
                       : false;
                   upsertIndexedWpRelease(this.buildWpReleaseRecordInput(post, systemSlug, activeCfg));
-                  postsForSystem += 1;
-                  if (planned.strategy === 'delta') {
+                  if (planned.strategy === 'delta' && !isDuplicateInRun) {
                     if (existedBefore) {
                       totalExistingUpdated += 1;
                     } else {
@@ -3787,7 +3800,9 @@ export class ScraperOrchestrator extends EventEmitter {
                       totalNewDiscovered += 1;
                     }
                   }
-                  this.indexerState.indexedCount += 1;
+                  if (!isDuplicateInRun) {
+                    this.indexerState.indexedCount += 1;
+                  }
                 }
                 this.indexerState.currentPage = page;
                 this.indexerState.totalPages = totalPages;
@@ -3801,7 +3816,13 @@ export class ScraperOrchestrator extends EventEmitter {
               continue;
             }
 
+            const postsForSystem = seenUrlsForSystem.size;
             if (res.supported) {
+              const canonicalSystem = (canonicalizeSystemSlug(systemSlug) || systemSlug).toLowerCase();
+              const localCatalogCount = findLocalCatalogCountForSystem(
+                getCatalogReleaseCountsBySystem(),
+                canonicalSystem,
+              );
               const updatedCursor = buildUpdatedSystemIndexCursor({
                 existingCursor: planned.existingCursor,
                 strategy: planned.strategy,
@@ -3813,8 +3834,12 @@ export class ScraperOrchestrator extends EventEmitter {
                 pagesIndexed: res.pagesFetched || pagesForSystem,
                 completed: res.completed,
                 headerTotalPosts: res.totalWpPosts,
+                localCatalogCount,
               });
               updateSystemIndexCursor(systemSlug, updatedCursor);
+              if (restBaseKey) {
+                indexedRestBaseCursors.set(restBaseKey, updatedCursor);
+              }
               if (!res.completed) {
                 this.log(
                   'warn',
@@ -3835,6 +3860,7 @@ export class ScraperOrchestrator extends EventEmitter {
             this.indexerState.remainingUnindexedSystems = this.computeRemainingUnindexedSystemsCount(
               getInternalConfig(),
             );
+            this.emitCatalogUpdated('indexer_system_completed');
             this.emitStatus();
           } catch (sysErr) {
             if (!signal.aborted && systemAbort.signal.aborted) {
@@ -7616,7 +7642,7 @@ export class ScraperOrchestrator extends EventEmitter {
 
               const phase1ScanStartedAtIso = new Date().toISOString();
               let upsertedForConsole = 0;
-              let postsWithLinkForConsole = 0;
+              const seenUrlsForConsole = new Set<string>();
               const wpRes = await this.client.listConsoleReleasesViaWpRest(systemSlug, liveCfg, {
                 modifiedAfterIso: deltaCutoffIso,
                 signal,
@@ -7637,9 +7663,10 @@ export class ScraperOrchestrator extends EventEmitter {
                         recordObservedTimestamp(post.dateGmt);
                         recordObservedTimestamp(post.modifiedGmt);
                         if (!post.link) continue;
-                        const existingItem = getRepositoryItemByRemoteUrl(post.link.split('#')[0]);
+                        const canonicalLink = post.link.split('#')[0];
+                        seenUrlsForConsole.add(canonicalLink);
+                        const existingItem = getRepositoryItemByRemoteUrl(canonicalLink);
                         upsertIndexedWpRelease(this.buildWpReleaseRecordInput(post, systemSlug, liveCfg, run.id));
-                        postsWithLinkForConsole += 1;
                         if (!existingItem) {
                           upsertedForConsole += 1;
                           pageUpserted += 1;
@@ -7674,6 +7701,10 @@ export class ScraperOrchestrator extends EventEmitter {
                       newDeltaDiscoveredCount += upsertedForConsole;
                     }
                     const hasExplicitFilterNow = liveCfg.systemFilter.trim().length > 0;
+                    const localCatalogCount = findLocalCatalogCountForSystem(
+                      getCatalogReleaseCountsBySystem(),
+                      canonicalSlug,
+                    );
                     updateSystemIndexCursor(
                       canonicalSlug,
                       buildUpdatedSystemIndexCursor({
@@ -7681,14 +7712,17 @@ export class ScraperOrchestrator extends EventEmitter {
                         strategy: needsFullIndex ? 'full' : 'delta',
                         scope: hasExplicitFilterNow ? 'filtered' : 'full',
                         scanStartedAtIso: phase1ScanStartedAtIso,
-                        totalPostsFetched: postsWithLinkForConsole || wpRes.posts.length,
+                        totalPostsFetched: seenUrlsForConsole.size || wpRes.posts.length,
                         newPostsDiscovered: upsertedForConsole,
                         totalPagesFetched: wpRes.totalPages,
                         pagesIndexed: wpRes.pagesFetched,
                         completed: wpRes.completed,
                         headerTotalPosts: wpRes.totalWpPosts,
+                        localCatalogCount,
                       }),
                     );
+                    this.emitCatalogUpdated('sync_system_indexed');
+                    this.emitStatus();
                     if (!wpRes.completed) {
                       runLogger(
                         'warn',
@@ -8339,6 +8373,10 @@ export class ScraperOrchestrator extends EventEmitter {
               if (!isDryRun) {
                 const prevCursor = existingIndexState[canonicalSlug] ?? existingIndexState[systemSlug];
                 if (prevCursor?.fullyIndexed) {
+                  const localCatalogCount = findLocalCatalogCountForSystem(
+                    getCatalogReleaseCountsBySystem(),
+                    canonicalSlug,
+                  );
                   updateSystemIndexCursor(
                     canonicalSlug,
                     buildUpdatedSystemIndexCursor({
@@ -8352,8 +8390,11 @@ export class ScraperOrchestrator extends EventEmitter {
                       pagesIndexed: wpRes.pagesFetched,
                       completed: wpRes.completed,
                       headerTotalPosts: wpRes.totalWpPosts,
+                      localCatalogCount,
                     }),
                   );
+                  this.emitCatalogUpdated('sync_system_indexed');
+                  this.emitStatus();
                 }
                 if (wpRes.posts.length > 0) {
                   refreshedDeltaConsoles.push(canonicalSlug);

@@ -188,6 +188,7 @@ export function buildUpdatedSystemIndexCursor(params: {
   pagesIndexed: number;
   completed?: boolean;
   headerTotalPosts?: number | null;
+  localCatalogCount?: number | null;
 }): {
   lastIndexedAt: string;
   totalWpPosts: number;
@@ -207,15 +208,24 @@ export function buildUpdatedSystemIndexCursor(params: {
     pagesIndexed,
     completed = true,
     headerTotalPosts = null,
+    localCatalogCount = null,
   } = params;
 
   if (strategy === 'delta' && existingCursor?.fullyIndexed) {
     // If a delta pagination scan stopped early, keep the previous timestamp so missed pages are retried next time
     const nextIndexedAt =
       completed ? scanStartedAtIso : (existingCursor.lastIndexedAt || scanStartedAtIso);
+    const nextTotalPosts = Math.max(
+      0,
+      (existingCursor.totalWpPosts ?? 0) + Math.max(0, newPostsDiscovered),
+    );
+    const boundedDeltaPosts =
+      completed && typeof localCatalogCount === 'number' && Number.isFinite(localCatalogCount) && localCatalogCount > 0
+        ? Math.min(nextTotalPosts, localCatalogCount)
+        : nextTotalPosts;
     return {
       lastIndexedAt: nextIndexedAt,
-      totalWpPosts: Math.max(0, (existingCursor.totalWpPosts ?? 0) + Math.max(0, newPostsDiscovered)),
+      totalWpPosts: boundedDeltaPosts,
       totalPages: existingCursor.totalPages ?? (totalPagesFetched || pagesIndexed),
       pagesIndexed: existingCursor.pagesIndexed ?? pagesIndexed,
       fullyIndexed: true,
@@ -232,7 +242,7 @@ export function buildUpdatedSystemIndexCursor(params: {
     reachedAllPages &&
     (totalPostsFetched > 0 || resolvedPagesIndexed > 0 || hasHeaderZero);
 
-  const resolvedTotalPosts = isComplete
+  let resolvedTotalPosts = isComplete
     ? Math.max(0, totalPostsFetched)
     : Math.max(
         0,
@@ -240,6 +250,19 @@ export function buildUpdatedSystemIndexCursor(params: {
         typeof headerTotalPosts === 'number' && Number.isFinite(headerTotalPosts) ? headerTotalPosts : 0,
         existingCursor?.totalWpPosts ?? 0,
       );
+
+  // If a full scan completed cleanly across all pages, reconcile totalWpPosts with the actual
+  // deduplicated local SQLite row count for this console so WP pagination shifts or duplicate URLs
+  // never cause isSystemIndexCursorComplete() to immediately flag the console as unindexed.
+  if (
+    isComplete &&
+    typeof localCatalogCount === 'number' &&
+    Number.isFinite(localCatalogCount) &&
+    localCatalogCount > 0 &&
+    resolvedTotalPosts > localCatalogCount
+  ) {
+    resolvedTotalPosts = localCatalogCount;
+  }
 
   return {
     lastIndexedAt: scanStartedAtIso,

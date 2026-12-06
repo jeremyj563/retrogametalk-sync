@@ -4,6 +4,13 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.57.1] - 2026-12-06
+
+- Fixed target console index freshness counts (`Update Target Consoles`, `Update Targets`, `Index Consoles`, `Index Remaining`, and `Index X/Y fresh`) not decrementing live as each console finishes background indexing or sync discovery:
+  - **Per-Console Cursor Update Events (`orchestrator.ts`)**: Emitted `catalog_updated` (`indexer_system_completed` / `sync_system_indexed`) immediately after `updateSystemIndexCursor(...)` in the background catalog indexer, Full Sync Phase 1, and Incremental Sync—including zero-post delta checks and shared-`restBase` alias consoles—so frontend preflight freshness updates console-by-console instead of waiting until the entire run finishes.
+  - **Live Index Cursor State Sync (`App.tsx`)**: Refreshed `config.systemIndexState` (without disturbing unsaved form edits) whenever a console completes indexing or sync updates cursors, keeping **Catalog** (`Update Targets` / `Index Targets`), **Sync Rules** (`Update Target Consoles`), and **Sync** (`Index X/Y fresh`) badges synchronized in real time.
+  - **Pagination-Overlap Cursor Reconciliation (`catalogIndexerPlan.ts`, `orchestrator.ts`)**: Deduplicated per-console post URLs across WP REST pages and reconciled completed cursor `totalWpPosts` against the actual deduplicated SQLite row count so mid-scan WordPress pagination shifts never leave a freshly indexed console stuck marked as unindexed.
+
 ## [1.57.0] - 2026-12-06
 
 - Added live **Projected Disk Usage (After Queue)** across the sidebar telemetry, storage popover, and Sync dashboard so users can see at a glance how much space the current download queue will consume and whether it fits comfortably within available volume storage and the safety reserve:
