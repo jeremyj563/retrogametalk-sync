@@ -113,14 +113,14 @@ smb:
   # guardrail instead of hanging indefinitely. For older SMB2-only NAS appliances (e.g. WD My
   # Cloud Mirror), override `vers=3.0` with `vers=2.1`.
   mountOptions:
-    - dir_mode=0777
-    - file_mode=0666
-    - vers=3.0
-    - noserverino
-    - mfsymlinks
     - actimeo=30
-    - soft
+    - dir_mode=0777
     - echo_interval=15
+    - file_mode=0666
+    - mfsymlinks
+    - noserverino
+    - soft
+    - vers=3.0
   # Optional CIFS share authentication (`nodeStageSecretRef`).
   # Leave all fields empty for guest/anonymous intranet shares.
   credentials:

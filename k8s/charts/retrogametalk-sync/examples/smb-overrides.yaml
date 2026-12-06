@@ -49,14 +49,14 @@ smb:
   # Always Retain so chart upgrades/uninstalls never delete files on your NAS
   reclaimPolicy: Retain
   mountOptions:
-    - dir_mode=0777
-    - file_mode=0666
-    - vers=3.0            # Use vers=2.1 for older SMB2-only NAS devices (e.g. WD My Cloud Mirror)
-    - noserverino
-    - mfsymlinks
     - actimeo=30
-    - soft                # Return EHOSTDOWN/EIO cleanly instead of hanging indefinitely if NAS drops
+    - dir_mode=0777
     - echo_interval=15    # Detect dead SMB server in ~30s instead of Linux default ~120s
+    - file_mode=0666
+    - mfsymlinks
+    - noserverino
+    - soft                # Return EHOSTDOWN/EIO cleanly instead of hanging indefinitely if NAS drops
+    - vers=3.0            # Use vers=2.1 for older SMB2-only NAS devices (e.g. WD My Cloud Mirror)
   credentials:
     # Recommended: reference a pre-created Secret containing `username`, `password`, and optional `domain`:
     #   kubectl -n rgt-sync create secret generic rgt-smb-credentials \

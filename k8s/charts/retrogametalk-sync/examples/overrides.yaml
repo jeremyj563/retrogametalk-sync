@@ -23,14 +23,16 @@ smb:
   source: "//wdmycloudmirror.jerlyd.com/rgt-sync"
   mountPath: /mnt/roms
   mountOptions:
-  - dir_mode=0777
-  - file_mode=0666
-  - uid=100
-  - gid=101
-  - vers=2.1
-  - noserverino
-  - mfsymlinks
   - actimeo=30
+  - dir_mode=0777
+  - echo_interval=15
+  - file_mode=0666
+  - gid=101
+  - mfsymlinks
+  - noserverino
+  - soft
+  - uid=100
+  - vers=2.1
   credentials:
     username: ""
     password: ""
