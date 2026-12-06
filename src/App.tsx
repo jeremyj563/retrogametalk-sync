@@ -118,6 +118,7 @@ interface PendingNavIntent {
   section: NavSection;
   target: ConfigSectionTarget | null;
   historyDelta: number;
+  openFailedQueue?: boolean;
 }
 
 function BuildFooterMeta({
@@ -452,6 +453,8 @@ export default function App() {
       : null,
   );
   const configFocusNonceRef = useRef(initialRouteRef.current.target ? 1 : 0);
+  const [failedQueueFocusNonce, setFailedQueueFocusNonce] = useState<number | null>(null);
+  const failedQueueFocusCounterRef = useRef(0);
   const configPanelRef = useRef<ConfigPanelHandle | null>(null);
   const [configDirty, setConfigDirty] = useState<ConfigDirtyState>({
     isDirty: false,
@@ -1617,9 +1620,14 @@ export default function App() {
   }, [crtSettings]);
 
   const commitNavigation = useCallback(
-    (nextSection: NavSection, target: ConfigSectionTarget | null = null) => {
+    (
+      nextSection: NavSection,
+      target: ConfigSectionTarget | null = null,
+      options?: { openFailedQueue?: boolean },
+    ) => {
       const normalizedTarget =
         target && resolveSectionForTarget(target) === nextSection ? target : null;
+      const shouldOpenFailedQueue = Boolean(options?.openFailedQueue && nextSection === 'monitor');
 
       if (typeof window !== 'undefined') {
         const currentEntry: AppHistoryState = {
@@ -1644,7 +1652,13 @@ export default function App() {
         );
       }
 
-      if (normalizedTarget) {
+      if (shouldOpenFailedQueue) {
+        setConfigFocus(null);
+        pendingScrollRestoreRef.current = null;
+        failedQueueFocusCounterRef.current += 1;
+        setFailedQueueFocusNonce(failedQueueFocusCounterRef.current);
+      } else if (normalizedTarget) {
+        setFailedQueueFocusNonce(null);
         pendingScrollRestoreRef.current = null;
         configFocusNonceRef.current += 1;
         setConfigFocus({
@@ -1652,6 +1666,7 @@ export default function App() {
           nonce: configFocusNonceRef.current,
         });
       } else {
+        setFailedQueueFocusNonce(null);
         setConfigFocus(null);
         pendingScrollRestoreRef.current = { section: nextSection, scrollY: 0 };
       }
@@ -1736,6 +1751,25 @@ export default function App() {
     }));
     requestSectionChange('catalog');
   }, [requestSectionChange]);
+
+  const handleOpenFailedQueue = useCallback(() => {
+    if (isConfigSection(section) && configDirty.isDirty) {
+      setNavGuardError(null);
+      setPendingNavIntent({
+        section: 'monitor',
+        target: null,
+        historyDelta: 0,
+        openFailedQueue: true,
+      });
+      return;
+    }
+    if (section === 'monitor') {
+      failedQueueFocusCounterRef.current += 1;
+      setFailedQueueFocusNonce(failedQueueFocusCounterRef.current);
+      return;
+    }
+    commitNavigation('monitor', null, { openFailedQueue: true });
+  }, [section, configDirty.isDirty, commitNavigation]);
 
   const handleUpdateOutdatedOnDevice = useCallback(async () => {
     if (bulkInstaller.isBusy && !bulkInstaller.canAppendToQueue) {
@@ -1957,7 +1991,9 @@ export default function App() {
     if (intent.historyDelta !== 0) {
       window.history.go(intent.historyDelta);
     } else {
-      commitNavigation(intent.section, intent.target);
+      commitNavigation(intent.section, intent.target, {
+        openFailedQueue: Boolean(intent.openFailedQueue),
+      });
     }
   };
 
@@ -1971,7 +2007,9 @@ export default function App() {
     if (intent.historyDelta !== 0) {
       window.history.go(intent.historyDelta);
     } else {
-      commitNavigation(intent.section, intent.target);
+      commitNavigation(intent.section, intent.target, {
+        openFailedQueue: Boolean(intent.openFailedQueue),
+      });
     }
   };
 
@@ -2313,6 +2351,7 @@ export default function App() {
                 runs={runs}
                 sseConnected={sseConnected}
                 onReclaimSpaceInCatalog={handleOpenReclaimSpaceInCatalog}
+                onOpenFailedQueue={handleOpenFailedQueue}
               />
             )}
 
@@ -2390,6 +2429,7 @@ export default function App() {
                   logsClearedRevision={logsClearedRevision}
                   catalogRevision={catalogRevision}
                   activeRetryItemId={activeRetryItemId}
+                  failedQueueFocusNonce={failedQueueFocusNonce}
                   uiMotion={effectiveCrtSettings.uiMotion}
                   syncSpeedWave={effectiveCrtSettings.syncSpeedWave}
                   crtPalette={effectiveCrtSettings.palette}

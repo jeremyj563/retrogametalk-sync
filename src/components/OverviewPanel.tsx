@@ -93,6 +93,7 @@ interface OverviewPanelProps {
   logsClearedRevision?: number;
   catalogRevision: number;
   activeRetryItemId?: number | null;
+  failedQueueFocusNonce?: number | null;
   uiMotion?: CrtUiMotionLevel;
   syncSpeedWave?: boolean;
   crtPalette?: CrtPalette;
@@ -538,6 +539,7 @@ export function OverviewPanel({
   logsClearedRevision = 0,
   catalogRevision,
   activeRetryItemId = null,
+  failedQueueFocusNonce = null,
   uiMotion = 'low',
   syncSpeedWave = true,
   crtPalette = 'green',
@@ -565,8 +567,14 @@ export function OverviewPanel({
     entries: ActivityLogRecord[];
     clearedRev: number;
   } | null>(null);
-  const [failedQueueOpen, setFailedQueueOpen] = useState(false);
+  const [failedQueueOpen, setFailedQueueOpen] = useState(() => failedQueueFocusNonce !== null);
   const [autoScroll, setAutoScroll] = useState(true);
+
+  useEffect(() => {
+    if (failedQueueFocusNonce !== null) {
+      setFailedQueueOpen(true);
+    }
+  }, [failedQueueFocusNonce]);
   const [editingCutoff, setEditingCutoff] = useState(false);
   const [cutoffLocalInput, setCutoffLocalInput] = useState('');
   const [cutoffSaving, setCutoffSaving] = useState(false);
@@ -2930,6 +2938,7 @@ export function OverviewPanel({
         {/* Slide-Down Failed Queue Drawer */}
         <FailedQueueDrawer
           open={failedQueueOpen}
+          focusNonce={failedQueueFocusNonce}
           status={status}
           installer={installer}
           allowedReleaseTypes={config.allowedReleaseTypes}

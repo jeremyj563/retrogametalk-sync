@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.54.0] - 2026-12-05
+
+- Added one-click navigation from the left sidebar's **Catalog Health** error counter (`N err`) straight to the **Failed Queue** drawer on Sync:
+  - **Clickable Telemetry Error Deep-Link (`ServiceTelemetrySidebar.tsx`, `App.tsx`)**: When failed or partial releases exist, the **Catalog Health** row becomes an interactive button with a subtle `↗` indicator and tooltip prompt that switches to **Sync** (respecting the unsaved-changes guard on config views) and focuses the Failed Queue.
+  - **Smooth Scroll & CRT Spotlight Glow (`OverviewPanel.tsx`, `FailedQueueDrawer.tsx`, `index.css`)**: Automatically opens the **Failed Queue** drawer, smoothly scrolls it into view beneath the sticky header, and plays the app's fading CRT phosphor spotlight border/halo highlight upon arrival.
+
 ## [1.53.1] - 2026-12-05
 
 - Fixed Kubernetes liveness probe kills (`Exit Code 137` / `connection refused` on `/healthz`) on startup when mounting large pre-existing ROM libraries over SMB/CIFS shares:

@@ -498,6 +498,10 @@
   overflow: hidden;
 }
 
+.crt-accordion-grid[data-open="true"][data-settled="true"] > .crt-accordion-inner {
+  overflow: visible;
+}
+
 /* Mellow lazy-cached cover art cross-fade & smooth background indexer bar */
 .crt-cover-lazy {
   opacity: 0;

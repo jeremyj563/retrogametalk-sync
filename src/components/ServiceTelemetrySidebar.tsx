@@ -29,6 +29,7 @@ interface ServiceTelemetrySidebarProps {
   runs: SyncRunRecord[];
   sseConnected: boolean;
   onReclaimSpaceInCatalog?: () => void;
+  onOpenFailedQueue?: () => void;
 }
 
 function formatPacingCompact(ms: number): string {
@@ -43,6 +44,7 @@ export function ServiceTelemetrySidebar({
   runs,
   sseConnected,
   onReclaimSpaceInCatalog,
+  onOpenFailedQueue,
 }: ServiceTelemetrySidebarProps) {
   const [activeTopic, setActiveTopic] = useState<TelemetryTopicKey | null>(null);
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
@@ -133,12 +135,12 @@ export function ServiceTelemetrySidebar({
         : 'border-transparent text-crt-muted hover:bg-crt-elevated/55 hover:text-crt-text'
     }`;
 
-  const bindTopicHandlers = (topic: TelemetryTopicKey) => ({
-    tabIndex: 0,
+  const bindTopicHandlers = (topic: TelemetryTopicKey, interactive = false) => ({
+    ...(interactive ? {} : { tabIndex: 0 }),
     'aria-describedby': activeTopic === topic ? 'service-telemetry-tooltip' : undefined,
     onMouseEnter: () => setActiveTopic(topic),
     onFocus: () => setActiveTopic(topic),
-    onBlur: (e: React.FocusEvent<HTMLDivElement>) => {
+    onBlur: (e: React.FocusEvent<HTMLElement>) => {
       if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
         setActiveTopic((prev) => (prev === topic ? null : prev));
       }
@@ -214,29 +216,55 @@ export function ServiceTelemetrySidebar({
           </span>
         </div>
 
-        <div {...bindTopicHandlers('catalog')} className={rowClass('catalog')}>
-          <span className="truncate">Catalog Health</span>
-          <span className="flex items-center gap-1.5 tabular-nums whitespace-nowrap shrink-0">
-            <span className="text-crt-text">{mirroredCount.toLocaleString()}</span>
-            {status.totals.failedItems > 0 ? (
-              <>
-                <span aria-hidden="true" className="text-crt-muted/45">
-                  ·
-                </span>
-                <span className="text-crt-crimson">{status.totals.failedItems} err</span>
-              </>
-            ) : status.totals.queuedItems > 0 ? (
-              <>
-                <span aria-hidden="true" className="text-crt-muted/45">
-                  /
-                </span>
-                <span className="text-crt-muted">
-                  {status.totals.totalCatalogItems.toLocaleString()}
-                </span>
-              </>
-            ) : null}
-          </span>
-        </div>
+        {status.totals.failedItems > 0 && onOpenFailedQueue ? (
+          <button
+            type="button"
+            {...bindTopicHandlers('catalog', true)}
+            onClick={() => {
+              setActiveTopic(null);
+              onOpenFailedQueue();
+            }}
+            title={`Open Failed Queue (${status.totals.failedItems} failed/partial)`}
+            aria-label={`Catalog Health: ${mirroredCount.toLocaleString()} mirrored, ${status.totals.failedItems} error${status.totals.failedItems === 1 ? '' : 's'} — open Failed Queue`}
+            className={`group w-[calc(100%+0.5rem)] text-left ${rowClass('catalog')} cursor-pointer hover:border-crt-crimson/45 focus-visible:border-crt-crimson/70`}
+          >
+            <span className="truncate">Catalog Health</span>
+            <span className="flex items-center gap-1.5 tabular-nums whitespace-nowrap shrink-0">
+              <span className="text-crt-text">{mirroredCount.toLocaleString()}</span>
+              <span aria-hidden="true" className="text-crt-muted/45">
+                ·
+              </span>
+              <span className="inline-flex items-center gap-0.5 text-crt-crimson group-hover:underline underline-offset-2 decoration-crt-crimson/80">
+                <span>{status.totals.failedItems} err</span>
+                <ArrowUpRight className="h-3 w-3 shrink-0 opacity-80 group-hover:opacity-100 transition-opacity" />
+              </span>
+            </span>
+          </button>
+        ) : (
+          <div {...bindTopicHandlers('catalog')} className={rowClass('catalog')}>
+            <span className="truncate">Catalog Health</span>
+            <span className="flex items-center gap-1.5 tabular-nums whitespace-nowrap shrink-0">
+              <span className="text-crt-text">{mirroredCount.toLocaleString()}</span>
+              {status.totals.failedItems > 0 ? (
+                <>
+                  <span aria-hidden="true" className="text-crt-muted/45">
+                    ·
+                  </span>
+                  <span className="text-crt-crimson">{status.totals.failedItems} err</span>
+                </>
+              ) : status.totals.queuedItems > 0 ? (
+                <>
+                  <span aria-hidden="true" className="text-crt-muted/45">
+                    /
+                  </span>
+                  <span className="text-crt-muted">
+                    {status.totals.totalCatalogItems.toLocaleString()}
+                  </span>
+                </>
+              ) : null}
+            </span>
+          </div>
+        )}
 
         {(() => {
           const storageGuardrail = evaluateDiskSpaceGuardrail({
@@ -699,6 +727,12 @@ export function ServiceTelemetrySidebar({
                   </dd>
                 </div>
               </dl>
+              {status.totals.failedItems > 0 && onOpenFailedQueue && (
+                <div className="mt-2.5 pt-2 border-t border-crt-border flex items-center justify-between gap-2 text-[11px] font-mono text-crt-crimson">
+                  <span>Click to inspect in Failed Queue</span>
+                  <ArrowUpRight className="h-3 w-3 shrink-0" />
+                </div>
+              )}
             </>
           )}
 

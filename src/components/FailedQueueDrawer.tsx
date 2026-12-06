@@ -29,6 +29,7 @@ import { GameDetailDrawer, type GameDetailNavigation } from './GameDetailDrawer'
 
 interface FailedQueueDrawerProps {
   open: boolean;
+  focusNonce?: number | null;
   status: ServiceStatusSnapshot;
   installer?: BulkStorageInstallerController;
   allowedReleaseTypes?: string[];
@@ -42,6 +43,7 @@ interface FailedQueueDrawerProps {
 
 export function FailedQueueDrawer({
   open,
+  focusNonce = null,
   status,
   installer,
   allowedReleaseTypes,
@@ -67,13 +69,19 @@ export function FailedQueueDrawer({
 
   const [rendered, setRendered] = useState(open);
   const [expanded, setExpanded] = useState(false);
+  const [accordionSettled, setAccordionSettled] = useState(false);
+  const [spotlightNonce, setSpotlightNonce] = useState<number | null>(null);
 
   const reqSeqRef = useRef(0);
   const detailReqSeqRef = useRef(0);
   const activeDetailIdRef = useRef<number | null>(null);
   const lastHandledRevisionRef = useRef(catalogRevision);
+  const lastHandledFocusNonceRef = useRef<number | null>(null);
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
   const hasLoadedOnceRef = useRef(false);
   const accordionRef = useRef<HTMLDivElement | null>(null);
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const closeTimerRef = useRef<number | null>(null);
 
   useEffect(() => {
@@ -367,10 +375,63 @@ export function FailedQueueDrawer({
     };
   }, [open, rendered]);
 
+  useEffect(() => {
+    if (!open || !expanded) {
+      setAccordionSettled(false);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      setAccordionSettled(true);
+    }, 320);
+    return () => window.clearTimeout(timer);
+  }, [open, expanded]);
+
+  useEffect(() => {
+    if (focusNonce === null || !open || !rendered) return;
+    if (lastHandledFocusNonceRef.current === focusNonce) return;
+    lastHandledFocusNonceRef.current = focusNonce;
+
+    setSpotlightNonce(focusNonce);
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      typeof window.matchMedia === 'function' &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+    let rafId = 0;
+    const scrollToPanel = () => {
+      rafId = window.requestAnimationFrame(() => {
+        const targetEl = panelRef.current ?? accordionRef.current;
+        if (!targetEl) return;
+        const stickyHeader = document.querySelector('header');
+        const headerHeight = stickyHeader ? stickyHeader.getBoundingClientRect().height : 68;
+        const topOffset = headerHeight + 20;
+        const elementTop = targetEl.getBoundingClientRect().top + window.scrollY;
+        window.scrollTo({
+          top: Math.max(0, elementTop - topOffset),
+          behavior: prefersReducedMotion ? 'auto' : 'smooth',
+        });
+      });
+    };
+
+    const scrollTimer = window.setTimeout(scrollToPanel, expandedRef.current ? 0 : 140);
+    const clearTimer = window.setTimeout(() => {
+      setSpotlightNonce((current) => (current === focusNonce ? null : current));
+    }, 2600);
+
+    return () => {
+      window.clearTimeout(scrollTimer);
+      window.clearTimeout(clearTimer);
+      if (rafId) window.cancelAnimationFrame(rafId);
+    };
+  }, [focusNonce, open, rendered]);
+
   const handleAccordionTransitionEnd = (e: React.TransitionEvent<HTMLDivElement>) => {
     if (e.target !== accordionRef.current) return;
     if (e.propertyName !== 'grid-template-rows') return;
-    if (!open) {
+    if (open && expanded) {
+      setAccordionSettled(true);
+    } else if (!open) {
       if (closeTimerRef.current !== null) {
         window.clearTimeout(closeTimerRef.current);
         closeTimerRef.current = null;
@@ -514,6 +575,7 @@ export function FailedQueueDrawer({
       <div
         ref={accordionRef}
         data-open={expanded ? 'true' : 'false'}
+        data-settled={accordionSettled ? 'true' : 'false'}
         aria-hidden={!open}
         inert={!open}
         onTransitionEnd={handleAccordionTransitionEnd}
@@ -521,14 +583,22 @@ export function FailedQueueDrawer({
       >
         <div className="crt-accordion-inner">
           {rendered && (
-            <div className="pt-6">
-              <section
-                aria-label="Failed Queue Drawer"
-                className="relative crt-panel-living border border-crt-border bg-crt-surface rounded-md overflow-hidden"
-              >
-                <div aria-hidden="true" className="crt-edge-beam">
-                  <span />
-                </div>
+            <div ref={panelRef} className="pt-6">
+              <div className="relative">
+                {spotlightNonce !== null && (
+                  <div
+                    key={`failedQueue-${spotlightNonce}`}
+                    aria-hidden="true"
+                    className="pointer-events-none absolute -inset-px rounded-md z-20 crt-section-spotlight"
+                  />
+                )}
+                <section
+                  aria-label="Failed Queue Drawer"
+                  className="relative crt-panel-living border border-crt-border bg-crt-surface rounded-md overflow-hidden"
+                >
+                  <div aria-hidden="true" className="crt-edge-beam">
+                    <span />
+                  </div>
         {/* Drawer Header Bar */}
         <div className="px-5 py-4 border-b border-crt-border flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
           <div className="space-y-0.5 min-w-0">
@@ -1044,7 +1114,8 @@ export function FailedQueueDrawer({
             </table>
           </div>
         )}
-              </section>
+                </section>
+              </div>
             </div>
           )}
         </div>
