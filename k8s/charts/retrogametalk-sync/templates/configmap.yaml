@@ -8,7 +8,7 @@ data:
   NODE_ENV: "production"
   PORT: {{ .Values.scraper.port | quote }}
   DATA_DIR: {{ .Values.scraper.dataDir | quote }}
-  DOWNLOAD_DIR: {{ .Values.scraper.downloadDir | quote }}
+  DOWNLOAD_DIR: {{ include "retrogametalk-sync.downloadDir" . | quote }}
   RGT_BASE_URL: {{ .Values.scraper.baseUrl | quote }}
   RGT_LOGIN_URL: {{ .Values.scraper.loginUrl | quote }}
   {{- if .Values.scraper.gitUrl }}

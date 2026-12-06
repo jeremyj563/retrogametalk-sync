@@ -19,3 +19,13 @@ Health & metrics endpoints:
   Liveness:  /healthz
   Readiness: /readyz
   Metrics:   /metrics
+
+Storage layout:
+  SQLite / App Data (DATA_DIR): {{ .Values.scraper.dataDir }}
+  ROM / ISO Mirror (DOWNLOAD_DIR): {{ include "retrogametalk-sync.downloadDir" . }}
+{{- if .Values.smb.enabled }}
+{{- $csiDriver := index .Values "csi-driver-smb" | default dict }}
+  SMB / CIFS ROM Share: {{ if .Values.smb.existingClaim }}existing PVC "{{ .Values.smb.existingClaim }}"{{ else }}{{ include "retrogametalk-sync.smbSource" . }}{{ end }} -> {{ .Values.smb.mountPath }}
+  Bundled csi-driver-smb subchart: {{ if $csiDriver.enabled }}enabled (v1.20.4){{ else }}disabled (using cluster-wide smb.csi.k8s.io driver){{ end }}
+{{- end }}
+

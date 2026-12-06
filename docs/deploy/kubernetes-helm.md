@@ -119,9 +119,64 @@ helm upgrade --install rgt-sync ./k8s/charts/retrogametalk-sync \
 
 ---
 
-## 4. Horizontal Console Sharding (`ReadWriteMany`)
+## 4. Storing ROMs on an Intranet CIFS/SMB Share (`csi-driver-smb`)
 
-Operators mirroring multi-terabyte collections can run separate Helm releases per console group against shared `ReadWriteMany` storage (using `persistence.existingClaim`), passing distinct `scraper.systemFilter` allowlists:
+The chart includes the official Kubernetes [`csi-driver-smb`](https://github.com/kubernetes-csi/csi-driver-smb) (`v1.20.4`) chart as an **opt-in subchart** plus static `PersistentVolume` / `PersistentVolumeClaim` templates so mirrored ROMs and ISOs can be written directly to an intranet NAS (TrueNAS, Synology, Unraid, Samba, or Windows file server).
+
+> [!IMPORTANT]
+> **SQLite stays on cluster storage:** When `smb.enabled: true`, the SMB share is mounted at `/mnt/roms` and `DOWNLOAD_DIR` automatically resolves to `/mnt/roms`, while `DATA_DIR` (`/run/repo/.rgt-data` — containing `scraper.db`, `.keyfile`, `cookies.json`, and the cover cache) remains on the local cluster PVC (`/run/repo`). Keeping SQLite off CIFS avoids SMB WAL locking and database corruption.
+
+### Choosing Between Bundled vs. Cluster-Wide `csi-driver-smb`
+
+Two independent toggles control the CSI driver and the ROM share:
+
+| Scenario | `csi-driver-smb.enabled` | `smb.enabled` | Behavior |
+| --- | --- | --- | --- |
+| Default (cluster PVC only) | `false` | `false` | No CSI driver or SMB resources created; ROMs & SQLite stay on `/run/repo`. |
+| Cluster does **not** have `csi-driver-smb` | `true` | `true` | Installs `csi-driver-smb` `v1.20.4` subchart alongside the app and mounts the static SMB PV/PVC at `/mnt/roms`. |
+| Cluster **already** runs `csi-driver-smb` | `false` | `true` | Skips duplicate CSI DaemonSets and mounts the static SMB PV/PVC via the cluster's existing `smb.csi.k8s.io` driver. |
+
+### Quick Setup Using `examples/smb-overrides.yaml`
+
+1. Create a Kubernetes Secret with your NAS credentials *(recommended over inline passwords; omit for guest shares)*:
+
+```bash
+kubectl --namespace rgt-sync create secret generic rgt-smb-credentials \
+  --from-literal=username="roms-user" \
+  --from-literal=password="change-me"
+```
+
+2. Customize [`k8s/charts/retrogametalk-sync/examples/smb-overrides.yaml`](../../k8s/charts/retrogametalk-sync/examples/smb-overrides.yaml) with your `smb.source` (e.g., `//192.168.1.50/roms`), optional `smb.subDir`, and `csi-driver-smb.enabled` toggle.
+
+3. Install or upgrade the chart:
+
+```bash
+# Option A: Install from GHCR OCI release (csi-driver-smb v1.20.4 is already bundled)
+helm upgrade --install rgt-sync oci://ghcr.io/jeremyj563/charts/retrogametalk-sync \
+  --namespace rgt-sync \
+  --create-namespace \
+  -f my-smb-values.yaml
+
+# Option B: Install from a local git clone (fetch subchart first if csi-driver-smb.enabled=true)
+helm dependency update ./k8s/charts/retrogametalk-sync
+helm upgrade --install rgt-sync ./k8s/charts/retrogametalk-sync \
+  --namespace rgt-sync \
+  --create-namespace \
+  -f my-smb-values.yaml
+```
+
+### NAS Permissions & Distribution Notes
+
+- **Non-Root Container Compatibility:** The container runs as an unprivileged Alpine system user (`rgt`) and CIFS ignores Kubernetes `fsGroup`. Default `smb.mountOptions` (`dir_mode=0777`, `file_mode=0666`, `vers=3.0`, `noserverino`, `mfsymlinks`) work out of the box across TrueNAS, Synology, Unraid, Samba, and Windows shares. Hardened clusters can override `smb.mountOptions` with explicit `uid=` / `gid=` paired with `podSecurityContext`.
+- **Safe Uninstalls:** The static SMB `PersistentVolume` uses `persistentVolumeReclaimPolicy: Retain` by default so `helm uninstall` never deletes files on your NAS.
+- **Pre-Existing SMB PVC:** If you manage SMB PVs/PVCs externally, set `smb.enabled: true` and `smb.existingClaim: <pvc-name>` to bypass PV/PVC/Secret creation.
+- **k3s / MicroK8s / Talos:** Nodes need Linux kernel CIFS support (`cifs` module). Any upstream `csi-driver-smb` chart settings (for example `csi-driver-smb.linux.kubelet: /var/snap/microk8s/common/var/lib/kubelet` on MicroK8s) can be passed directly under `csi-driver-smb:` in your values file.
+
+---
+
+## 5. Horizontal Console Sharding (`ReadWriteMany`)
+
+Operators mirroring multi-terabyte collections can run separate Helm releases per console group against shared `ReadWriteMany` storage (using `persistence.existingClaim` or `smb.existingClaim`), passing distinct `scraper.systemFilter` allowlists:
 
 ```bash
 # Release 1: Cartridge consoles
@@ -139,15 +194,15 @@ helm install rgt-optical ./k8s/charts/retrogametalk-sync \
 
 ---
 
-## 5. Health Probes & Prometheus Metrics
+## 6. Health Probes & Prometheus Metrics
 
 - **Liveness Probe:** `GET /healthz` (`initialDelaySeconds: 10`, `periodSeconds: 30`)
-- **Readiness Probe:** `GET /readyz` — checks SQLite readiness and confirms `/run/repo` is writable (returns `503` if your CSI/NFS storage disconnects)
+- **Readiness Probe:** `GET /readyz` — checks SQLite readiness (`DATA_DIR`) and confirms `DOWNLOAD_DIR` (`/run/repo`, or `/mnt/roms` when SMB is enabled) is writable (returns `503` if your PVC or CIFS/SMB share disconnects or is read-only)
 - **Prometheus Metrics:** `GET /metrics` (`prometheus.io/scrape: "true"`, port `3000`, path `/metrics` automatically annotated on Pod templates)
 
 ---
 
-## 6. Upgrading & Uninstalling
+## 7. Upgrading & Uninstalling
 
 ```bash
 # Upgrade an existing release
@@ -155,6 +210,6 @@ helm upgrade rgt-sync ./k8s/charts/retrogametalk-sync \
   --namespace rgt-sync \
   -f my-values.yaml
 
-# Uninstall (PVC is retained by Kubernetes unless deleted explicitly)
+# Uninstall (PVCs and retained SMB PVs are preserved unless deleted explicitly)
 helm uninstall rgt-sync --namespace rgt-sync
 ```

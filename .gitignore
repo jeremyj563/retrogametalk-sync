@@ -15,3 +15,8 @@ docs/assets/screenshots/
 # Transient AI Studio chat-uploaded screenshot attachments
 public/assets/aistudio/
 
+# Downloaded Helm subchart archives & lockfiles (fetched by `helm dependency update`)
+k8s/charts/*/charts/
+k8s/charts/*/Chart.lock
+
+

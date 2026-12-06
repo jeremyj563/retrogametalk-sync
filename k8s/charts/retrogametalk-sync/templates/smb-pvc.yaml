@@ -1,0 +1,17 @@
+{{- if and .Values.smb.enabled (not .Values.smb.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "retrogametalk-sync.smbPvcName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "retrogametalk-sync.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - {{ .Values.smb.accessMode | quote }}
+  storageClassName: ""
+  volumeName: {{ include "retrogametalk-sync.smbPvName" . | quote }}
+  resources:
+    requests:
+      storage: {{ .Values.smb.size | quote }}
+{{- end }}

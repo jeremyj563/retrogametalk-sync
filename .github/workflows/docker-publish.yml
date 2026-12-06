@@ -57,7 +57,41 @@ jobs:
           xmllint --noout deploy/unraid/retrogametalk-sync.xml deploy/unraid/ca_profile.xml
           docker compose -f docker-compose.yml config -q
           docker compose -f deploy/truenas/docker-compose.yaml config -q
+          helm dependency update k8s/charts/retrogametalk-sync
           helm lint k8s/charts/retrogametalk-sync
+          helm lint k8s/charts/retrogametalk-sync -f k8s/charts/retrogametalk-sync/examples/smb-overrides.yaml
+          # Verify default rendering (SMB off) keeps DOWNLOAD_DIR on /run/repo without SMB PV
+          helm template rgt-sync k8s/charts/retrogametalk-sync --namespace rgt-sync | grep -q 'DOWNLOAD_DIR: "/run/repo"'
+          ! helm template rgt-sync k8s/charts/retrogametalk-sync --namespace rgt-sync | grep -q 'kind: PersistentVolume$'
+          # Verify SMB static PV/PVC + inline credentials + subDir + auto DOWNLOAD_DIR
+          SMB_INLINE="$(helm template rgt-sync k8s/charts/retrogametalk-sync --namespace rgt-sync \
+            --set smb.enabled=true \
+            --set smb.source=//192.168.1.50/roms \
+            --set smb.subDir=retrogametalk \
+            --set smb.credentials.username=retro \
+            --set smb.credentials.password=secret)"
+          printf '%s\n' "$SMB_INLINE" | grep -q 'driver: smb.csi.k8s.io'
+          printf '%s\n' "$SMB_INLINE" | grep -q 'source: "//192.168.1.50/roms/retrogametalk"'
+          printf '%s\n' "$SMB_INLINE" | grep -q 'DOWNLOAD_DIR: "/mnt/roms"'
+          printf '%s\n' "$SMB_INLINE" | grep -q 'name: "rgt-sync-retrogametalk-sync-smb-credentials"'
+          # Verify SMB with existingSecret + bundled csi-driver-smb subchart enabled
+          SMB_BUNDLED="$(helm template rgt-sync k8s/charts/retrogametalk-sync --namespace rgt-sync \
+            -f k8s/charts/retrogametalk-sync/examples/smb-overrides.yaml)"
+          printf '%s\n' "$SMB_BUNDLED" | grep -q 'kind: CSIDriver'
+          printf '%s\n' "$SMB_BUNDLED" | grep -q 'name: "rgt-smb-credentials"'
+          # Verify SMB with existingClaim skips PV/PVC creation
+          ! helm template rgt-sync k8s/charts/retrogametalk-sync --namespace rgt-sync \
+            --set smb.enabled=true \
+            --set smb.existingClaim=preexisting-smb-pvc | grep -q 'kind: PersistentVolume$'
+          # Verify SMB guest share omits nodeStageSecretRef
+          ! helm template rgt-sync k8s/charts/retrogametalk-sync --namespace rgt-sync \
+            --set smb.enabled=true \
+            --set smb.source=//192.168.1.50/guest-roms | grep -q 'nodeStageSecretRef:'
+          # Verify SMB enabled without source or existingClaim fails fast
+          if helm template rgt-sync k8s/charts/retrogametalk-sync --namespace rgt-sync --set smb.enabled=true >/dev/null 2>&1; then
+            echo "::error::Expected helm template to fail when smb.enabled=true without smb.source or smb.existingClaim"
+            exit 1
+          fi
 
   release:
     name: Validate SemVer, Tag & Create GitHub Release
@@ -525,6 +559,7 @@ jobs:
           CHART_TGZ="/tmp/helm-dist/retrogametalk-sync-${CHART_SEMVER}.tgz"
           echo "${{ secrets.GITHUB_TOKEN }}" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
           mkdir -p /tmp/helm-dist
+          helm dependency update k8s/charts/retrogametalk-sync
           helm package k8s/charts/retrogametalk-sync -d /tmp/helm-dist
           helm push "${CHART_TGZ}" "oci://ghcr.io/${REPO_OWNER}/charts"
           if gh release view "${CHART_SEMVER}" >/dev/null 2>&1; then

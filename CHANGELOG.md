@@ -4,6 +4,13 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.53.0] - 2026-12-05
+
+- Added the official Kubernetes **`csi-driver-smb` (`v1.20.4`)** Helm chart as an optional subchart alongside static CIFS/SMB volume templates for storing mirrored ROMs and ISOs on an intranet NAS share:
+  - **Independent Subchart & SMB Volume Toggles (`Chart.yaml`, `values.yaml`)**: Added `csi-driver-smb.enabled` (default `false`, gated via Helm `condition`) separately from `smb.enabled` (default `false`), allowing clusters without the driver to install it automatically and clusters already running `csi-driver-smb` to mount shares without duplicating CSI DaemonSets.
+  - **Split Storage Architecture (`smb-pv.yaml`, `smb-pvc.yaml`, `smb-secret.yaml`, `statefulset.yaml`, `configmap.yaml`, `_helpers.tpl`, `NOTES.txt`)**: Provisions a static `smb.csi.k8s.io` `PersistentVolume` (`Retain` reclaim policy, non-root `rgt`-compatible CIFS `mountOptions`, optional `smb.subDir`, and support for `existingSecret`, inline credentials, guest shares, or `existingClaim`) mounted at `/mnt/roms` with automatic `DOWNLOAD_DIR` routing, while keeping SQLite (`DATA_DIR=/run/repo/.rgt-data`) safely on the cluster PVC.
+  - **CI Packaging, Examples & Docs (`.github/workflows/docker-publish.yml`, `examples/smb-overrides.yaml`, `docs/deploy/kubernetes-helm.md`)**: Updated CI validation and chart publishing to run `helm dependency update` before linting, template matrix checks, and packaging so GHCR OCI and `.tgz` releases bundle `csi-driver-smb-1.20.4` out of the box.
+
 ## [1.52.1] - 2026-12-05
 
 - Added Previous / Next cycling (`1 / N ‹ ›` + `←` / `→` arrow keys) inside the Sync page's **Game Details Drawer** so users can step directly through all currently downloading releases while keeping the fanned download deck synchronized behind the drawer (`OverviewPanel.tsx`, `parallelReleaseDeck.ts`).

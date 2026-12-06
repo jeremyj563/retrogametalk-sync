@@ -1,0 +1,37 @@
+{{- if and .Values.smb.enabled (not .Values.smb.existingClaim) }}
+{{- if not .Values.smb.source }}
+{{- fail "smb.source is required when smb.enabled=true and smb.existingClaim is empty (e.g. //192.168.1.50/roms)" }}
+{{- end }}
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: {{ include "retrogametalk-sync.smbPvName" . }}
+  annotations:
+    pv.kubernetes.io/provisioned-by: smb.csi.k8s.io
+  labels:
+    {{- include "retrogametalk-sync.labels" . | nindent 4 }}
+spec:
+  capacity:
+    storage: {{ .Values.smb.size | quote }}
+  accessModes:
+    - {{ .Values.smb.accessMode | quote }}
+  persistentVolumeReclaimPolicy: {{ .Values.smb.reclaimPolicy | default "Retain" }}
+  storageClassName: ""
+  claimRef:
+    namespace: {{ .Release.Namespace | quote }}
+    name: {{ include "retrogametalk-sync.smbPvcName" . | quote }}
+  {{- with .Values.smb.mountOptions }}
+  mountOptions:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  csi:
+    driver: smb.csi.k8s.io
+    volumeHandle: {{ include "retrogametalk-sync.smbVolumeHandle" . | quote }}
+    volumeAttributes:
+      source: {{ include "retrogametalk-sync.smbSource" . | quote }}
+    {{- if eq (include "retrogametalk-sync.smbHasCredentials" .) "true" }}
+    nodeStageSecretRef:
+      name: {{ include "retrogametalk-sync.smbSecretName" . | quote }}
+      namespace: {{ include "retrogametalk-sync.smbSecretNamespace" . | quote }}
+    {{- end }}
+{{- end }}

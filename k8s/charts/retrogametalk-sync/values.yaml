@@ -58,6 +58,72 @@ persistence:
   # Mount path inside the container
   mountPath: /run/repo
 
+# Optional official Kubernetes SMB CSI driver subchart (kubernetes-csi/csi-driver-smb v1.20.4).
+# Enable this if your cluster does not already run `csi-driver-smb` cluster-wide.
+# Any upstream `csi-driver-smb` chart values (such as `linux.kubelet` for k3s/MicroK8s or
+# `windows.enabled`) can be nested directly under this key.
+csi-driver-smb:
+  enabled: false
+  # Example overrides for common Kubernetes distributions:
+  # windows:
+  #   enabled: false
+  # linux:
+  #   kubelet: /var/lib/kubelet   # For MicroK8s use /var/snap/microk8s/common/var/lib/kubelet
+
+# Optional intranet CIFS/SMB share for storing mirrored ROMs/ISOs (via `smb.csi.k8s.io`).
+# Independent of `csi-driver-smb.enabled` so clusters with an existing cluster-wide SMB CSI
+# driver can mount shares without deploying duplicate CSI DaemonSets.
+# SQLite state (`scraper.dataDir`, `.keyfile`, `cookies.json`, cover cache) remains safely
+# on the local cluster PVC (`persistence.mountPath`) to avoid SMB SQLite WAL locking issues.
+smb:
+  # Set to true to mount an intranet CIFS/SMB share for ROM/ISO storage
+  enabled: false
+  # Required when `smb.enabled=true` and `smb.existingClaim` is empty.
+  # UNC path to the existing intranet share (e.g. "//192.168.1.50/roms" or "//nas.local/games")
+  source: ""
+  # Optional subdirectory inside `smb.source` (e.g. "retrogametalk" -> "//192.168.1.50/roms/retrogametalk")
+  subDir: ""
+  # Container mount path for the SMB share. When `smb.enabled=true` and `scraper.downloadDir`
+  # is left at default `/run/repo`, `DOWNLOAD_DIR` automatically resolves to this path.
+  mountPath: /mnt/roms
+  # Declared PV/PVC capacity (Kubernetes requires a size even though SMB shares use NAS capacity)
+  size: 500Gi
+  # Access mode for the static SMB PV and PVC (CIFS shares support ReadWriteMany)
+  accessMode: ReadWriteMany
+  # PersistentVolume reclaim policy ("Retain" ensures chart uninstalls never touch NAS files)
+  reclaimPolicy: Retain
+  # Optional pre-existing SMB PersistentVolumeClaim name. When set, skips PV/PVC/Secret creation.
+  existingClaim: ""
+  # Optional custom cluster-scoped PersistentVolume name (defaults to "<namespace>-<fullname>-smb")
+  pvName: ""
+  # Optional unique CSI volumeHandle (defaults to "<namespace>#<fullname>#smb-roms")
+  volumeHandle: ""
+  # CIFS mount options passed to `mount.cifs`.
+  # Default permissive file/dir modes allow the container's non-root `rgt` system user to write
+  # and rename `.part` downloads across TrueNAS, Synology, Unraid, Samba, and Windows shares
+  # (CIFS ignores Kubernetes `fsGroup`). Hardened clusters can override with explicit `uid=`/`gid=`
+  # paired with `podSecurityContext`.
+  mountOptions:
+    - dir_mode=0777
+    - file_mode=0666
+    - vers=3.0
+    - noserverino
+    - mfsymlinks
+  # Optional CIFS share authentication (`nodeStageSecretRef`).
+  # Leave all fields empty for guest/anonymous intranet shares.
+  credentials:
+    # Name of an existing Kubernetes Secret with keys `username`, `password`, and optional `domain`.
+    # Recommended for GitOps / SealedSecrets / ExternalSecrets.
+    existingSecret: ""
+    # Namespace of `existingSecret` (defaults to the Helm release namespace)
+    existingSecretNamespace: ""
+    # Inline SMB username (creates a chart-managed Secret when `existingSecret` is empty)
+    username: ""
+    # Inline SMB password
+    password: ""
+    # Optional Active Directory / Samba workgroup domain
+    domain: ""
+
 # RetroGameTalk credentials and SQLite encryption key.
 # Leave username/password empty if you prefer configuring them interactively in the UI.
 credentials:
