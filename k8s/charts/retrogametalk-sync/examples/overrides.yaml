@@ -18,8 +18,6 @@ scraper:
   debug: true
 csi-driver-smb:
   enabled: true
-  windows:
-    enabled: false
 smb:
   enabled: true
   source: "//wdmycloudmirror.jerlyd.com/rgt-sync"
