@@ -39,6 +39,7 @@ import {
   listReleasesNeedingRetry,
   listSyncRuns,
   markCatalogItemsQueuedDetailed,
+  markCatalogItemsQueuedDetailedAsync,
   markCatalogReleaseFailed,
   markCatalogReleaseRemoteChecked,
   markReleaseFileQueuedForRetry,
@@ -141,8 +142,10 @@ import {
   DiskSpaceGuardrailError,
   evaluateDiskSpaceGuardrail,
   type DiskSpaceEvaluation,
+  type QueuedReleaseByteEntry,
 } from '../shared/diskGuardrails.ts';
 import {
+  DEFAULT_STORAGE_PROBE_TIMEOUT_MS,
   STORAGE_RECOVERY_POLL_INTERVAL_MS,
   StorageUnavailableGuardrailError,
   toStorageGuardrailError,
@@ -671,6 +674,11 @@ export class ScraperOrchestrator extends EventEmitter {
   private queueAutoResumeStatus: QueueAutoResumeStatus = { ...IDLE_QUEUE_AUTO_RESUME_STATUS };
   private stopRequestedByUser = false;
   private shutdownSignal: string | null = null;
+  private queuedByteEntriesCache: {
+    entries: QueuedReleaseByteEntry[];
+    fetchedAtMs: number;
+    queuedItemsCount: number;
+  } | null = null;
 
   private subscribeRuntimeConfig = (listener: () => void): (() => void) => {
     this.runtimeConfigListeners.add(listener);
@@ -1151,11 +1159,36 @@ export class ScraperOrchestrator extends EventEmitter {
     if (reason === 'file_downloaded' || reason === 'deleted' || reason === 'file_skipped') {
       this.diskStatsDirty = true;
     }
+    if (reason !== 'ratings_updated' && reason !== 'indexer_page') {
+      this.queuedByteEntriesCache = null;
+    }
     this.emit('catalog_updated', {
       reason,
       itemId: itemId ?? null,
       timestamp: new Date().toISOString(),
     });
+  }
+
+  private getCachedQueuedReleaseByteEntries(queuedItemsCount: number): QueuedReleaseByteEntry[] {
+    if (queuedItemsCount <= 0) {
+      this.queuedByteEntriesCache = null;
+      return [];
+    }
+    const now = Date.now();
+    if (
+      this.queuedByteEntriesCache &&
+      this.queuedByteEntriesCache.queuedItemsCount === queuedItemsCount &&
+      now - this.queuedByteEntriesCache.fetchedAtMs < 10_000
+    ) {
+      return this.queuedByteEntriesCache.entries;
+    }
+    const entries = listQueuedReleaseByteEntries();
+    this.queuedByteEntriesCache = {
+      entries,
+      fetchedAtMs: now,
+      queuedItemsCount,
+    };
+    return entries;
   }
 
   evaluateAndEmitAchievements(): void {
@@ -1964,9 +1997,12 @@ export class ScraperOrchestrator extends EventEmitter {
     const cfg = getInternalConfig();
     const schema = getSchemaMigrationReport();
     // Keep /readyz strictly below Kubernetes readiness probe timeoutSeconds (10s default,
-    // 5s on older chart installs) while relying on StorageHealthProber's 2-strike hysteresis
-    // so a single slow NAS flush keeps the pod Ready instead of tripping a 503 ingress drop.
-    const health = await this.storageProber.probe(cfg.downloadDir, { timeoutMs: 4_000 });
+    // 5s on older chart installs) while preserving the full 8s/16s confirmation hysteresis
+    // so brief NAS writeback flushes never cause false STORAGE_PROBE_TIMEOUT flaps or 503 drops.
+    const health = await this.storageProber.probe(cfg.downloadDir, {
+      timeoutMs: 4_000,
+      confirmTimeoutMs: DEFAULT_STORAGE_PROBE_TIMEOUT_MS,
+    });
     return {
       podId: POD_ID,
       writable: health.writable,
@@ -3297,7 +3333,7 @@ export class ScraperOrchestrator extends EventEmitter {
     const queuedByteSummary =
       totals.queuedItems > 0
         ? adjustQueuedBytesForActiveTransfers(
-            listQueuedReleaseByteEntries(),
+            this.getCachedQueuedReleaseByteEntries(totals.queuedItems),
             orderedActiveTransfers,
           )
         : { queuedEstimatedBytes: 0, queuedSizedItems: 0, queuedUnsizedItems: 0 };
@@ -4775,7 +4811,7 @@ export class ScraperOrchestrator extends EventEmitter {
         ...this.pendingDownloadQueueSet,
         ...this.inFlightDownloadIds,
       ]);
-      const marked = markCatalogItemsQueuedDetailed(resolvedIds, this.activeRun.id, {
+      const marked = await markCatalogItemsQueuedDetailedAsync(resolvedIds, this.activeRun.id, {
         activeOrPendingIds,
         allowIncompleteRuleDownloads: isRuleScopedQueue,
       });
@@ -4835,7 +4871,7 @@ export class ScraperOrchestrator extends EventEmitter {
       throw new Error(`Another pod holds distributed lock "${lockKey}"`);
     }
 
-    const marked = markCatalogItemsQueuedDetailed(resolvedIds, null, {
+    const marked = await markCatalogItemsQueuedDetailedAsync(resolvedIds, null, {
       allowIncompleteRuleDownloads: isRuleScopedQueue,
     });
     if (marked.queuedIds.length === 0) {
@@ -4885,7 +4921,11 @@ export class ScraperOrchestrator extends EventEmitter {
     this.emitCatalogUpdated('items_queued');
     this.emitStatus();
 
-    void this.executeDownloadQueue(run, cfg, lockKey);
+    // Defer worker spin-up to the next event-loop tick so POST /api/items/download
+    // flushes its HTTP 202 response immediately before worker SMB/HTTP setup begins.
+    setImmediate(() => {
+      void this.executeDownloadQueue(run, cfg, lockKey);
+    });
     return {
       run,
       queuedCount: marked.queuedIds.length,
@@ -4967,15 +5007,24 @@ export class ScraperOrchestrator extends EventEmitter {
             const item = getRepositoryItemById(itemId);
             if (!item) return;
 
-            const filesToDownload = item.files.filter(
-              (f) =>
+            const filesToDownload = [];
+            for (const f of item.files) {
+              if (
                 f.status === 'available' ||
                 f.status === 'queued' ||
                 f.status === 'failed' ||
                 f.status === 'downloading' ||
-                !f.localPath ||
-                !fs.existsSync(f.localPath),
-            );
+                !f.localPath
+              ) {
+                filesToDownload.push(f);
+                continue;
+              }
+              try {
+                await fs.promises.access(f.localPath);
+              } catch {
+                filesToDownload.push(f);
+              }
+            }
 
             processedReleases += 1;
             const liveQueueTotal = Math.max(processedReleases, this.activeDownloadQueueTotal);

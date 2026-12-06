@@ -4,6 +4,13 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.58.3] - 2026-12-06
+
+- Fixed intermittent **`Bad Gateway` (HTTP 502)** errors when clicking **Queue Downloads** (especially on large multi-thousand-game selections) and eliminated recurring 1-second `STORAGE_PROBE_TIMEOUT` flaps on busy SMB/NAS shares:
+  - **HTTP Keep-Alive Alignment (`server.ts`)**: Raised Node.js `server.keepAliveTimeout` (`95s`) and `server.headersTimeout` (`96s`) strictly above Traefik (`90s`) / nginx / ALB (`60s`) upstream idle timeouts so reverse proxies never reuse a socket that Node.js just closed at its 5-second default.
+  - **Fast Non-Blocking Bulk Queueing (`db.ts`, `orchestrator.ts`, `server.ts`)**: Optimized `markCatalogItemsQueuedDetailed` by hoisting SQLite prepared statements and skipping redundant per-row `metadata_json` rollup rewrites, added `markCatalogItemsQueuedDetailedAsync` to check missing partial/failed files asynchronously via `fs.promises.access`, deferred download queue worker startup and achievement evaluation via `setImmediate` so `POST /api/items/download` flushes `202 Accepted` immediately, replaced synchronous `fs.existsSync` checks inside download workers with `fs.promises.access`, and cached `listQueuedReleaseByteEntries()` with catalog-event invalidation so frequent status ticks do not re-parse thousands of queued `metadata_json` blobs.
+  - **Readiness Storage Probe Confirmation Hysteresis (`storageHealth.ts`, `orchestrator.ts`)**: Added `confirmTimeoutMs` to `StorageHealthProber.probe` and passed `confirmTimeoutMs: 8000` from `/readyz` (`timeoutMs: 4000`) so kubelet readiness checks still reply within 4 seconds without shortening the 8s/16s busy-NAS confirmation window or triggering false 1-second `STORAGE_PROBE_TIMEOUT` offline flaps.
+
 ## [1.58.2] - 2026-12-06
 
 - Fixed bulk **Free Space** (`POST /api/items/evict-files`) freezing the Node.js event loop on SMB/NAS shares, causing Kubernetes `/healthz` liveness restarts and `no available server` (`503`) ingress errors:

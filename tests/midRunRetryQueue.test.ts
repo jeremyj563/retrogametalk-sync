@@ -232,3 +232,106 @@ test('runDynamicQueueWithConcurrency wakes idle concurrency slots immediately wh
   assert.equal(Math.max(...activeAtOnce), 2);
   assert.deepEqual(completed.sort(), ['regular-1', 'retry-urgent']);
 });
+
+test('markCatalogItemsQueuedDetailedAsync pre-checks missing partial files asynchronously and queues bulk releases cleanly', async () => {
+  const prevDataDir = process.env.DATA_DIR;
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'rgt-async-queue-test-'));
+  process.env.DATA_DIR = tmpDir;
+
+  try {
+    const db = await import('../src/server/db.ts');
+    const sqlite = db.initDb();
+    const now = new Date().toISOString();
+
+    const presentPath = path.join(tmpDir, 'present.7z');
+    fs.writeFileSync(presentPath, 'ok');
+    const missingPath = path.join(tmpDir, 'missing.7z');
+
+    const insertRelease = sqlite.prepare(`
+      INSERT INTO catalog_releases (
+        remote_url, remote_path, local_path, system_name, title,
+        release_type, release_tags_json, file_size_bytes, status, discovered_at
+      ) VALUES (?, ?, ?, ?, ?, 'Retail ROM', '["Retail ROM"]', 1024, ?, ?)
+    `);
+    const insertFile = sqlite.prepare(`
+      INSERT INTO catalog_release_files (
+        release_id, remote_url, download_url, remote_path, local_path,
+        filename, display_label, file_role, status, file_size_bytes, discovered_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 'rom', ?, 1024, ?)
+    `);
+
+    const partialId = Number(
+      insertRelease.run(
+        'https://example.invalid/psx/partial-async',
+        'psx/partial-async',
+        path.join(tmpDir, 'partial-async'),
+        'psx-iso',
+        'Partial Async',
+        'partial',
+        now,
+      ).lastInsertRowid,
+    );
+    insertFile.run(
+      partialId,
+      'https://example.invalid/psx/partial-async#f1',
+      'https://example.invalid/dl/present.7z',
+      'psx/present.7z',
+      presentPath,
+      'present.7z',
+      'Disc 1',
+      'downloaded',
+      now,
+    );
+    insertFile.run(
+      partialId,
+      'https://example.invalid/psx/partial-async#f2',
+      'https://example.invalid/dl/missing.7z',
+      'psx/missing.7z',
+      missingPath,
+      'missing.7z',
+      'Disc 2',
+      'downloaded',
+      now,
+    );
+
+    const bulkIds: number[] = [partialId];
+    for (let i = 0; i < 40; i += 1) {
+      const id = Number(
+        insertRelease.run(
+          `https://example.invalid/psx/game-${i}`,
+          `psx/game-${i}`,
+          path.join(tmpDir, `game-${i}`),
+          'psx-iso',
+          `Game ${i}`,
+          'available',
+          now,
+        ).lastInsertRowid,
+      );
+      bulkIds.push(id);
+    }
+
+    const run = db.createSyncRun('download', 'incremental', false);
+    const result = await db.markCatalogItemsQueuedDetailedAsync(bulkIds, run.id);
+    assert.equal(result.queuedIds.length, 41);
+    assert.deepEqual(result.alreadyDownloadedIds, []);
+
+    const partialAfter = db.getRepositoryItemById(partialId);
+    assert.equal(partialAfter?.status, 'queued');
+    assert.equal(
+      partialAfter?.files.find((f) => f.filename === 'present.7z')?.status,
+      'downloaded',
+    );
+    assert.equal(
+      partialAfter?.files.find((f) => f.filename === 'missing.7z')?.status,
+      'queued',
+    );
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.DATA_DIR;
+    } else {
+      process.env.DATA_DIR = prevDataDir;
+    }
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+

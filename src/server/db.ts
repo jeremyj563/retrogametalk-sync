@@ -1906,21 +1906,15 @@ export interface MarkCatalogItemsQueuedResult {
   alreadyDownloadedIds: number[];
 }
 
-export function markCatalogItemsQueuedDetailed(
-  ids: number[],
-  runId?: number | null,
+function applyMarkCatalogItemsQueuedTx(
+  cleanIds: number[],
+  runId: number | null | undefined,
   options?: {
     activeOrPendingIds?: ReadonlySet<number>;
     allowIncompleteRuleDownloads?: boolean;
   },
+  precheckedMissingFileIds?: ReadonlySet<number> | null,
 ): MarkCatalogItemsQueuedResult {
-  const cleanIds = Array.from(
-    new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
-  );
-  if (cleanIds.length === 0) {
-    return { queuedIds: [], alreadyQueuedIds: [], alreadyDownloadedIds: [] };
-  }
-
   const activeOrPendingIds = options?.activeOrPendingIds;
   const allowIncompleteRuleDownloads = Boolean(options?.allowIncompleteRuleDownloads);
   const ruleIndexMap = allowIncompleteRuleDownloads ? loadAllReleaseRuleIndexMap() : null;
@@ -1928,20 +1922,61 @@ export function markCatalogItemsQueuedDetailed(
     ? normalizeAllowedReleaseTypes(getPublicConfig().allowedReleaseTypes)
     : [];
 
-  const tx = getDb().transaction(() => {
+  const db = getDb();
+  const selectReleaseStmt = db.prepare(
+    `SELECT id, status, downloaded_at, remote_updated_at, remote_checked_at,
+            json_extract(metadata_json, '$.downloadHints') AS download_hints_json
+     FROM catalog_releases
+     WHERE id = ?`,
+  );
+  const selectReleaseFilesStmt = db.prepare(
+    `SELECT id, filename, local_path, status, downloaded_at
+     FROM catalog_release_files
+     WHERE release_id = ?`,
+  );
+  const selectDownloadedFilesStmt = db.prepare(
+    `SELECT id, local_path
+     FROM catalog_release_files
+     WHERE release_id = ? AND status IN ('downloaded', 'skipped')`,
+  );
+  const updateReleaseStatusStmt = db.prepare(`
+    UPDATE catalog_releases
+    SET status = ?,
+        error_message = NULL,
+        last_run_id = COALESCE(?, last_run_id)
+    WHERE id = ?
+  `);
+  const updateReleaseFilesQueuedStmt = db.prepare(`
+    UPDATE catalog_release_files
+    SET status = 'queued',
+        error_message = NULL,
+        last_run_id = COALESCE(?, last_run_id)
+    WHERE release_id = ? AND status IN ('available', 'failed')
+  `);
+  const updateSingleFileQueuedStmt = db.prepare(`
+    UPDATE catalog_release_files
+    SET status = 'queued',
+        error_message = NULL,
+        last_run_id = COALESCE(?, last_run_id)
+    WHERE id = ?
+  `);
+  const countFileStatusesStmt = db.prepare(`
+    SELECT
+      COUNT(*) AS total,
+      SUM(CASE WHEN status = 'downloading' THEN 1 ELSE 0 END) AS downloading_cnt,
+      SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END) AS queued_cnt,
+      SUM(CASE WHEN status IN ('downloaded', 'skipped') THEN 1 ELSE 0 END) AS downloaded_cnt
+    FROM catalog_release_files
+    WHERE release_id = ?
+  `);
+
+  const tx = db.transaction(() => {
     const queuedIds: number[] = [];
     const alreadyQueuedIds: number[] = [];
     const alreadyDownloadedIds: number[] = [];
 
     for (const releaseId of cleanIds) {
-      const row = getDb()
-        .prepare(
-          `SELECT id, status, downloaded_at, remote_updated_at, remote_checked_at,
-                  json_extract(metadata_json, '$.downloadHints') AS download_hints_json
-           FROM catalog_releases
-           WHERE id = ?`,
-        )
-        .get(releaseId) as
+      const row = selectReleaseStmt.get(releaseId) as
         | {
             id: number;
             status: string;
@@ -1971,26 +2006,12 @@ export function markCatalogItemsQueuedDetailed(
             allowedTypes,
           );
           if (!coverage.fullyMirrored) {
-            getDb()
-              .prepare(`
-                UPDATE catalog_releases
-                SET status = 'queued',
-                    error_message = NULL,
-                    last_run_id = COALESCE(?, last_run_id)
-                WHERE id = ?
-              `)
-              .run(runId ?? null, releaseId);
+            updateReleaseStatusStmt.run('queued', runId ?? null, releaseId);
             queuedIds.push(releaseId);
             continue;
           }
         }
-        const releaseFileRows = getDb()
-          .prepare(
-            `SELECT id, filename, local_path, status, downloaded_at
-             FROM catalog_release_files
-             WHERE release_id = ?`,
-          )
-          .all(releaseId) as {
+        const releaseFileRows = selectReleaseFilesStmt.all(releaseId) as {
           id: number;
           filename: string;
           local_path: string | null;
@@ -2014,15 +2035,7 @@ export function markCatalogItemsQueuedDetailed(
         });
 
         if (hasRemoteUpdate) {
-          getDb()
-            .prepare(`
-              UPDATE catalog_releases
-              SET status = 'queued',
-                  error_message = NULL,
-                  last_run_id = COALESCE(?, last_run_id)
-              WHERE id = ?
-            `)
-            .run(runId ?? null, releaseId);
+          updateReleaseStatusStmt.run('queued', runId ?? null, releaseId);
           queuedIds.push(releaseId);
           continue;
         }
@@ -2034,60 +2047,143 @@ export function markCatalogItemsQueuedDetailed(
         continue;
       }
 
-      getDb()
-        .prepare(`
-          UPDATE catalog_release_files
-          SET status = 'queued',
-              error_message = NULL,
-              last_run_id = COALESCE(?, last_run_id)
-          WHERE release_id = ? AND status IN ('available', 'failed')
-        `)
-        .run(runId ?? null, releaseId);
+      updateReleaseFilesQueuedStmt.run(runId ?? null, releaseId);
 
-      // For partial releases where a file was recorded as downloaded/skipped but its archive
-      // is missing on disk, also queue that missing file so rollup transitions cleanly to 'queued'.
+      // For partial/failed releases where a file was recorded as downloaded/skipped but its archive
+      // is missing on disk, also queue that missing file so parent status transitions cleanly to 'queued'.
       if (row.status === 'partial' || row.status === 'failed') {
-        const downloadedFiles = getDb()
-          .prepare(
-            `SELECT id, local_path
-             FROM catalog_release_files
-             WHERE release_id = ? AND status IN ('downloaded', 'skipped')`,
-          )
-          .all(releaseId) as { id: number; local_path: string | null }[];
+        const downloadedFiles = selectDownloadedFilesStmt.all(releaseId) as {
+          id: number;
+          local_path: string | null;
+        }[];
         for (const df of downloadedFiles) {
-          if (!df.local_path || !fs.existsSync(df.local_path)) {
-            getDb()
-              .prepare(`
-                UPDATE catalog_release_files
-                SET status = 'queued',
-                    error_message = NULL,
-                    last_run_id = COALESCE(?, last_run_id)
-                WHERE id = ?
-              `)
-              .run(runId ?? null, df.id);
+          const isMissing = precheckedMissingFileIds
+            ? precheckedMissingFileIds.has(Number(df.id))
+            : !df.local_path || !fs.existsSync(df.local_path);
+          if (isMissing) {
+            updateSingleFileQueuedStmt.run(runId ?? null, df.id);
           }
         }
       }
 
-      if (row.status === 'available' || row.status === 'failed' || row.status === 'partial') {
-        getDb()
-          .prepare(`
-            UPDATE catalog_releases
-            SET status = 'queued',
-                error_message = NULL,
-                last_run_id = COALESCE(?, last_run_id)
-            WHERE id = ?
-          `)
-          .run(runId ?? null, releaseId);
+      const counts = countFileStatusesStmt.get(releaseId) as {
+        total: number;
+        downloading_cnt: number | null;
+        queued_cnt: number | null;
+        downloaded_cnt: number | null;
+      };
+      const totalFiles = Number(counts?.total || 0);
+      const downloadingCnt = Number(counts?.downloading_cnt || 0);
+      const queuedCnt = Number(counts?.queued_cnt || 0);
+      const downloadedCnt = Number(counts?.downloaded_cnt || 0);
+
+      let targetStatus: ItemStatus = 'queued';
+      if (totalFiles > 0) {
+        if (downloadingCnt > 0) targetStatus = 'downloading';
+        else if (queuedCnt > 0) targetStatus = 'queued';
+        else if (downloadedCnt === totalFiles) targetStatus = 'downloaded';
+        else targetStatus = 'queued';
       }
 
-      recomputeReleaseRollup(releaseId);
+      if (row.status !== targetStatus || runId != null) {
+        updateReleaseStatusStmt.run(targetStatus, runId ?? null, releaseId);
+      }
+
       queuedIds.push(releaseId);
     }
     return { queuedIds, alreadyQueuedIds, alreadyDownloadedIds };
   });
 
   return tx();
+}
+
+export function markCatalogItemsQueuedDetailed(
+  ids: number[],
+  runId?: number | null,
+  options?: {
+    activeOrPendingIds?: ReadonlySet<number>;
+    allowIncompleteRuleDownloads?: boolean;
+  },
+): MarkCatalogItemsQueuedResult {
+  const cleanIds = Array.from(
+    new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
+  );
+  if (cleanIds.length === 0) {
+    return { queuedIds: [], alreadyQueuedIds: [], alreadyDownloadedIds: [] };
+  }
+  return applyMarkCatalogItemsQueuedTx(cleanIds, runId, options, null);
+}
+
+/**
+ * Non-blocking async variant of `markCatalogItemsQueuedDetailed` for HTTP handlers.
+ * Pre-checks missing local files on `partial`/`failed` releases using `fs.promises.access`
+ * with bounded concurrency so bulk queueing thousands of releases never stalls the Node.js
+ * event loop on SMB/CIFS shares.
+ */
+export async function markCatalogItemsQueuedDetailedAsync(
+  ids: number[],
+  runId?: number | null,
+  options?: {
+    activeOrPendingIds?: ReadonlySet<number>;
+    allowIncompleteRuleDownloads?: boolean;
+  },
+): Promise<MarkCatalogItemsQueuedResult> {
+  const cleanIds = Array.from(
+    new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
+  );
+  if (cleanIds.length === 0) {
+    return { queuedIds: [], alreadyQueuedIds: [], alreadyDownloadedIds: [] };
+  }
+
+  // Only partial/failed releases need disk existence checks on downloaded/skipped child files
+  const filesToCheck: Array<{ id: number; localPath: string | null }> = [];
+  const db = getDb();
+  const CHUNK_SIZE = 500;
+  for (let i = 0; i < cleanIds.length; i += CHUNK_SIZE) {
+    const chunk = cleanIds.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(',');
+    const rows = db
+      .prepare(
+        `SELECT f.id, f.local_path
+         FROM catalog_release_files f
+         INNER JOIN catalog_releases r ON r.id = f.release_id
+         WHERE r.id IN (${placeholders})
+           AND r.status IN ('partial', 'failed')
+           AND f.status IN ('downloaded', 'skipped')`,
+      )
+      .all(...chunk) as Array<{ id: number; local_path: string | null }>;
+    for (const r of rows) {
+      filesToCheck.push({
+        id: Number(r.id),
+        localPath: r.local_path ? String(r.local_path) : null,
+      });
+    }
+  }
+
+  const missingFileIds = new Set<number>();
+  if (filesToCheck.length > 0) {
+    const WORKER_COUNT = Math.min(8, filesToCheck.length);
+    let cursor = 0;
+    const workers = Array.from({ length: WORKER_COUNT }, async () => {
+      while (true) {
+        const idx = cursor++;
+        if (idx >= filesToCheck.length) return;
+        const entry = filesToCheck[idx];
+        if (!entry.localPath) {
+          missingFileIds.add(entry.id);
+          continue;
+        }
+        try {
+          await fs.promises.access(entry.localPath);
+        } catch {
+          missingFileIds.add(entry.id);
+        }
+      }
+    });
+    await Promise.all(workers);
+  }
+
+  return applyMarkCatalogItemsQueuedTx(cleanIds, runId, options, missingFileIds);
 }
 
 export function markCatalogItemsQueued(

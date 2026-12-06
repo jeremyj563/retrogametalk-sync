@@ -291,6 +291,59 @@ test('StorageHealthProber holds online state through a single transient busy-NAS
   unblock?.();
 });
 
+test('StorageHealthProber confirmTimeoutMs keeps short /readyz awaits from shortening offline confirmation hysteresis', async () => {
+  const transitions: Array<{ availability: string; code: string | null }> = [];
+  let delayWriteMs = 0;
+
+  const prober = new StorageHealthProber({
+    fsOps: {
+      mkdir: async () => undefined,
+      writeFile: async () => {
+        if (delayWriteMs > 0) {
+          await new Promise((r) => setTimeout(r, delayWriteMs));
+        }
+      },
+      unlink: async () => undefined,
+      statfs: async () => ({ bavail: 2000n, blocks: 4000n, bsize: 4096n }),
+    },
+    onSnapshotChange: (snap) => {
+      transitions.push({ availability: snap.availability, code: snap.errorCode });
+    },
+  });
+
+  // Establish online baseline
+  const initial = await prober.probe('/mnt/roms', { timeoutMs: 250, onlineTtlMs: 1 });
+  assert.equal(initial.writable, true);
+
+  // Simulate NAS flush taking 560ms while /readyz polls with short timeoutMs=250
+  // but full confirmTimeoutMs=600 (so 2x confirmation is 1200ms, NOT 500ms).
+  await new Promise((r) => setTimeout(r, 10));
+  delayWriteMs = 560;
+
+  const readyz1 = await prober.probe('/mnt/roms', {
+    timeoutMs: 250,
+    confirmTimeoutMs: 600,
+    onlineTtlMs: 1,
+    confirmTimeouts: 2,
+  });
+  assert.equal(readyz1.writable, true, '1st /readyz short await stays ready');
+
+  // Second /readyz poll while the SAME probe is at ~520ms (> 2*250ms, still < confirmTimeoutMs=600ms)
+  await new Promise((r) => setTimeout(r, 270));
+  const readyz2 = await prober.probe('/mnt/roms', {
+    timeoutMs: 250,
+    confirmTimeoutMs: 600,
+    onlineTtlMs: 1,
+    confirmTimeouts: 2,
+  });
+  assert.equal(readyz2.writable, true, '2nd /readyz short await must not prematurely flip offline');
+  assert.equal(transitions.length, 1, 'No false STORAGE_PROBE_TIMEOUT transition occurred');
+
+  // Wait for slow write to complete cleanly
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(transitions.length, 1);
+});
+
 test('streamResponseToFileOffset converts local disk EHOSTDOWN to StorageUnavailableGuardrailError but preserves ENOSPC', async () => {
   const makeBody = () =>
     new ReadableStream<Uint8Array>({

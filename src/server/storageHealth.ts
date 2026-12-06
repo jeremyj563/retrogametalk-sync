@@ -28,6 +28,13 @@ const defaultFsOps: StorageProbeFsOps = {
 export interface StorageProbeOptions {
   force?: boolean;
   timeoutMs?: number;
+  /**
+   * Minimum probe elapsed duration before a soft timeout counts toward offline
+   * hysteresis confirmation (defaults to `timeoutMs`). Useful for `/readyz` so a
+   * short caller await cap (e.g. 4s) returns cached readiness quickly without
+   * shortening the 8s/16s busy-NAS confirmation window.
+   */
+  confirmTimeoutMs?: number;
   onlineTtlMs?: number;
   offlineTtlMs?: number;
   confirmTimeouts?: number;
@@ -213,6 +220,7 @@ export class StorageHealthProber {
   async probe(downloadDir: string, options?: StorageProbeOptions): Promise<StorageHealthSnapshot> {
     const now = Date.now();
     const timeoutMs = Math.max(250, options?.timeoutMs ?? DEFAULT_STORAGE_PROBE_TIMEOUT_MS);
+    const confirmTimeoutMs = Math.max(timeoutMs, options?.confirmTimeoutMs ?? timeoutMs);
     const onlineTtlMs = options?.onlineTtlMs ?? STORAGE_ONLINE_CACHE_TTL_MS;
     const offlineTtlMs = options?.offlineTtlMs ?? STORAGE_OFFLINE_CACHE_TTL_MS;
     const confirmTimeouts = Math.max(1, Math.round(options?.confirmTimeouts ?? STORAGE_PROBE_CONFIRM_TIMEOUTS));
@@ -242,13 +250,19 @@ export class StorageHealthProber {
         confirmTimeouts > 1;
 
       if (canDeferSoftTimeout) {
+        // When a caller sets a short await budget (e.g. /readyz at 4s) below the full
+        // confirmation timeout (8s), return the cached online snapshot early without
+        // counting a soft-timeout strike while the underlying NAS probe is still healthy.
+        if (elapsedSinceStartMs < confirmTimeoutMs) {
+          return currentCached;
+        }
         // Count a soft timeout once per distinct probe sequence (or if the SAME wedged
-        // syscall has now remained stuck for >= confirmTimeouts * timeoutMs).
+        // syscall has now remained stuck for >= confirmTimeouts * confirmTimeoutMs).
         if (probeSeqForTimeout !== this.lastSoftTimeoutSeq) {
           this.consecutiveSoftTimeouts += 1;
           this.lastSoftTimeoutSeq = probeSeqForTimeout;
         }
-        const wedgedPastConfirmation = elapsedSinceStartMs >= timeoutMs * confirmTimeouts;
+        const wedgedPastConfirmation = elapsedSinceStartMs >= confirmTimeoutMs * confirmTimeouts;
         if (this.consecutiveSoftTimeouts < confirmTimeouts && !wedgedPastConfirmation) {
           // Hold the last known online snapshot silently while the busy NAS finishes
           // flushing, without flashing an offline alert or clearing disk space stats.

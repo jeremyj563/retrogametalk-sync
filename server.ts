@@ -493,7 +493,9 @@ async function bootstrap() {
         };
         const result = await orchestrator.queueCatalogDownloads({ filters });
         if (result.queuedCount > 0) {
-          orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');
+          setImmediate(() => {
+            orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');
+          });
         }
         res.status(202).json({
           ...result,
@@ -513,7 +515,9 @@ async function bootstrap() {
       }
       const result = await orchestrator.queueCatalogDownloads({ ids: cleanIds });
       if (result.queuedCount > 0) {
-        orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');
+        setImmediate(() => {
+          orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');
+        });
       }
       res.status(202).json({
         ...result,
@@ -1262,7 +1266,9 @@ async function bootstrap() {
     try {
       const result = await orchestrator.queueCatalogDownloads({ ids: [itemId] });
       if (result.queuedCount > 0) {
-        orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');
+        setImmediate(() => {
+          orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');
+        });
       }
       res.status(202).json({
         ...result,
@@ -2032,6 +2038,10 @@ async function bootstrap() {
   const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`RetroGameTalk Sync service listening on http://0.0.0.0:${PORT} (${IS_PROD ? 'production' : 'development'})`);
   });
+  // Keep Node.js HTTP keep-alive strictly above Traefik (90s) / nginx / ALB (60s)
+  // upstream idle timeouts so reverse proxies never reuse a socket Node just closed (502 Bad Gateway).
+  server.keepAliveTimeout = 95_000;
+  server.headersTimeout = 96_000;
 
   const handleSignal = async (signal: string) => {
     console.log(`Received ${signal}; shutting down gracefully...`);
