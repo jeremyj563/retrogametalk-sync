@@ -1488,6 +1488,7 @@ export default function App() {
   const handleQueueDownload = async (payload: {
     ids?: number[];
     filters?: Record<string, unknown>;
+    syncRules?: boolean;
   }): Promise<{
     queuedCount?: number;
     skippedCount?: number;

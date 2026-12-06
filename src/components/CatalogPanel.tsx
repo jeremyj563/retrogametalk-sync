@@ -147,6 +147,7 @@ interface CatalogPanelProps {
   onQueueDownload?: (payload: {
     ids?: number[];
     filters?: Record<string, unknown>;
+    syncRules?: boolean;
   }) => Promise<{
     queuedCount?: number;
     skippedCount?: number;
@@ -775,6 +776,9 @@ export function CatalogPanel({
   const [selectedInstalledOnMountedById, setSelectedInstalledOnMountedById] = useState<
     Map<number, boolean>
   >(() => new Map());
+  const [incompleteRuleCoverageIds, setIncompleteRuleCoverageIds] = useState<Set<number>>(
+    () => new Set(),
+  );
   const [confirmCatalogBulk, setConfirmCatalogBulk] = useState(false);
   const [confirmBulkEvict, setConfirmBulkEvict] = useState(false);
   const [bulkEvictIgnoreInSync, setBulkEvictIgnoreInSync] = useState(false);
@@ -1110,12 +1114,24 @@ export function CatalogPanel({
           items: nextItems,
           totalItems: nextTotal,
         };
+        const nextIncompleteRuleIds = new Set<number>(
+          syncRulesOnly && Array.isArray(data.incompleteRuleCoverageIds)
+            ? data.incompleteRuleCoverageIds
+                .map((id: unknown) => Number(id))
+                .filter((id: number) => Number.isInteger(id) && id > 0)
+            : [],
+        );
         setItems(nextItems);
         setTotalItems(nextTotal);
+        setIncompleteRuleCoverageIds(nextIncompleteRuleIds);
         setSelectedStatusById((prev) => {
           let changed = false;
           for (const item of nextItems) {
-            if (prev.get(item.id) !== item.status) {
+            const effectiveItemStatus: ItemStatus =
+              syncRulesOnly && item.status === 'downloaded' && nextIncompleteRuleIds.has(item.id)
+                ? 'partial'
+                : item.status;
+            if (prev.get(item.id) !== effectiveItemStatus) {
               changed = true;
               break;
             }
@@ -1123,7 +1139,11 @@ export function CatalogPanel({
           if (!changed) return prev;
           const next = new Map(prev);
           for (const item of nextItems) {
-            next.set(item.id, item.status);
+            const effectiveItemStatus: ItemStatus =
+              syncRulesOnly && item.status === 'downloaded' && nextIncompleteRuleIds.has(item.id)
+                ? 'partial'
+                : item.status;
+            next.set(item.id, effectiveItemStatus);
           }
           return next;
         });
@@ -1588,11 +1608,21 @@ export function CatalogPanel({
 
   const effectiveStatusById = useMemo(() => {
     const map = new Map<number, ItemStatus>(selectedStatusById);
+    const resolveEffectiveStatus = (item: RepositoryItemRecord): ItemStatus => {
+      if (
+        syncRulesOnly &&
+        item.status === 'downloaded' &&
+        (incompleteRuleCoverageIds.has(item.id) || map.get(item.id) === 'partial')
+      ) {
+        return 'partial';
+      }
+      return item.status;
+    };
     for (const item of items) {
-      map.set(item.id, item.status);
+      map.set(item.id, resolveEffectiveStatus(item));
     }
     if (activeDetailItem) {
-      map.set(activeDetailItem.id, activeDetailItem.status);
+      map.set(activeDetailItem.id, resolveEffectiveStatus(activeDetailItem));
     }
     const activeTransfersList =
       status.activeTransfers && status.activeTransfers.length > 0
@@ -1606,7 +1636,15 @@ export function CatalogPanel({
       }
     }
     return map;
-  }, [selectedStatusById, items, activeDetailItem, status.activeTransfers, status.activeTransfer]);
+  }, [
+    selectedStatusById,
+    items,
+    activeDetailItem,
+    syncRulesOnly,
+    incompleteRuleCoverageIds,
+    status.activeTransfers,
+    status.activeTransfer,
+  ]);
 
   const includePausedQueued = !(status.activeRun && status.activeRun.triggerType === 'download');
   const [resumingPausedQueue, setResumingPausedQueue] = useState(false);
@@ -1942,7 +1980,12 @@ export function CatalogPanel({
       setSelectedStatusById((prev) => {
         const next = new Map(prev);
         for (const item of items) {
-          next.set(item.id, item.status);
+          next.set(
+            item.id,
+            syncRulesOnly && item.status === 'downloaded' && incompleteRuleCoverageIds.has(item.id)
+              ? 'partial'
+              : item.status,
+          );
         }
         return next;
       });
@@ -1985,7 +2028,11 @@ export function CatalogPanel({
             const next = new Map(prev);
             derived.forEach((st, id) => next.set(id, st));
             for (const item of items) {
-              next.set(item.id, item.status);
+              const keepRulePartial =
+                syncRulesOnly &&
+                item.status === 'downloaded' &&
+                (derived.get(item.id) === 'partial' || incompleteRuleCoverageIds.has(item.id));
+              next.set(item.id, keepRulePartial ? 'partial' : item.status);
             }
             return next;
           });
@@ -2476,7 +2523,11 @@ export function CatalogPanel({
     return null;
   };
 
-  const handleQueueIds = async (ids: number[], clearSelection = false) => {
+  const handleQueueIds = async (
+    ids: number[],
+    clearSelection = false,
+    selectionContext?: { alreadyQueuedCount?: number; alreadyDownloadedCount?: number },
+  ) => {
     if (!onQueueDownload || ids.length === 0) return;
     if (ids.length === 1) {
       setQueueingIds((prev) => new Set(prev).add(ids[0]));
@@ -2485,11 +2536,17 @@ export function CatalogPanel({
     }
     setQueueNotice(null);
     try {
-      const outcome = await onQueueDownload({ ids });
+      const outcome = await onQueueDownload({ ids, syncRules: syncRulesOnly });
       const queuedCount = outcome?.queuedCount ?? ids.length;
-      const alreadyQueuedCount = outcome?.alreadyQueuedCount ?? 0;
-      const alreadyDownloadedCount = outcome?.alreadyDownloadedCount ?? 0;
-      const skippedCount = outcome?.skippedCount ?? alreadyQueuedCount + alreadyDownloadedCount;
+      const alreadyQueuedCount =
+        (outcome?.alreadyQueuedCount ?? 0) + (selectionContext?.alreadyQueuedCount ?? 0);
+      const alreadyDownloadedCount =
+        (outcome?.alreadyDownloadedCount ?? 0) + (selectionContext?.alreadyDownloadedCount ?? 0);
+      const skippedCount =
+        (outcome?.skippedCount ??
+          (outcome?.alreadyQueuedCount ?? 0) + (outcome?.alreadyDownloadedCount ?? 0)) +
+        (selectionContext?.alreadyQueuedCount ?? 0) +
+        (selectionContext?.alreadyDownloadedCount ?? 0);
 
       if (queuedCount === 0) {
         if (alreadyQueuedCount > 0 && alreadyDownloadedCount > 0) {
@@ -5329,7 +5386,12 @@ export function CatalogPanel({
                         selectionSummary,
                         status.auth.hasCompletedLogin,
                       )}
-                      onClick={() => void handleQueueIds(selectionSummary.queueableIds, true)}
+                      onClick={() =>
+                        void handleQueueIds(selectionSummary.queueableIds, true, {
+                          alreadyQueuedCount: selectionSummary.alreadyQueuedCount,
+                          alreadyDownloadedCount: selectionSummary.alreadyDownloadedCount,
+                        })
+                      }
                       className="crt-cta-beam inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-crt-bg bg-crt-phosphor hover:brightness-110 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                     >
                       <Download className="h-3.5 w-3.5 shrink-0" />

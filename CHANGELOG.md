@@ -4,6 +4,13 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.58.4] - 2026-12-06
+
+- Fixed **Catalog → Queue Downloads** repeatedly getting stuck showing `Queue Downloads (1)` and returning `"All selected releases are already downloaded."` when **Sync Rules** is active:
+  - **Sync Rules ID Queueing Parity (`CatalogPanel.tsx`, `App.tsx`, `server.ts`, `orchestrator.ts`, `db.ts`)**: Forwarded the active `syncRules` filter flag on ID-based `POST /api/items/download` requests (and respected `sync_override = 'pin'` during rule-coverage checks) so `downloaded` releases with unmirrored policy-eligible sibling files actually transition to `queued` instead of being rejected as already downloaded.
+  - **Consistent Visible vs. Off-Page Queueable Counts (`db.ts`, `CatalogPanel.tsx`)**: Returned `incompleteRuleCoverageIds` from `GET /api/items` and preserved incomplete-coverage `'partial'` selection status on visible page items so **Queue Downloads (N)** always matches **Download Filtered (N)** instead of undercounting visible items.
+  - **Accurate Bulk Skip Messaging (`CatalogPanel.tsx`, `orchestrator.ts`)**: Included the full selection's `alreadyQueuedCount` when reporting zero-new-downloads outcomes so notices accurately report already-queued releases instead of claiming all selected releases are already downloaded.
+
 ## [1.58.3] - 2026-12-06
 
 - Fixed intermittent **`Bad Gateway` (HTTP 502)** errors when clicking **Queue Downloads** (especially on large multi-thousand-game selections) and eliminated recurring 1-second `STORAGE_PROBE_TIMEOUT` flaps on busy SMB/NAS shares:

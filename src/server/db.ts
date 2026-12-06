@@ -1924,7 +1924,7 @@ function applyMarkCatalogItemsQueuedTx(
 
   const db = getDb();
   const selectReleaseStmt = db.prepare(
-    `SELECT id, status, downloaded_at, remote_updated_at, remote_checked_at,
+    `SELECT id, status, sync_override, downloaded_at, remote_updated_at, remote_checked_at,
             json_extract(metadata_json, '$.downloadHints') AS download_hints_json
      FROM catalog_releases
      WHERE id = ?`,
@@ -1980,6 +1980,7 @@ function applyMarkCatalogItemsQueuedTx(
         | {
             id: number;
             status: string;
+            sync_override: string | null;
             downloaded_at: string | null;
             remote_updated_at: string | null;
             remote_checked_at: string | null;
@@ -2000,10 +2001,11 @@ function applyMarkCatalogItemsQueuedTx(
 
       if (row.status === 'downloaded') {
         if (allowIncompleteRuleDownloads && ruleIndexMap) {
+          const effectiveTypes = normalizeSyncOverride(row.sync_override) === 'pin' ? [] : allowedTypes;
           const coverage = evaluateReleaseRuleMirrorCoverage(
             row.status,
             ruleIndexMap.get(releaseId),
-            allowedTypes,
+            effectiveTypes,
           );
           if (!coverage.fullyMirrored) {
             updateReleaseStatusStmt.run('queued', runId ?? null, releaseId);
@@ -4599,7 +4601,12 @@ export function queryRepositoryItems(
     limit?: number;
     offset?: number;
   },
-): { items: RepositoryItemRecord[]; total: number; facets: CatalogFacets } {
+): {
+  items: RepositoryItemRecord[];
+  total: number;
+  facets: CatalogFacets;
+  incompleteRuleCoverageIds?: number[];
+} {
   const cfg = getPublicConfig();
   const allowedTypes = normalizeAllowedReleaseTypes(cfg.allowedReleaseTypes);
   const hasTypeRules = allowedTypes.length > 0;
@@ -4615,6 +4622,7 @@ export function queryRepositoryItems(
   let total = 0;
   let queueableFiltered = 0;
   let rows: Record<string, unknown>[] = [];
+  const incompleteRuleCoverageSet = new Set<number>();
 
   const queueabilityOpts = { includePausedQueued: Boolean(params.includePausedQueued) };
 
@@ -4640,6 +4648,9 @@ export function queryRepositoryItems(
         effectiveTypes,
       );
       if (coverage.fullyMirrored) return acc;
+      if (r.status === 'downloaded') {
+        incompleteRuleCoverageSet.add(Number(r.id));
+      }
       if (isCatalogStatusQueueable(r.status, queueabilityOpts) || r.status === 'downloaded') return acc + 1;
       return acc;
     }, 0);
@@ -4781,6 +4792,11 @@ export function queryRepositoryItems(
     counts,
   };
 
+  const pageIncompleteRuleCoverageIds =
+    incompleteRuleCoverageSet.size > 0
+      ? releaseIds.filter((id) => incompleteRuleCoverageSet.has(id))
+      : undefined;
+
   return {
     items: rows.map((r) =>
       mapReleaseRow(
@@ -4792,6 +4808,9 @@ export function queryRepositoryItems(
     ),
     total,
     facets,
+    ...(pageIncompleteRuleCoverageIds && pageIncompleteRuleCoverageIds.length > 0
+      ? { incompleteRuleCoverageIds: pageIncompleteRuleCoverageIds }
+      : {}),
   };
 }
 

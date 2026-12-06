@@ -417,7 +417,7 @@ test('live mid-run sync rule helpers diff console additions/removals, release ty
   assert.equal(widenToAll.releaseTypesWidened, true);
 });
 
-test('Sync Rule Readiness, Catalog syncRules queries, and rule queueing detect unmirrored policy-eligible sibling hints on downloaded releases', () => {
+test('Sync Rule Readiness, Catalog syncRules queries, and rule queueing detect unmirrored policy-eligible sibling hints on downloaded releases', async () => {
   const nowIso = new Date().toISOString();
   dbMod.saveDiscoveredSystems(['snes', 'gba', 'psx', 'nds-roms']);
 
@@ -513,6 +513,7 @@ test('Sync Rule Readiness, Catalog syncRules queries, and rule queueing detect u
   assert.equal(widenedPendingView.facets.counts?.downloaded?.downloaded, 0);
   assert.equal(widenedPendingView.facets.counts?.downloaded?.notDownloaded, 1);
   assert.equal(widenedPendingView.facets.counts?.queueableFiltered, 1);
+  assert.deepEqual(widenedPendingView.incompleteRuleCoverageIds, [multiRel.id]);
 
   const widenedQueueIds = dbMod.queryRepositoryItemIds({ syncRules: true, downloaded: 'exclude' });
   assert.equal(widenedQueueIds.total, 1);
@@ -524,8 +525,8 @@ test('Sync Rule Readiness, Catalog syncRules queries, and rule queueing detect u
   assert.deepEqual(standardMark.queuedIds, []);
   assert.deepEqual(standardMark.alreadyDownloadedIds, [multiRel.id]);
 
-  // With allowIncompleteRuleDownloads (used by Queue Pending / syncRules queue), it transitions cleanly to queued
-  const ruleMark = dbMod.markCatalogItemsQueuedDetailed([multiRel.id], null, {
+  // With allowIncompleteRuleDownloads (used by Queue Downloads with Sync Rules ON / Download Filtered), it transitions cleanly to queued
+  const ruleMark = await dbMod.markCatalogItemsQueuedDetailedAsync([multiRel.id], null, {
     allowIncompleteRuleDownloads: true,
   });
   assert.deepEqual(ruleMark.queuedIds, [multiRel.id]);

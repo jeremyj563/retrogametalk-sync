@@ -513,7 +513,8 @@ async function bootstrap() {
         res.status(400).json({ error: 'Provide one or more valid catalog release IDs to download' });
         return;
       }
-      const result = await orchestrator.queueCatalogDownloads({ ids: cleanIds });
+      const syncRules = Boolean(req.body?.syncRules);
+      const result = await orchestrator.queueCatalogDownloads({ ids: cleanIds, syncRules });
       if (result.queuedCount > 0) {
         setImmediate(() => {
           orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');

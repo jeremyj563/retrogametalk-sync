@@ -4744,6 +4744,7 @@ export class ScraperOrchestrator extends EventEmitter {
   async queueCatalogDownloads(options: {
     ids?: number[];
     filters?: CatalogQueryFilterParams;
+    syncRules?: boolean;
     source?: 'manual' | 'manual_resume' | 'auto_resume';
   }): Promise<{
     run: SyncRunRecord;
@@ -4803,7 +4804,7 @@ export class ScraperOrchestrator extends EventEmitter {
       throw new Error('No downloadable or pending catalog releases matched your selection.');
     }
 
-    const isRuleScopedQueue = Boolean(options.filters?.syncRules);
+    const isRuleScopedQueue = Boolean(options.syncRules || options.filters?.syncRules);
 
     // Append cleanly to an already-active download queue run without duplicating pending or in-flight releases
     if (this.activeRun && this.activeRun.triggerType === 'download') {
@@ -4876,6 +4877,11 @@ export class ScraperOrchestrator extends EventEmitter {
     });
     if (marked.queuedIds.length === 0) {
       releaseDistributedLock(lockKey, POD_ID);
+      if (marked.alreadyQueuedIds.length > 0 && marked.alreadyDownloadedIds.length > 0) {
+        throw new Error(
+          `No new downloads queued — ${marked.alreadyQueuedIds.length} already queued/downloading and ${marked.alreadyDownloadedIds.length} already downloaded.`,
+        );
+      }
       if (marked.alreadyQueuedIds.length > 0) {
         throw new Error('All selected releases are already queued or downloading.');
       }
