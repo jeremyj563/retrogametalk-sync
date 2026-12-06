@@ -95,12 +95,14 @@ import {
 import {
   buildUpdatedSystemIndexCursor,
   type CatalogIndexMode,
+  type CatalogIndexPhase,
   computeCatalogDeltaCutoffIso,
   formatLiveIndexerReloadSummary,
   type LiveIndexerReloadReceipt,
   type PlannedCatalogIndexTarget,
   planCatalogIndexTargets,
   reconcileActiveCatalogIndexQueue,
+  reconcileActiveScorePhaseQueue,
   shouldCatalogIndexerYieldToActiveRun,
   shouldStartAutoCatalogIndexOnConsoleChange,
 } from '../shared/catalogIndexerPlan.ts';
@@ -617,12 +619,16 @@ export class ScraperOrchestrator extends EventEmitter {
     active: false,
     scope: null,
     mode: null,
+    phase: null,
+    auto: false,
     currentSystem: null,
     systemsCompleted: 0,
     systemsTotal: 0,
     currentPage: 0,
     totalPages: 0,
     indexedCount: 0,
+    ratedCount: 0,
+    ratingsUpdatedCount: 0,
     remainingUnindexedSystems: 0,
     waitingForSync: false,
     lastError: null,
@@ -632,32 +638,23 @@ export class ScraperOrchestrator extends EventEmitter {
     scope: 'filtered' | 'full';
     auto: boolean;
     forceFull: boolean;
+    phase: CatalogIndexPhase;
+    scoresAuto: boolean;
     queue: PlannedCatalogIndexTarget[];
     currentTarget: PlannedCatalogIndexTarget | null;
+    scoreQueue: string[];
+    currentScoreSlug: string | null;
+    completedScoreSlugs: Set<string>;
+    scoreSystemsCompleted: number;
     currentSystemAbort: AbortController | null;
     completedSlugs: Set<string>;
     systemsCompleted: number;
     liveCancelledCount: number;
   } | null = null;
-  private ratingsSyncState: RatingsSyncStatus = {
-    active: false,
-    auto: false,
-    scope: null,
-    currentSystem: null,
-    systemsCompleted: 0,
-    systemsTotal: 0,
-    currentPage: 0,
-    totalPages: 0,
-    updatedCount: 0,
-    ratedCount: 0,
-    lastError: null,
-  };
-  private ratingsSyncAbortController: AbortController | null = null;
   private ratingsAutoPausedByUser = false;
   private ratingsAutoRefreshTimer: NodeJS.Timeout | null = null;
   private activeRunDiscoveryDepth = 0;
   private discoveryFinishedWaiters = new Set<() => void>();
-  private runFinishedWaiters = new Set<() => void>();
   private priorityDownloadQueueIds: number[] = [];
   private priorityDownloadQueueSet = new Set<number>();
   private pendingDownloadQueueIds: number[] = [];
@@ -3296,7 +3293,7 @@ export class ScraperOrchestrator extends EventEmitter {
       storage,
       capabilities: getCachedRuntimeCapabilities(getDataDir(), cfg.discExportConfig?.chdCacheMaxGb ?? 0),
       indexer: this.getCatalogIndexerStatus(cfg),
-      ratingsSync: { ...this.ratingsSyncState },
+      ratingsSync: this.getDerivedRatingsSyncStatus(),
       queueAutoResume:
         !this.activeRun && totals.queuedItems > 0 ? { ...this.queueAutoResumeStatus } : null,
       totals: {
@@ -3314,6 +3311,39 @@ export class ScraperOrchestrator extends EventEmitter {
     return {
       ...this.indexerState,
       remainingUnindexedSystems: this.computeRemainingUnindexedSystemsCount(cfg),
+    };
+  }
+
+  private getDerivedRatingsSyncStatus(): RatingsSyncStatus {
+    if (this.indexerState.active && this.indexerState.phase === 'scores') {
+      return {
+        active: true,
+        auto: Boolean(this.indexerState.auto),
+        scope: this.indexerState.scope,
+        currentSystem: this.indexerState.currentSystem,
+        systemsCompleted: this.indexerState.systemsCompleted,
+        systemsTotal: this.indexerState.systemsTotal,
+        currentPage: this.indexerState.currentPage,
+        totalPages: this.indexerState.totalPages,
+        updatedCount: this.indexerState.ratingsUpdatedCount ?? 0,
+        ratedCount: this.indexerState.ratedCount ?? 0,
+        waitingForSync: Boolean(this.indexerState.waitingForSync),
+        lastError: this.indexerState.lastError,
+      };
+    }
+    return {
+      active: false,
+      auto: false,
+      scope: null,
+      currentSystem: null,
+      systemsCompleted: 0,
+      systemsTotal: 0,
+      currentPage: 0,
+      totalPages: 0,
+      updatedCount: 0,
+      ratedCount: 0,
+      waitingForSync: false,
+      lastError: null,
     };
   }
 
@@ -3354,11 +3384,6 @@ export class ScraperOrchestrator extends EventEmitter {
   private notifyActiveRunFinished(): void {
     this.activeRunDiscoveryDepth = 0;
     this.notifyActiveRunDiscoveryFinished();
-    const waiters = Array.from(this.runFinishedWaiters);
-    this.runFinishedWaiters.clear();
-    for (const resolve of waiters) {
-      resolve();
-    }
   }
 
   private async waitForWaiterSet(
@@ -3380,12 +3405,6 @@ export class ScraperOrchestrator extends EventEmitter {
       waiters.add(done);
       signal.addEventListener('abort', done, { once: true });
     });
-  }
-
-  private async waitIfActiveRunBusy(signal: AbortSignal): Promise<void> {
-    while (this.activeRun !== null && !signal.aborted && !this.shuttingDown) {
-      await this.waitForWaiterSet(this.runFinishedWaiters, signal, 1200);
-    }
   }
 
   private async waitIfSyncDiscoveryBusy(signal: AbortSignal): Promise<void> {
@@ -3501,12 +3520,140 @@ export class ScraperOrchestrator extends EventEmitter {
     return hasFull && hasDelta ? 'mixed' : hasDelta ? 'delta' : 'full';
   }
 
+  private planScorePhaseTargets(
+    cfg: ScraperConfigInternal,
+    scope: 'filtered' | 'full',
+    autoScores: boolean,
+  ): string[] {
+    const catalogedSystems = listCatalogSystemsWithItems();
+    if (catalogedSystems.length === 0) return [];
+    const auth = this.client.getAuthStatus(cfg, getLastAuthenticatedAt());
+    const candidateSlugs =
+      scope === 'filtered'
+        ? (() => {
+            const targetScope = resolveTargetConsoleScope(cfg.systemFilter, catalogedSystems);
+            return targetScope.length > 0 ? targetScope : catalogedSystems;
+          })()
+        : catalogedSystems;
+    const plan = planRatingsSyncTargets({
+      candidateTargets: candidateSlugs,
+      ratingsSyncState: getSystemRatingsSyncState(),
+      auto: autoScores,
+      isAuthenticated: Boolean(auth.authenticated || auth.hasCompletedLogin),
+    });
+    return plan.targets;
+  }
+
   private reconcileLiveIndexerTargets(cfg: ScraperConfigInternal): LiveIndexerReloadReceipt | null {
     const activeRun = this.activeIndexerRun;
     if (!this.indexerState.active || !activeRun) return null;
 
     const validDiscovered = filterValidSystemSlugs(cfg.discoveredSystems).map((s) => s.toLowerCase());
     const desiredCandidates = this.resolveCatalogIndexCandidates(cfg, activeRun.scope, validDiscovered);
+
+    if (activeRun.phase === 'scores') {
+      // If newly selected target consoles still need Phase 1 game metadata indexing, seamlessly
+      // preempt the score pass so new games are indexed first, then Phase 2 scores resume automatically.
+      const unindexedMetadataPlan = planCatalogIndexTargets({
+        candidateTargets: desiredCandidates,
+        indexState: getSystemIndexState(),
+        scope: activeRun.scope,
+        auto: true,
+        forceFull: false,
+        catalogCountsBySystem: getCatalogReleaseCountsBySystem(),
+      });
+      if (
+        unindexedMetadataPlan.targets.length > 0 &&
+        shouldStartAutoCatalogIndexOnConsoleChange({
+          activeRun: this.activeRun,
+          activeRunDiscoveryInProgress: this.activeRunDiscoveryDepth > 0,
+        })
+      ) {
+        const addedSlugs = unindexedMetadataPlan.targets.map((t) => t.slug);
+        const abortedCurrentSystem = activeRun.currentScoreSlug;
+        const changeSummary = formatLiveIndexerReloadSummary({
+          addedSystems: addedSlugs,
+          removedSystems: [],
+          abortedCurrentSystem: null,
+          reprioritized: false,
+        });
+        this.log(
+          'info',
+          '[Live Indexer] New target consoles added during Users Score pass — indexing game metadata first',
+          changeSummary || null,
+        );
+        void this.startCatalogIndex(activeRun.scope, { auto: true }).catch(() => undefined);
+        return {
+          applied: true,
+          scope: activeRun.scope,
+          addedSystems: addedSlugs,
+          removedSystems: [],
+          abortedCurrentSystem,
+          reprioritized: true,
+          changeSummary: changeSummary || 'switching to metadata indexing first',
+        };
+      }
+
+      const desiredScoreTargets = this.planScorePhaseTargets(cfg, activeRun.scope, activeRun.scoresAuto);
+      const reconciledScores = reconcileActiveScorePhaseQueue({
+        scope: activeRun.scope,
+        currentSlug: activeRun.currentScoreSlug,
+        remainingQueue: activeRun.scoreQueue,
+        completedSlugs: activeRun.completedScoreSlugs,
+        desiredCandidateSlugs: desiredCandidates,
+        desiredScoreTargets,
+      });
+
+      this.indexerState.remainingUnindexedSystems = this.computeRemainingUnindexedSystemsCount(cfg);
+      if (!reconciledScores.changed) {
+        return null;
+      }
+
+      const abortedCurrentSystem =
+        reconciledScores.abortCurrentSystem && activeRun.currentScoreSlug
+          ? activeRun.currentScoreSlug
+          : null;
+      activeRun.scoreQueue = reconciledScores.nextQueue;
+
+      if (reconciledScores.abortCurrentSystem) {
+        activeRun.liveCancelledCount += 1;
+        const abortCtrl = activeRun.currentSystemAbort;
+        activeRun.currentScoreSlug = null;
+        activeRun.currentSystemAbort = null;
+        abortCtrl?.abort();
+      }
+
+      const activeCount = activeRun.currentScoreSlug ? 1 : 0;
+      this.indexerState = {
+        ...this.indexerState,
+        systemsCompleted: activeRun.scoreSystemsCompleted,
+        systemsTotal: activeRun.scoreSystemsCompleted + activeCount + activeRun.scoreQueue.length,
+        remainingUnindexedSystems: this.computeRemainingUnindexedSystemsCount(cfg),
+      };
+
+      const changeSummary = formatLiveIndexerReloadSummary({
+        addedSystems: reconciledScores.addedSlugs,
+        removedSystems: reconciledScores.removedSlugs,
+        abortedCurrentSystem,
+        reprioritized: reconciledScores.reprioritized,
+      });
+      this.log(
+        'info',
+        '[Live Indexer] Target consoles updated mid-score pass — applying live now',
+        changeSummary || null,
+      );
+
+      return {
+        applied: true,
+        scope: activeRun.scope,
+        addedSystems: reconciledScores.addedSlugs,
+        removedSystems: reconciledScores.removedSlugs,
+        abortedCurrentSystem,
+        reprioritized: reconciledScores.reprioritized,
+        changeSummary,
+      };
+    }
+
     const desiredPlan = planCatalogIndexTargets({
       candidateTargets: desiredCandidates,
       indexState: getSystemIndexState(),
@@ -3577,75 +3724,146 @@ export class ScraperOrchestrator extends EventEmitter {
 
   async startCatalogIndex(
     scope: 'filtered' | 'full' = 'filtered',
-    options: { auto?: boolean; forceFull?: boolean } = {},
-  ): Promise<{ started: boolean; targets: string[]; mode: 'delta' | 'full' | 'mixed' | null }> {
+    options: { auto?: boolean; forceFull?: boolean; scoresOnly?: boolean } = {},
+  ): Promise<{ started: boolean; targets: string[]; mode: CatalogIndexMode | null }> {
+    const isAuto = Boolean(options.auto);
+    const scoresOnly = Boolean(options.scoresOnly);
     const cfg = getInternalConfig();
     const auth = this.client.getAuthStatus(cfg, getLastAuthenticatedAt());
     if (!auth.hasCompletedLogin && !auth.authenticated) {
-      if (options.auto) return { started: false, targets: [], mode: null };
+      if (isAuto) return { started: false, targets: [], mode: null };
       throw new Error('Verify RetroGameTalk credentials in System Settings before indexing the catalog.');
     }
 
-    if (this.indexerState.active) {
-      const upgradingScope = scope === 'full' && this.indexerState.scope === 'filtered';
-      const upgradingToForceFull = Boolean(options.forceFull) && this.indexerState.mode !== 'full';
-      if (upgradingScope || upgradingToForceFull) {
-        this.activeIndexerRun?.currentSystemAbort?.abort();
-        this.indexerAbortController?.abort();
-      } else {
-        return { started: false, targets: [], mode: this.indexerState.mode ?? null };
-      }
+    if (!isAuto) {
+      this.ratingsAutoPausedByUser = false;
     }
 
-    let validDiscovered = filterValidSystemSlugs(cfg.discoveredSystems).map((s) => s.toLowerCase());
-    if (validDiscovered.length === 0 && !options.auto) {
-      const probe = await this.client.testAuthAndDiscovery(cfg);
-      if (probe.discoveredSystems.length > 0) {
-        validDiscovered = saveDiscoveredSystems(probe.discoveredSystems).map((s) => s.toLowerCase());
-      }
-    } else if (scope === 'full' && !options.auto) {
-      try {
-        const wpPlatforms = await this.client.discoverWpRestGamePlatforms(cfg);
-        if (wpPlatforms.length > 0) {
-          const existingSet = new Set(validDiscovered);
-          if (wpPlatforms.some((slug) => !existingSet.has(slug.toLowerCase()))) {
-            validDiscovered = saveDiscoveredSystems(wpPlatforms).map((s) => s.toLowerCase());
-          }
-        }
-      } catch {
-        // Proceed with cached discovered systems if WP REST types endpoint is unreachable.
-      }
-    }
-
-    const indexState = getSystemIndexState();
-    const candidateTargets = this.resolveCatalogIndexCandidates(cfg, scope, validDiscovered);
-
-    const plan = planCatalogIndexTargets({
-      candidateTargets,
-      indexState,
-      scope,
-      auto: options.auto,
-      forceFull: options.forceFull,
-      catalogCountsBySystem: getCatalogReleaseCountsBySystem(),
-    });
-    const plannedTargets = plan.targets;
-    const targetSlugs = plannedTargets.map((t) => t.slug);
-
-    if (plannedTargets.length === 0) {
-      this.emitStatus();
+    if (scoresOnly && isAuto && this.ratingsAutoPausedByUser) {
       return { started: false, targets: [], mode: null };
     }
+
+    if (this.indexerState.active) {
+      if (scoresOnly) {
+        if (this.activeIndexerRun?.phase === 'metadata') {
+          if (!isAuto) {
+            // Ensure Phase 2 refreshes all target consoles' scores immediately once Phase 1 finishes.
+            this.activeIndexerRun.scoresAuto = false;
+            return { started: true, targets: [], mode: this.indexerState.mode ?? null };
+          }
+          return { started: false, targets: [], mode: this.indexerState.mode ?? null };
+        }
+        if (isAuto) {
+          return { started: false, targets: [], mode: this.indexerState.mode ?? null };
+        }
+        const upgradingScope = scope === 'full' && this.indexerState.scope === 'filtered';
+        if (upgradingScope || this.indexerState.auto) {
+          this.activeIndexerRun?.currentSystemAbort?.abort();
+          this.indexerAbortController?.abort();
+        } else {
+          return { started: false, targets: [], mode: this.indexerState.mode ?? null };
+        }
+      } else {
+        const preemptingScoresPhase = this.activeIndexerRun?.phase === 'scores';
+        const upgradingScope = scope === 'full' && this.indexerState.scope === 'filtered';
+        const upgradingToForceFull = Boolean(options.forceFull) && this.indexerState.mode !== 'full';
+        if (preemptingScoresPhase || upgradingScope || upgradingToForceFull) {
+          this.activeIndexerRun?.currentSystemAbort?.abort();
+          this.indexerAbortController?.abort();
+        } else {
+          return { started: false, targets: [], mode: this.indexerState.mode ?? null };
+        }
+      }
+    }
+
+    let plannedTargets: PlannedCatalogIndexTarget[] = [];
+    let initialScoreTargets: string[] = [];
+    let initialPhase: CatalogIndexPhase = 'metadata';
+    let runMode: CatalogIndexMode = 'full';
+
+    if (scoresOnly) {
+      const catalogedSystems = listCatalogSystemsWithItems();
+      if (catalogedSystems.length === 0) {
+        if (isAuto) return { started: false, targets: [], mode: null };
+        throw new Error('Catalog is empty. Index at least one console before syncing Users Scores.');
+      }
+      initialScoreTargets = this.planScorePhaseTargets(cfg, scope, isAuto);
+      if (initialScoreTargets.length === 0) {
+        return { started: false, targets: [], mode: null };
+      }
+      initialPhase = 'scores';
+      runMode = 'scores';
+    } else {
+      let validDiscovered = filterValidSystemSlugs(cfg.discoveredSystems).map((s) => s.toLowerCase());
+      if (validDiscovered.length === 0 && !isAuto) {
+        const probe = await this.client.testAuthAndDiscovery(cfg);
+        if (probe.discoveredSystems.length > 0) {
+          validDiscovered = saveDiscoveredSystems(probe.discoveredSystems).map((s) => s.toLowerCase());
+        }
+      } else if (scope === 'full' && !isAuto) {
+        try {
+          const wpPlatforms = await this.client.discoverWpRestGamePlatforms(cfg);
+          if (wpPlatforms.length > 0) {
+            const existingSet = new Set(validDiscovered);
+            if (wpPlatforms.some((slug) => !existingSet.has(slug.toLowerCase()))) {
+              validDiscovered = saveDiscoveredSystems(wpPlatforms).map((s) => s.toLowerCase());
+            }
+          }
+        } catch {
+          // Proceed with cached discovered systems if WP REST types endpoint is unreachable.
+        }
+      }
+
+      const indexState = getSystemIndexState();
+      const candidateTargets = this.resolveCatalogIndexCandidates(cfg, scope, validDiscovered);
+
+      const plan = planCatalogIndexTargets({
+        candidateTargets,
+        indexState,
+        scope,
+        auto: isAuto,
+        forceFull: options.forceFull,
+        catalogCountsBySystem: getCatalogReleaseCountsBySystem(),
+      });
+      plannedTargets = plan.targets;
+
+      if (plannedTargets.length === 0) {
+        // When metadata is already complete, auto runs seamlessly check if Phase 2 Users Scores need a refresh.
+        if (isAuto && !this.ratingsAutoPausedByUser) {
+          initialScoreTargets = this.planScorePhaseTargets(cfg, scope, true);
+          if (initialScoreTargets.length > 0) {
+            initialPhase = 'scores';
+            runMode = 'scores';
+          }
+        }
+        if (initialScoreTargets.length === 0) {
+          this.emitStatus();
+          return { started: false, targets: [], mode: null };
+        }
+      } else {
+        initialPhase = 'metadata';
+        runMode = plan.mode ?? 'full';
+      }
+    }
+
+    const targetSlugs =
+      initialPhase === 'metadata' ? plannedTargets.map((t) => t.slug) : [...initialScoreTargets];
 
     const runAbortController = new AbortController();
     this.indexerAbortController = runAbortController;
     const signal = runAbortController.signal;
-    const runMode = plan.mode ?? 'full';
     const activeRun = {
       scope,
-      auto: Boolean(options.auto),
+      auto: isAuto,
       forceFull: Boolean(options.forceFull),
+      phase: initialPhase,
+      scoresAuto: scoresOnly ? isAuto : true,
       queue: [...plannedTargets],
       currentTarget: null as PlannedCatalogIndexTarget | null,
+      scoreQueue: [...initialScoreTargets],
+      currentScoreSlug: null as string | null,
+      completedScoreSlugs: new Set<string>(),
+      scoreSystemsCompleted: 0,
       currentSystemAbort: null as AbortController | null,
       completedSlugs: new Set<string>(),
       systemsCompleted: 0,
@@ -3656,31 +3874,43 @@ export class ScraperOrchestrator extends EventEmitter {
       active: true,
       scope,
       mode: runMode,
-      currentSystem: plannedTargets[0].slug,
+      phase: initialPhase,
+      auto: isAuto,
+      currentSystem: targetSlugs[0] || null,
       systemsCompleted: 0,
-      systemsTotal: plannedTargets.length,
+      systemsTotal: targetSlugs.length,
       currentPage: 0,
       totalPages: 0,
       indexedCount: 0,
+      ratedCount: 0,
+      ratingsUpdatedCount: 0,
       remainingUnindexedSystems: this.computeRemainingUnindexedSystemsCount(cfg),
       waitingForSync: false,
       lastError: null,
     };
     this.emitStatus();
+
     const scopeLabel = scope === 'full' ? 'Full Site' : 'Target Consoles';
-    const modeLabel =
-      options.forceFull
-        ? 'Full Re-index'
-        : runMode === 'delta'
-          ? 'Delta Update'
-          : runMode === 'mixed'
-            ? 'Smart Index + Delta'
-            : 'Initial Index';
-    this.log(
-      'info',
-      `Catalog indexer started (${scopeLabel} · ${modeLabel}): ${plannedTargets.length} console(s)`,
-      targetSlugs.join(', '),
-    );
+    if (initialPhase === 'metadata') {
+      const modeLabel =
+        options.forceFull
+          ? 'Full Re-index'
+          : runMode === 'delta'
+            ? 'Delta Update'
+            : runMode === 'mixed'
+              ? 'Smart Index + Delta'
+              : 'Initial Index';
+      this.log(
+        'info',
+        `Catalog indexer started (${scopeLabel} · ${modeLabel}): ${plannedTargets.length} console(s)`,
+        targetSlugs.join(', '),
+      );
+    } else {
+      this.log(
+        'info',
+        `Starting ${isAuto ? 'automatic ' : ''}Users Score sync across ${initialScoreTargets.length} console(s) (${scope === 'full' ? 'all cataloged consoles' : 'target consoles'})`,
+      );
+    }
 
     void (async () => {
       const indexerLogger: LoggerFn = (level, msg, detail) => {
@@ -3695,47 +3925,177 @@ export class ScraperOrchestrator extends EventEmitter {
       const indexedRestBaseCursors = new Map<string, ReturnType<typeof buildUpdatedSystemIndexCursor>>();
       let totalNewDiscovered = 0;
       let totalExistingUpdated = 0;
+
       try {
         const latestCfg = getInternalConfig();
-        if (!this.client.getAuthStatus(latestCfg, getLastAuthenticatedAt()).authenticated) {
+        if (
+          !this.client.getAuthStatus(latestCfg, getLastAuthenticatedAt()).authenticated &&
+          latestCfg.username &&
+          latestCfg.password
+        ) {
           const loginRes = await this.client.login(latestCfg, signal, indexerLogger);
           if (loginRes.authenticated) {
             const ts = recordSuccessfulLogin();
             this.client.setPersistedLastAuthenticatedAt(ts);
+          } else if (initialPhase === 'scores') {
+            this.log(
+              'warn',
+              `Users Score sync could not authenticate (${loginRes.message}); falling back to public top-rated pages.`,
+            );
           }
         }
 
-        while (activeRun.queue.length > 0) {
-          if (signal.aborted || this.shuttingDown) break;
-          await this.waitIfSyncDiscoveryBusy(signal);
-          if (signal.aborted || this.shuttingDown) break;
+        // ── Phase 1: Game Metadata (WP REST JSON) ────────────────────────────
+        if (activeRun.phase === 'metadata') {
+          while (activeRun.queue.length > 0) {
+            if (signal.aborted || this.shuttingDown) break;
+            await this.waitIfSyncDiscoveryBusy(signal);
+            if (signal.aborted || this.shuttingDown) break;
 
-          const planned = activeRun.queue.shift();
-          if (!planned) break;
+            const planned = activeRun.queue.shift();
+            if (!planned) break;
 
-          const systemSlug = planned.slug;
-          const systemAbort = new AbortController();
-          const systemSignal = AbortSignal.any([signal, systemAbort.signal]);
-          activeRun.currentTarget = planned;
-          activeRun.currentSystemAbort = systemAbort;
+            const systemSlug = planned.slug;
+            const systemAbort = new AbortController();
+            const systemSignal = AbortSignal.any([signal, systemAbort.signal]);
+            activeRun.currentTarget = planned;
+            activeRun.currentSystemAbort = systemAbort;
 
-          try {
-            const activeCfg = getInternalConfig();
-            const restBase = await this.client.resolveWpRestBaseForSystem(
-              systemSlug,
-              activeCfg,
-              systemSignal,
-              indexerLogger,
-            );
-            if (systemSignal.aborted || this.shuttingDown) {
-              continue;
-            }
-            const restBaseKey = restBase ? restBase.toLowerCase() : null;
-            if (restBaseKey && indexedRestBases.has(restBaseKey)) {
-              const sharedCursor = indexedRestBaseCursors.get(restBaseKey);
-              if (sharedCursor) {
-                updateSystemIndexCursor(systemSlug, sharedCursor);
+            try {
+              const activeCfg = getInternalConfig();
+              const restBase = await this.client.resolveWpRestBaseForSystem(
+                systemSlug,
+                activeCfg,
+                systemSignal,
+                indexerLogger,
+              );
+              if (systemSignal.aborted || this.shuttingDown) {
+                continue;
               }
+              const restBaseKey = restBase ? restBase.toLowerCase() : null;
+              if (restBaseKey && indexedRestBases.has(restBaseKey)) {
+                const sharedCursor = indexedRestBaseCursors.get(restBaseKey);
+                if (sharedCursor) {
+                  updateSystemIndexCursor(systemSlug, sharedCursor);
+                }
+                activeRun.completedSlugs.add(systemSlug);
+                activeRun.systemsCompleted += 1;
+                this.indexerState.systemsCompleted = activeRun.systemsCompleted;
+                this.indexerState.systemsTotal = activeRun.systemsCompleted + activeRun.queue.length;
+                this.indexerState.remainingUnindexedSystems = this.computeRemainingUnindexedSystemsCount(
+                  getInternalConfig(),
+                );
+                this.emitCatalogUpdated('indexer_system_completed');
+                this.emitStatus();
+                continue;
+              }
+              if (restBaseKey) indexedRestBases.add(restBaseKey);
+
+              this.indexerState = {
+                ...this.indexerState,
+                phase: 'metadata',
+                mode: this.computeActiveIndexerMode(activeRun, this.indexerState.mode ?? null),
+                currentSystem: systemSlug,
+                systemsCompleted: activeRun.systemsCompleted,
+                systemsTotal: activeRun.systemsCompleted + 1 + activeRun.queue.length,
+                currentPage: 1,
+                totalPages: 1,
+              };
+              this.emitStatus();
+
+              const scanStartedAtIso = new Date().toISOString();
+              let pagesForSystem = 0;
+              const seenUrlsForSystem = new Set<string>();
+              let newPostsForSystem = 0;
+              const res = await this.client.listConsoleReleasesViaWpRest(systemSlug, activeCfg, {
+                modifiedAfterIso: planned.modifiedAfterIso,
+                signal: systemSignal,
+                log: indexerLogger,
+                onPageFetched: (page, totalPages) => {
+                  if (systemSignal.aborted) return;
+                  pagesForSystem = Math.max(pagesForSystem, page);
+                  this.indexerState = {
+                    ...this.indexerState,
+                    currentSystem: systemSlug,
+                    currentPage: page,
+                    totalPages,
+                  };
+                  this.emitStatus();
+                },
+                onPostsPage: async (posts, page, totalPages) => {
+                  if (systemSignal.aborted) return;
+                  for (const post of posts) {
+                    if (systemSignal.aborted) return;
+                    if (!post.link) continue;
+                    const canonicalLink = post.link.split('#')[0];
+                    const isDuplicateInRun = seenUrlsForSystem.has(canonicalLink);
+                    seenUrlsForSystem.add(canonicalLink);
+                    const existedBefore =
+                      planned.strategy === 'delta'
+                        ? Boolean(getRepositoryItemByRemoteUrl(canonicalLink))
+                        : false;
+                    upsertIndexedWpRelease(this.buildWpReleaseRecordInput(post, systemSlug, activeCfg));
+                    if (planned.strategy === 'delta' && !isDuplicateInRun) {
+                      if (existedBefore) {
+                        totalExistingUpdated += 1;
+                      } else {
+                        newPostsForSystem += 1;
+                        totalNewDiscovered += 1;
+                      }
+                    }
+                    if (!isDuplicateInRun) {
+                      this.indexerState.indexedCount += 1;
+                    }
+                  }
+                  this.indexerState.currentPage = page;
+                  this.indexerState.totalPages = totalPages;
+                  this.emitCatalogUpdated('indexer_page');
+                  this.emitStatus();
+                  await this.waitIfSyncDiscoveryBusy(systemSignal);
+                },
+              });
+
+              if (systemSignal.aborted || this.shuttingDown) {
+                continue;
+              }
+
+              const postsForSystem = seenUrlsForSystem.size;
+              if (res.supported) {
+                const canonicalSystem = (canonicalizeSystemSlug(systemSlug) || systemSlug).toLowerCase();
+                const localCatalogCount = findLocalCatalogCountForSystem(
+                  getCatalogReleaseCountsBySystem(),
+                  canonicalSystem,
+                );
+                const updatedCursor = buildUpdatedSystemIndexCursor({
+                  existingCursor: planned.existingCursor,
+                  strategy: planned.strategy,
+                  scope,
+                  scanStartedAtIso,
+                  totalPostsFetched: postsForSystem,
+                  newPostsDiscovered: newPostsForSystem,
+                  totalPagesFetched: res.totalPages || res.pagesFetched || pagesForSystem,
+                  pagesIndexed: res.pagesFetched || pagesForSystem,
+                  completed: res.completed,
+                  headerTotalPosts: res.totalWpPosts,
+                  localCatalogCount,
+                });
+                updateSystemIndexCursor(systemSlug, updatedCursor);
+                if (restBaseKey) {
+                  indexedRestBaseCursors.set(restBaseKey, updatedCursor);
+                }
+                if (!res.completed) {
+                  this.log(
+                    'warn',
+                    `Catalog index incomplete for ${systemSlug} (fetched ${res.pagesFetched}/${res.totalPages} pages${res.truncatedReason ? ` · ${res.truncatedReason}` : ''}); will auto-resume full index on next update`,
+                  );
+                }
+              } else {
+                this.log(
+                  'warn',
+                  `Catalog index could not query WP REST for ${systemSlug}${res.truncatedReason ? ` (${res.truncatedReason})` : ''}; leaving console marked unindexed for retry`,
+                );
+              }
+
               activeRun.completedSlugs.add(systemSlug);
               activeRun.systemsCompleted += 1;
               this.indexerState.systemsCompleted = activeRun.systemsCompleted;
@@ -3745,175 +4105,221 @@ export class ScraperOrchestrator extends EventEmitter {
               );
               this.emitCatalogUpdated('indexer_system_completed');
               this.emitStatus();
-              continue;
-            }
-            if (restBaseKey) indexedRestBases.add(restBaseKey);
-
-            this.indexerState = {
-              ...this.indexerState,
-              mode: this.computeActiveIndexerMode(activeRun, this.indexerState.mode ?? null),
-              currentSystem: systemSlug,
-              systemsCompleted: activeRun.systemsCompleted,
-              systemsTotal: activeRun.systemsCompleted + 1 + activeRun.queue.length,
-              currentPage: 1,
-              totalPages: 1,
-            };
-            this.emitStatus();
-
-            const scanStartedAtIso = new Date().toISOString();
-            let pagesForSystem = 0;
-            const seenUrlsForSystem = new Set<string>();
-            let newPostsForSystem = 0;
-            const res = await this.client.listConsoleReleasesViaWpRest(systemSlug, activeCfg, {
-              modifiedAfterIso: planned.modifiedAfterIso,
-              signal: systemSignal,
-              log: indexerLogger,
-              onPageFetched: (page, totalPages) => {
-                if (systemSignal.aborted) return;
-                pagesForSystem = Math.max(pagesForSystem, page);
-                this.indexerState = {
-                  ...this.indexerState,
-                  currentSystem: systemSlug,
-                  currentPage: page,
-                  totalPages,
-                };
+            } catch (sysErr) {
+              if (!signal.aborted && systemAbort.signal.aborted) {
+                // Console was cleanly unchecked mid-scan via live Sync Rules update; advance to next console.
+                this.indexerState.systemsTotal = activeRun.systemsCompleted + activeRun.queue.length;
                 this.emitStatus();
-              },
-              onPostsPage: async (posts, page, totalPages) => {
-                if (systemSignal.aborted) return;
-                for (const post of posts) {
-                  if (systemSignal.aborted) return;
-                  if (!post.link) continue;
-                  const canonicalLink = post.link.split('#')[0];
-                  const isDuplicateInRun = seenUrlsForSystem.has(canonicalLink);
-                  seenUrlsForSystem.add(canonicalLink);
-                  const existedBefore =
-                    planned.strategy === 'delta'
-                      ? Boolean(getRepositoryItemByRemoteUrl(canonicalLink))
-                      : false;
-                  upsertIndexedWpRelease(this.buildWpReleaseRecordInput(post, systemSlug, activeCfg));
-                  if (planned.strategy === 'delta' && !isDuplicateInRun) {
-                    if (existedBefore) {
-                      totalExistingUpdated += 1;
-                    } else {
-                      newPostsForSystem += 1;
-                      totalNewDiscovered += 1;
-                    }
-                  }
-                  if (!isDuplicateInRun) {
-                    this.indexerState.indexedCount += 1;
-                  }
-                }
-                this.indexerState.currentPage = page;
-                this.indexerState.totalPages = totalPages;
-                this.emitCatalogUpdated('indexer_page');
-                this.emitStatus();
-                await this.waitIfSyncDiscoveryBusy(systemSignal);
-              },
-            });
-
-            if (systemSignal.aborted || this.shuttingDown) {
-              continue;
+                continue;
+              }
+              throw sysErr;
+            } finally {
+              if (activeRun.currentSystemAbort === systemAbort) {
+                activeRun.currentSystemAbort = null;
+                activeRun.currentTarget = null;
+              }
             }
+          }
 
-            const postsForSystem = seenUrlsForSystem.size;
-            if (res.supported) {
-              const canonicalSystem = (canonicalizeSystemSlug(systemSlug) || systemSlug).toLowerCase();
-              const localCatalogCount = findLocalCatalogCountForSystem(
-                getCatalogReleaseCountsBySystem(),
-                canonicalSystem,
+          if (!signal.aborted && !this.shuttingDown) {
+            if (activeRun.systemsCompleted === 0 && activeRun.liveCancelledCount > 0) {
+              this.log(
+                'info',
+                'Catalog indexing stopped early after mid-run Target Consoles update — no remaining target consoles to index',
               );
-              const updatedCursor = buildUpdatedSystemIndexCursor({
-                existingCursor: planned.existingCursor,
-                strategy: planned.strategy,
-                scope,
-                scanStartedAtIso,
-                totalPostsFetched: postsForSystem,
-                newPostsDiscovered: newPostsForSystem,
-                totalPagesFetched: res.totalPages || res.pagesFetched || pagesForSystem,
-                pagesIndexed: res.pagesFetched || pagesForSystem,
-                completed: res.completed,
-                headerTotalPosts: res.totalWpPosts,
-                localCatalogCount,
-              });
-              updateSystemIndexCursor(systemSlug, updatedCursor);
-              if (restBaseKey) {
-                indexedRestBaseCursors.set(restBaseKey, updatedCursor);
-              }
-              if (!res.completed) {
-                this.log(
-                  'warn',
-                  `Catalog index incomplete for ${systemSlug} (fetched ${res.pagesFetched}/${res.totalPages} pages${res.truncatedReason ? ` · ${res.truncatedReason}` : ''}); will auto-resume full index on next update`,
-                );
-              }
+            } else if (this.indexerState.mode === 'delta') {
+              const summary =
+                this.indexerState.indexedCount === 0
+                  ? 'already up to date'
+                  : `${totalNewDiscovered} new, ${totalExistingUpdated} updated`;
+              this.log(
+                'info',
+                `Catalog delta update complete: ${summary} across ${activeRun.systemsCompleted} console(s)`,
+              );
             } else {
               this.log(
-                'warn',
-                `Catalog index could not query WP REST for ${systemSlug}${res.truncatedReason ? ` (${res.truncatedReason})` : ''}; leaving console marked unindexed for retry`,
+                'info',
+                `Catalog indexing complete: ${this.indexerState.indexedCount} release(s) cataloged across ${activeRun.systemsCompleted} console(s)`,
               );
             }
-
-            activeRun.completedSlugs.add(systemSlug);
-            activeRun.systemsCompleted += 1;
-            this.indexerState.systemsCompleted = activeRun.systemsCompleted;
-            this.indexerState.systemsTotal = activeRun.systemsCompleted + activeRun.queue.length;
-            this.indexerState.remainingUnindexedSystems = this.computeRemainingUnindexedSystemsCount(
-              getInternalConfig(),
-            );
             this.emitCatalogUpdated('indexer_system_completed');
-            this.emitStatus();
-          } catch (sysErr) {
-            if (!signal.aborted && systemAbort.signal.aborted) {
-              // Console was cleanly unchecked mid-scan via live Sync Rules update; advance to next console.
-              this.indexerState.systemsTotal = activeRun.systemsCompleted + activeRun.queue.length;
-              this.emitStatus();
-              continue;
-            }
-            throw sysErr;
-          } finally {
-            if (activeRun.currentSystemAbort === systemAbort) {
-              activeRun.currentSystemAbort = null;
-              activeRun.currentTarget = null;
+            this.evaluateAndEmitAchievements();
+
+            // Seamlessly transition into Phase 2 (Users Scores) for consoles needing a score refresh.
+            if (!(activeRun.scoresAuto && this.ratingsAutoPausedByUser)) {
+              const nextScoreTargets = this.planScorePhaseTargets(
+                getInternalConfig(),
+                activeRun.scope,
+                activeRun.scoresAuto,
+              );
+              if (nextScoreTargets.length > 0) {
+                activeRun.phase = 'scores';
+                activeRun.scoreQueue = [...nextScoreTargets];
+                this.indexerState = {
+                  ...this.indexerState,
+                  phase: 'scores',
+                  mode: 'scores',
+                  currentSystem: nextScoreTargets[0] || null,
+                  systemsCompleted: 0,
+                  systemsTotal: nextScoreTargets.length,
+                  currentPage: 0,
+                  totalPages: 0,
+                  ratedCount: 0,
+                  ratingsUpdatedCount: 0,
+                  remainingUnindexedSystems: this.computeRemainingUnindexedSystemsCount(
+                    getInternalConfig(),
+                  ),
+                  waitingForSync: false,
+                };
+                this.emitStatus();
+                this.log(
+                  'info',
+                  `Starting ${activeRun.scoresAuto ? 'automatic ' : ''}Users Score sync across ${nextScoreTargets.length} console(s) (${activeRun.scope === 'full' ? 'all cataloged consoles' : 'target consoles'})`,
+                );
+              }
             }
           }
         }
 
-        if (!signal.aborted && !this.shuttingDown) {
-          if (activeRun.systemsCompleted === 0 && activeRun.liveCancelledCount > 0) {
+        // ── Phase 2: Users Scores & Most Voted Ranks (RGT HTML archive) ──────
+        if (activeRun.phase === 'scores' && !signal.aborted && !this.shuttingDown) {
+          const scoreLogger: LoggerFn = (level, msg, detail) => this.log(level, msg, detail ?? null);
+
+          while (activeRun.scoreQueue.length > 0) {
+            if (signal.aborted || this.shuttingDown) break;
+            await this.waitIfSyncDiscoveryBusy(signal);
+            if (signal.aborted || this.shuttingDown) break;
+
+            const slug = activeRun.scoreQueue.shift();
+            if (!slug) break;
+
+            const systemAbort = new AbortController();
+            const systemSignal = AbortSignal.any([signal, systemAbort.signal]);
+            activeRun.currentScoreSlug = slug;
+            activeRun.currentSystemAbort = systemAbort;
+
+            this.indexerState = {
+              ...this.indexerState,
+              phase: 'scores',
+              mode: 'scores',
+              currentSystem: slug,
+              systemsCompleted: activeRun.scoreSystemsCompleted,
+              systemsTotal: activeRun.scoreSystemsCompleted + 1 + activeRun.scoreQueue.length,
+              currentPage: 0,
+              totalPages: 0,
+            };
+            this.emitStatus();
+
+            try {
+              let systemUpdated = 0;
+              let systemRated = 0;
+              const crawlRes = await this.client.listConsoleRatingsFromRgt(
+                slug,
+                getInternalConfig(),
+                {
+                  signal: systemSignal,
+                  log: scoreLogger,
+                  onPageFetched: async ({ page, totalPages, cards }) => {
+                    if (systemSignal.aborted || this.shuttingDown) return;
+                    const persisted = batchUpdateReleaseRatings(
+                      cards.map((entry) => ({
+                        remoteUrl: entry.pageUrl,
+                        userRating: entry.userRating,
+                        votedRank: entry.votedRank ?? null,
+                        rgtDownloads: entry.rgtDownloads,
+                        downloadsLabel: entry.rgtDownloadsText,
+                      })),
+                    );
+                    systemUpdated += persisted.matched;
+                    systemRated += persisted.ratedUpdated;
+                    this.indexerState = {
+                      ...this.indexerState,
+                      phase: 'scores',
+                      currentSystem: slug,
+                      currentPage: page,
+                      totalPages,
+                      ratingsUpdatedCount: (this.indexerState.ratingsUpdatedCount ?? 0) + persisted.matched,
+                      ratedCount: (this.indexerState.ratedCount ?? 0) + persisted.ratedUpdated,
+                    };
+                    if (persisted.matched > 0) {
+                      this.emitCatalogUpdated('ratings_updated');
+                    }
+                    this.emitStatus();
+                    await this.waitIfSyncDiscoveryBusy(systemSignal);
+                  },
+                },
+              );
+              if (systemSignal.aborted || this.shuttingDown) {
+                continue;
+              }
+              if (crawlRes.supported) {
+                updateSystemRatingsSyncCursor(slug, {
+                  lastSyncedAt: new Date().toISOString(),
+                  ratedCount: systemRated,
+                  updatedCount: systemUpdated,
+                  usedFallback: crawlRes.usedFallback,
+                });
+              }
+              if (crawlRes.usedFallback) {
+                this.log(
+                  'info',
+                  `Users Score sync for ${slug}: synced top page via public RGT database API (sign in for full multi-page ratings)`,
+                );
+              }
+            } catch (sysErr) {
+              if (!signal.aborted && systemAbort.signal.aborted) {
+                this.indexerState.systemsTotal =
+                  activeRun.scoreSystemsCompleted + activeRun.scoreQueue.length;
+                this.emitStatus();
+                continue;
+              }
+              if (signal.aborted || this.shuttingDown) break;
+              const msg = sysErr instanceof Error ? sysErr.message : String(sysErr);
+              this.log('warn', `Users Score sync skipped ${slug}: ${msg}`);
+            } finally {
+              if (activeRun.currentSystemAbort === systemAbort) {
+                activeRun.currentSystemAbort = null;
+                activeRun.currentScoreSlug = null;
+              }
+            }
+
+            activeRun.completedScoreSlugs.add(slug);
+            activeRun.scoreSystemsCompleted += 1;
+            this.indexerState = {
+              ...this.indexerState,
+              systemsCompleted: activeRun.scoreSystemsCompleted,
+              systemsTotal: activeRun.scoreSystemsCompleted + activeRun.scoreQueue.length,
+            };
+            this.emitStatus();
+          }
+
+          if (!signal.aborted && !this.shuttingDown) {
             this.log(
               'info',
-              'Catalog indexing stopped early after mid-run Target Consoles update — no remaining target consoles to index',
-            );
-          } else if (this.indexerState.mode === 'delta') {
-            const summary =
-              this.indexerState.indexedCount === 0
-                ? 'already up to date'
-                : `${totalNewDiscovered} new, ${totalExistingUpdated} updated`;
-            this.log(
-              'info',
-              `Catalog delta update complete: ${summary} across ${activeRun.systemsCompleted} console(s)`,
-            );
-          } else {
-            this.log(
-              'info',
-              `Catalog indexing complete: ${this.indexerState.indexedCount} release(s) cataloged across ${activeRun.systemsCompleted} console(s)`,
+              `Users Score sync complete: updated ${this.indexerState.ratingsUpdatedCount ?? 0} release(s) (${this.indexerState.ratedCount ?? 0} rated) across ${activeRun.scoreSystemsCompleted} console(s)`,
             );
           }
         }
       } catch (err) {
-        if (!signal.aborted) {
+        if (!signal.aborted && !this.shuttingDown) {
           const msg = err instanceof Error ? err.message : String(err);
           this.indexerState.lastError = msg;
-          this.log('warn', `Catalog indexing paused: ${msg}`);
+          this.log(
+            'warn',
+            activeRun.phase === 'scores'
+              ? `Users Score sync paused: ${msg}`
+              : `Catalog indexing paused: ${msg}`,
+          );
         }
       } finally {
         if (this.activeIndexerRun === activeRun) {
-          const finishedCleanly = !signal.aborted && !this.shuttingDown;
           this.activeIndexerRun = null;
           this.indexerState = {
             ...this.indexerState,
             active: false,
             mode: null,
+            phase: null,
+            auto: false,
             currentSystem: null,
             waitingForSync: false,
             remainingUnindexedSystems: this.computeRemainingUnindexedSystemsCount(getInternalConfig()),
@@ -3924,9 +4330,6 @@ export class ScraperOrchestrator extends EventEmitter {
           this.emitCatalogUpdated('indexer_finished');
           this.emitStatus();
           this.evaluateAndEmitAchievements();
-          if (finishedCleanly) {
-            this.triggerAutoRatingsSync(scope);
-          }
         }
       }
     })();
@@ -3936,6 +4339,10 @@ export class ScraperOrchestrator extends EventEmitter {
 
   stopCatalogIndex(): boolean {
     if (!this.indexerState.active || !this.indexerAbortController) return false;
+    const wasScoresPhase = this.indexerState.phase === 'scores';
+    if (wasScoresPhase) {
+      this.ratingsAutoPausedByUser = true;
+    }
     this.activeIndexerRun?.currentSystemAbort?.abort();
     this.activeIndexerRun = null;
     this.indexerAbortController.abort();
@@ -3944,10 +4351,16 @@ export class ScraperOrchestrator extends EventEmitter {
       ...this.indexerState,
       active: false,
       mode: null,
+      phase: null,
+      auto: false,
       currentSystem: null,
       waitingForSync: false,
     };
-    this.log('info', 'Catalog background indexing paused by user');
+    this.log(
+      'info',
+      wasScoresPhase ? 'Users Score sync paused by user' : 'Catalog background indexing paused by user',
+    );
+    this.emitCatalogUpdated('indexer_finished');
     this.emitStatus();
     return true;
   }
@@ -3956,240 +4369,26 @@ export class ScraperOrchestrator extends EventEmitter {
     if (
       this.shuttingDown ||
       this.ratingsAutoPausedByUser ||
-      this.ratingsSyncState.active ||
       this.indexerState.active
     ) {
       return;
     }
-    void this.startRatingsSync(scope, { auto: true }).catch(() => undefined);
-  }
-
-  private async waitForRatingsBackgroundWindow(signal: AbortSignal): Promise<void> {
-    while ((this.activeRun !== null || this.indexerState.active) && !signal.aborted && !this.shuttingDown) {
-      await this.waitIfActiveRunBusy(signal);
-      if (this.indexerState.active && !signal.aborted && !this.shuttingDown) {
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, 1500);
-          timer.unref();
-        });
-      }
-    }
+    void this.startCatalogIndex(scope, { auto: true, scoresOnly: true }).catch(() => undefined);
   }
 
   async startRatingsSync(
     scope: 'filtered' | 'full' = 'filtered',
     options: { auto?: boolean } = {},
   ): Promise<{ started: boolean; targets: string[] }> {
-    const isAuto = Boolean(options.auto);
-
-    if (this.ratingsSyncState.active) {
-      if (isAuto) return { started: false, targets: [] };
-      throw new Error('Users Score sync is already running.');
-    }
-
-    if (isAuto && (this.ratingsAutoPausedByUser || this.indexerState.active)) {
-      return { started: false, targets: [] };
-    }
-
-    const cfg = getInternalConfig();
-    const auth = this.client.getAuthStatus(cfg, getLastAuthenticatedAt());
-    if (isAuto && !auth.hasCompletedLogin && !auth.authenticated) {
-      return { started: false, targets: [] };
-    }
-
-    const catalogedSystems = listCatalogSystemsWithItems();
-    if (catalogedSystems.length === 0) {
-      if (isAuto) return { started: false, targets: [] };
-      throw new Error('Catalog is empty. Index at least one console before syncing Users Scores.');
-    }
-
-    let candidateSlugs: string[];
-    if (scope === 'filtered') {
-      const targetScope = resolveTargetConsoleScope(cfg.systemFilter, catalogedSystems);
-      candidateSlugs = targetScope.length > 0 ? targetScope : catalogedSystems;
-    } else {
-      candidateSlugs = catalogedSystems;
-    }
-
-    const plan = planRatingsSyncTargets({
-      candidateTargets: candidateSlugs,
-      ratingsSyncState: getSystemRatingsSyncState(),
-      auto: isAuto,
-      isAuthenticated: Boolean(auth.authenticated || auth.hasCompletedLogin),
+    const res = await this.startCatalogIndex(scope, {
+      auto: options.auto,
+      scoresOnly: true,
     });
-    const targetSlugs = plan.targets;
-    if (targetSlugs.length === 0) {
-      return { started: false, targets: [] };
-    }
-
-    if (!isAuto) {
-      this.ratingsAutoPausedByUser = false;
-    }
-
-    const runAbort = new AbortController();
-    this.ratingsSyncAbortController = runAbort;
-    const signal = runAbort.signal;
-
-    this.ratingsSyncState = {
-      active: true,
-      auto: isAuto,
-      scope,
-      currentSystem: targetSlugs[0] || null,
-      systemsCompleted: 0,
-      systemsTotal: targetSlugs.length,
-      currentPage: 0,
-      totalPages: 0,
-      updatedCount: 0,
-      ratedCount: 0,
-      lastError: null,
-    };
-    this.emitStatus();
-
-    const runLogger: LoggerFn = (level, msg, detail) => this.log(level, msg, detail ?? null);
-
-    void (async () => {
-      try {
-        await this.waitForRatingsBackgroundWindow(signal);
-        if (signal.aborted || this.shuttingDown) return;
-
-        const liveCfg = getInternalConfig();
-        if (!this.client.getAuthStatus(liveCfg).authenticated && liveCfg.username && liveCfg.password) {
-          const authRes = await this.client.login(liveCfg, signal, runLogger);
-          if (authRes.authenticated) {
-            recordSuccessfulLogin();
-          } else {
-            this.log(
-              'warn',
-              `Users Score sync could not authenticate (${authRes.message}); falling back to public top-rated pages.`,
-            );
-          }
-        }
-
-        this.log(
-          'info',
-          `Starting ${isAuto ? 'automatic ' : ''}Users Score sync across ${targetSlugs.length} console(s) (${scope === 'full' ? 'all cataloged consoles' : 'target consoles'})`,
-        );
-
-        let systemsCompleted = 0;
-        for (const slug of targetSlugs) {
-          if (signal.aborted || this.shuttingDown) break;
-          await this.waitForRatingsBackgroundWindow(signal);
-          if (signal.aborted || this.shuttingDown) break;
-
-          this.ratingsSyncState = {
-            ...this.ratingsSyncState,
-            currentSystem: slug,
-            currentPage: 0,
-            totalPages: 0,
-          };
-          this.emitStatus();
-
-          try {
-            let systemUpdated = 0;
-            let systemRated = 0;
-            const crawlRes = await this.client.listConsoleRatingsFromRgt(slug, getInternalConfig(), {
-              signal,
-              log: runLogger,
-              onPageFetched: async ({ page, totalPages, cards }) => {
-                if (signal.aborted || this.shuttingDown) return;
-                const persisted = batchUpdateReleaseRatings(
-                  cards.map((entry) => ({
-                    remoteUrl: entry.pageUrl,
-                    userRating: entry.userRating,
-                    votedRank: entry.votedRank ?? null,
-                    rgtDownloads: entry.rgtDownloads,
-                    downloadsLabel: entry.rgtDownloadsText,
-                  })),
-                );
-                systemUpdated += persisted.matched;
-                systemRated += persisted.ratedUpdated;
-                this.ratingsSyncState = {
-                  ...this.ratingsSyncState,
-                  currentSystem: slug,
-                  currentPage: page,
-                  totalPages,
-                  updatedCount: this.ratingsSyncState.updatedCount + persisted.matched,
-                  ratedCount: this.ratingsSyncState.ratedCount + persisted.ratedUpdated,
-                };
-                if (persisted.matched > 0) {
-                  this.emitCatalogUpdated('ratings_updated');
-                }
-                this.emitStatus();
-                await this.waitForRatingsBackgroundWindow(signal);
-              },
-            });
-            if (!signal.aborted && !this.shuttingDown && crawlRes.supported) {
-              updateSystemRatingsSyncCursor(slug, {
-                lastSyncedAt: new Date().toISOString(),
-                ratedCount: systemRated,
-                updatedCount: systemUpdated,
-                usedFallback: crawlRes.usedFallback,
-              });
-            }
-            if (crawlRes.usedFallback) {
-              this.log(
-                'info',
-                `Users Score sync for ${slug}: synced top page via public RGT database API (sign in for full multi-page ratings)`,
-              );
-            }
-          } catch (sysErr) {
-            if (signal.aborted || this.shuttingDown) break;
-            const msg = sysErr instanceof Error ? sysErr.message : String(sysErr);
-            this.log('warn', `Users Score sync skipped ${slug}: ${msg}`);
-          }
-
-          systemsCompleted += 1;
-          this.ratingsSyncState = {
-            ...this.ratingsSyncState,
-            systemsCompleted,
-          };
-          this.emitStatus();
-        }
-
-        if (!signal.aborted && !this.shuttingDown) {
-          this.log(
-            'info',
-            `Users Score sync complete: updated ${this.ratingsSyncState.updatedCount} release(s) (${this.ratingsSyncState.ratedCount} rated) across ${systemsCompleted} console(s)`,
-          );
-        }
-      } catch (err) {
-        if (!signal.aborted && !this.shuttingDown) {
-          const msg = err instanceof Error ? err.message : String(err);
-          this.ratingsSyncState.lastError = msg;
-          this.log('warn', `Users Score sync paused: ${msg}`);
-        }
-      } finally {
-        if (this.ratingsSyncAbortController === runAbort) {
-          this.ratingsSyncAbortController = null;
-        }
-        this.ratingsSyncState = {
-          ...this.ratingsSyncState,
-          active: false,
-          auto: false,
-          currentSystem: null,
-        };
-        this.emitCatalogUpdated('ratings_finished');
-        this.emitStatus();
-      }
-    })();
-
-    return { started: true, targets: targetSlugs };
+    return { started: res.started, targets: res.targets };
   }
 
   stopRatingsSync(): boolean {
-    if (!this.ratingsSyncState.active || !this.ratingsSyncAbortController) return false;
-    this.ratingsAutoPausedByUser = true;
-    this.ratingsSyncAbortController.abort();
-    this.ratingsSyncAbortController = null;
-    this.ratingsSyncState = {
-      ...this.ratingsSyncState,
-      active: false,
-      auto: false,
-      currentSystem: null,
-    };
-    this.log('info', 'Users Score sync paused by user');
-    this.emitStatus();
-    return true;
+    return this.stopCatalogIndex();
   }
 
   hasActiveDownloadQueue(): boolean {
@@ -9285,9 +9484,6 @@ export class ScraperOrchestrator extends EventEmitter {
     if (this.ratingsAutoRefreshTimer) {
       clearInterval(this.ratingsAutoRefreshTimer);
       this.ratingsAutoRefreshTimer = null;
-    }
-    if (this.ratingsSyncAbortController) {
-      this.ratingsSyncAbortController.abort();
     }
 
     // Persist interruption metadata BEFORE aborting the active download queue so that

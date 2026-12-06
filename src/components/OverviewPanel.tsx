@@ -2866,32 +2866,48 @@ export function OverviewPanel({
 
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
                   {status.auth.hasCompletedLogin && status.indexer?.active && onStopCatalogIndex ? (
-                    <button
-                      type="button"
-                      disabled={indexerBusy}
-                      onClick={async () => {
-                        setIndexerBusy(true);
-                        try {
-                          await onStopCatalogIndex();
-                        } finally {
-                          setIndexerBusy(false);
-                        }
-                      }}
-                      title={
-                        status.indexer.waitingForSync
-                          ? 'Briefly waiting for the active sync discovery scan to finish — will resume automatically alongside downloads (click to pause)'
-                          : `Background catalog indexing${status.indexer.currentSystem ? ` (${status.indexer.currentSystem}${status.indexer.totalPages > 0 ? ` · Page ${status.indexer.currentPage}/${status.indexer.totalPages}` : ''})` : ''} — click to pause (already indexed games stay saved)`
-                      }
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono border border-crt-amber/60 text-crt-amber hover:bg-crt-amber/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                    >
-                      <Pause className="h-3.5 w-3.5 shrink-0" />
-                      <span>
-                        {status.indexer.waitingForSync
-                          ? 'Waiting for sync scan'
-                          : `Indexing ${status.indexer.systemsCompleted + (status.indexer.currentSystem ? 1 : 0)}/${Math.max(1, status.indexer.systemsTotal)}`}{' '}
-                        · Pause
-                      </span>
-                    </button>
+                    (() => {
+                      const idx = status.indexer;
+                      const isScoresPhase = idx.phase === 'scores';
+                      const stepNum = idx.systemsCompleted + (idx.currentSystem ? 1 : 0);
+                      const totalNum = Math.max(1, idx.systemsTotal);
+                      const pageSuffix =
+                        idx.totalPages > 0 ? ` · Page ${idx.currentPage}/${idx.totalPages}` : '';
+                      const ratedSuffix =
+                        isScoresPhase ? ` · ${(idx.ratedCount ?? 0).toLocaleString()} rated` : '';
+                      return (
+                        <button
+                          type="button"
+                          disabled={indexerBusy}
+                          onClick={async () => {
+                            setIndexerBusy(true);
+                            try {
+                              await onStopCatalogIndex();
+                            } finally {
+                              setIndexerBusy(false);
+                            }
+                          }}
+                          title={
+                            idx.waitingForSync
+                              ? 'Briefly waiting for the active sync discovery scan to finish — will resume automatically alongside downloads (click to pause)'
+                              : isScoresPhase
+                                ? `Syncing Users Scores${idx.currentSystem ? ` (${idx.currentSystem}${pageSuffix}${ratedSuffix})` : ''} — click to pause (already fetched scores stay saved)`
+                                : `Background catalog indexing${idx.currentSystem ? ` (${idx.currentSystem}${pageSuffix})` : ''} — click to pause (already indexed games stay saved)`
+                          }
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono border border-crt-amber/60 text-crt-amber hover:bg-crt-amber/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          <Pause className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {idx.waitingForSync
+                              ? 'Waiting for sync scan'
+                              : isScoresPhase
+                                ? `Scores ${stepNum}/${totalNum}`
+                                : `Indexing ${stepNum}/${totalNum}`}{' '}
+                            · Pause
+                          </span>
+                        </button>
+                      );
+                    })()
                   ) : (
                     status.auth.hasCompletedLogin &&
                     onStartCatalogIndex &&

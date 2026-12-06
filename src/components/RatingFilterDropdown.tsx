@@ -17,13 +17,14 @@ import {
   RATING_PRESET_THRESHOLDS,
   type CatalogRatingFilterMode,
 } from '../shared/catalogRating';
-import type { CatalogFacetCounts, RatingsSyncStatus } from '../types';
+import type { CatalogFacetCounts, CatalogIndexerPhase, RatingsSyncStatus } from '../types';
 
 interface RatingFilterDropdownProps {
   minRating: number | null;
   ratingMode: CatalogRatingFilterMode;
   counts?: CatalogFacetCounts['ratings'];
   ratingsSync?: RatingsSyncStatus;
+  indexerPhase?: CatalogIndexerPhase | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   onChange: (next: { minRating: number | null; ratingMode: CatalogRatingFilterMode }) => void;
@@ -37,6 +38,7 @@ export function RatingFilterDropdown({
   ratingMode,
   counts,
   ratingsSync,
+  indexerPhase = null,
   open,
   onOpenChange,
   onChange,
@@ -305,16 +307,21 @@ export function RatingFilterDropdown({
           <div className="px-3 py-2 bg-crt-bg flex items-center justify-between gap-2 text-[11px] font-mono">
             <span className="text-crt-muted tabular-nums truncate">
               {isSyncing && ratingsSync
-                ? `Syncing ${ratingsSync.currentSystem || ''} (${ratingsSync.ratedCount.toLocaleString()} rated)`
-                : counts
-                  ? `${counts.rated.toLocaleString()} / ${counts.total.toLocaleString()} rated · Auto`
-                  : 'Auto-synced from RGT'}
+                ? ratingsSync.waitingForSync
+                  ? 'Waiting for sync scan…'
+                  : `Syncing ${ratingsSync.currentSystem || ''} (${ratingsSync.ratedCount.toLocaleString()} rated)`
+                : indexerPhase === 'metadata'
+                  ? 'Indexing catalog first · scores follow'
+                  : counts
+                    ? `${counts.rated.toLocaleString()} / ${counts.total.toLocaleString()} rated · Auto`
+                    : 'Auto-synced from RGT'}
             </span>
             {isSyncing && onStopRatingsSync ? (
               <button
                 type="button"
                 disabled={syncBusy}
                 onClick={() => void onStopRatingsSync()}
+                title="Pause background Users Score sync (already fetched scores stay saved)"
                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-crt-amber/55 text-crt-amber hover:bg-crt-amber/10 transition-colors shrink-0 cursor-pointer disabled:opacity-50"
               >
                 <Pause className="h-3 w-3" />
@@ -325,7 +332,11 @@ export function RatingFilterDropdown({
                 type="button"
                 disabled={syncBusy}
                 onClick={() => void onStartRatingsSync('filtered')}
-                title="Users Scores sync automatically in the background (refreshed every 24h). Click to refresh immediately."
+                title={
+                  indexerPhase === 'metadata'
+                    ? 'Catalog metadata is indexing now — click to force a full Users Score refresh immediately after'
+                    : 'Users Scores sync automatically in the background (refreshed every 24h). Click to refresh immediately.'
+                }
                 className="inline-flex items-center gap-1 px-2 py-1 rounded border border-crt-border text-crt-muted hover:text-crt-amber hover:border-crt-amber/55 hover:bg-crt-amber/10 transition-colors shrink-0 cursor-pointer disabled:opacity-50"
               >
                 <RefreshCw className={`h-3 w-3 ${syncBusy ? 'animate-spin' : ''}`} />

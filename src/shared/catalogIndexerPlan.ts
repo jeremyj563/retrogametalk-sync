@@ -9,7 +9,8 @@ import { canonicalizeSystemSlug } from './systemCatalog.ts';
 
 export type CatalogIndexScope = 'filtered' | 'full';
 export type CatalogIndexStrategy = 'delta' | 'full';
-export type CatalogIndexMode = 'delta' | 'full' | 'mixed';
+export type CatalogIndexPhase = 'metadata' | 'scores';
+export type CatalogIndexMode = 'delta' | 'full' | 'mixed' | 'scores';
 
 /**
  * Safety overlap subtracted from each console's `lastIndexedAt` cursor during delta updates
@@ -517,4 +518,122 @@ export function shouldStartAutoCatalogIndexOnConsoleChange(
   ctx: ActiveRunDiscoveryContext,
 ): boolean {
   return !shouldCatalogIndexerYieldToActiveRun(ctx);
+}
+
+export interface LiveScoreQueueReconcileResult {
+  abortCurrentSystem: boolean;
+  nextQueue: string[];
+  addedSlugs: string[];
+  removedSlugs: string[];
+  reprioritized: boolean;
+  changed: boolean;
+}
+
+/**
+ * Reconciles the Phase 2 (Users Scores) queue of an active unified Catalog Indexer run
+ * when Target Consoles change mid-run:
+ * - In `filtered` scope: drops unchecked consoles (aborting the active console if unchecked)
+ *   and appends newly eligible target consoles.
+ * - In `full` scope: keeps all consoles in the queue, reprioritizing newly selected target
+ *   consoles to the front.
+ */
+export function reconcileActiveScorePhaseQueue(params: {
+  scope: CatalogIndexScope;
+  currentSlug: string | null;
+  remainingQueue: readonly string[];
+  completedSlugs: ReadonlySet<string>;
+  desiredCandidateSlugs: readonly string[];
+  desiredScoreTargets: readonly string[];
+}): LiveScoreQueueReconcileResult {
+  const {
+    scope,
+    currentSlug,
+    remainingQueue,
+    completedSlugs,
+    desiredCandidateSlugs,
+    desiredScoreTargets,
+  } = params;
+
+  const normalizeSlug = (raw: string): string =>
+    (canonicalizeSystemSlug(raw) || raw.trim()).toLowerCase();
+
+  const currentCanonical = currentSlug ? normalizeSlug(currentSlug) : null;
+  const completedCanonical = new Set<string>();
+  for (const s of completedSlugs) {
+    const c = normalizeSlug(s);
+    if (c) completedCanonical.add(c);
+  }
+
+  if (scope === 'full') {
+    const priorityRank = new Map<string, number>();
+    desiredCandidateSlugs.forEach((raw, idx) => {
+      const c = normalizeSlug(raw);
+      if (c && !priorityRank.has(c)) priorityRank.set(c, idx);
+    });
+    const nextQueue = [...remainingQueue].sort((a, b) => {
+      const ra = priorityRank.get(normalizeSlug(a)) ?? Number.MAX_SAFE_INTEGER;
+      const rb = priorityRank.get(normalizeSlug(b)) ?? Number.MAX_SAFE_INTEGER;
+      return ra - rb;
+    });
+    const reprioritized = nextQueue.some(
+      (slug, idx) => normalizeSlug(slug) !== normalizeSlug(remainingQueue[idx] ?? ''),
+    );
+    return {
+      abortCurrentSystem: false,
+      nextQueue,
+      addedSlugs: [],
+      removedSlugs: [],
+      reprioritized,
+      changed: reprioritized,
+    };
+  }
+
+  const desiredSet = new Set<string>();
+  for (const raw of desiredCandidateSlugs) {
+    const c = normalizeSlug(raw);
+    if (c) desiredSet.add(c);
+  }
+
+  const abortCurrentSystem = Boolean(currentCanonical && !desiredSet.has(currentCanonical));
+  const removedSlugs: string[] = [];
+  if (abortCurrentSystem && currentCanonical) {
+    removedSlugs.push(currentCanonical);
+  }
+
+  const survivingQueue: string[] = [];
+  const survivingSet = new Set<string>();
+  for (const raw of remainingQueue) {
+    const c = normalizeSlug(raw);
+    if (!c) continue;
+    if (!desiredSet.has(c)) {
+      if (!removedSlugs.includes(c)) removedSlugs.push(c);
+      continue;
+    }
+    if (!survivingSet.has(c)) {
+      survivingSet.add(c);
+      survivingQueue.push(c);
+    }
+  }
+
+  const addedSlugs: string[] = [];
+  for (const raw of desiredScoreTargets) {
+    const c = normalizeSlug(raw);
+    if (!c) continue;
+    const isActiveUnaborted = Boolean(currentCanonical && c === currentCanonical && !abortCurrentSystem);
+    if (completedCanonical.has(c) || isActiveUnaborted || survivingSet.has(c)) {
+      continue;
+    }
+    survivingSet.add(c);
+    survivingQueue.push(c);
+    addedSlugs.push(c);
+  }
+
+  return {
+    abortCurrentSystem,
+    nextQueue: survivingQueue,
+    addedSlugs,
+    removedSlugs,
+    reprioritized: false,
+    changed: abortCurrentSystem || addedSlugs.length > 0 || removedSlugs.length > 0,
+  };
 }

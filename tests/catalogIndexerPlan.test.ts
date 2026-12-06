@@ -8,6 +8,7 @@ import {
   formatLiveIndexerReloadSummary,
   planCatalogIndexTargets,
   reconcileActiveCatalogIndexQueue,
+  reconcileActiveScorePhaseQueue,
   type CatalogIndexCursorRecord,
   type PlannedCatalogIndexTarget,
 } from '../src/shared/catalogIndexerPlan.ts';
@@ -608,6 +609,58 @@ test('buildUpdatedSystemIndexCursor decrements stale console count one console a
   assert.deepEqual(afterFirst.fresh, ['snes']);
   assert.deepEqual(afterFirst.stale, ['gba']);
   assert.deepEqual(afterFirst.unindexed, []);
+});
+
+test('reconcileActiveScorePhaseQueue aborts unchecked active console, drops unchecked queued ones, and appends newly eligible score targets', () => {
+  const reconciled = reconcileActiveScorePhaseQueue({
+    scope: 'filtered',
+    currentSlug: 'psx-iso',
+    remainingQueue: ['snes-rom', 'nes-roms'],
+    completedSlugs: new Set(['gb']),
+    desiredCandidateSlugs: ['snes-rom', 'gba-roms'],
+    desiredScoreTargets: ['snes-rom', 'gba-roms'],
+  });
+
+  assert.equal(reconciled.changed, true);
+  assert.equal(reconciled.abortCurrentSystem, true);
+  assert.deepEqual(reconciled.removedSlugs, ['psx-iso', 'nes-roms']);
+  assert.deepEqual(reconciled.addedSlugs, ['gba-roms']);
+  assert.deepEqual(reconciled.nextQueue, ['snes-rom', 'gba-roms']);
+});
+
+test('reconcileActiveScorePhaseQueue reprioritizes full-scope score queue without dropping any site consoles', () => {
+  const reconciled = reconcileActiveScorePhaseQueue({
+    scope: 'full',
+    currentSlug: '3do-iso',
+    remainingQueue: ['atari-2600', 'n64', 'gba-roms'],
+    completedSlugs: new Set(['snes-rom']),
+    desiredCandidateSlugs: ['gba-roms', 'n64', 'atari-2600'],
+    desiredScoreTargets: ['gba-roms', 'n64', 'atari-2600'],
+  });
+
+  assert.equal(reconciled.changed, true);
+  assert.equal(reconciled.abortCurrentSystem, false);
+  assert.equal(reconciled.reprioritized, true);
+  assert.deepEqual(reconciled.removedSlugs, []);
+  assert.deepEqual(reconciled.addedSlugs, []);
+  assert.deepEqual(reconciled.nextQueue, ['gba-roms', 'n64', 'atari-2600']);
+});
+
+test('reconcileActiveScorePhaseQueue returns changed=false when score queue matches desired targets', () => {
+  const reconciled = reconcileActiveScorePhaseQueue({
+    scope: 'filtered',
+    currentSlug: 'snes-rom',
+    remainingQueue: ['gba-roms'],
+    completedSlugs: new Set(['nes-roms']),
+    desiredCandidateSlugs: ['nes-roms', 'snes-rom', 'gba-roms'],
+    desiredScoreTargets: ['nes-roms', 'snes-rom', 'gba-roms'],
+  });
+
+  assert.equal(reconciled.changed, false);
+  assert.equal(reconciled.abortCurrentSystem, false);
+  assert.deepEqual(reconciled.addedSlugs, []);
+  assert.deepEqual(reconciled.removedSlugs, []);
+  assert.deepEqual(reconciled.nextQueue, ['gba-roms']);
 });
 
 

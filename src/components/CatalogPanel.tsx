@@ -4267,6 +4267,7 @@ export function CatalogPanel({
                   ratingMode={ratingMode}
                   counts={facets.counts?.ratings}
                   ratingsSync={status.ratingsSync}
+                  indexerPhase={status.indexer?.active ? (status.indexer.phase ?? 'metadata') : null}
                   open={openFilterId === 'rating'}
                   onOpenChange={(open) => setOpenFilterId(open ? 'rating' : null)}
                   onChange={({ minRating: nextMin, ratingMode: nextMode }) => {
@@ -4286,18 +4287,22 @@ export function CatalogPanel({
                       : undefined
                   }
                   onStopRatingsSync={
-                    onStopRatingsSync
+                    (onStopCatalogIndex ?? onStopRatingsSync)
                       ? async () => {
                           setRatingsSyncBusy(true);
                           try {
-                            await onStopRatingsSync();
+                            if (onStopCatalogIndex) {
+                              await onStopCatalogIndex();
+                            } else if (onStopRatingsSync) {
+                              await onStopRatingsSync();
+                            }
                           } finally {
                             setRatingsSyncBusy(false);
                           }
                         }
                       : undefined
                   }
-                  syncBusy={ratingsSyncBusy}
+                  syncBusy={ratingsSyncBusy || indexerBusy}
                 />
               </div>
             </div>
@@ -4782,10 +4787,9 @@ export function CatalogPanel({
               const allTargetsIndexed =
                 targetSystems.length > 0 && unindexedTargetCount === 0;
               const canUpdateTargets = Boolean(onStartCatalogIndex) && targetSystems.length > 0;
-              const ratingsSync = status.ratingsSync;
+              const isScoresPhase = indexer.active && indexer.phase === 'scores';
               const isOpen =
                 indexer.active ||
-                Boolean(ratingsSync?.active) ||
                 indexer.remainingUnindexedSystems > 0 ||
                 canUpdateTargets;
               const freshnessTooltip = `Fresh = catalog metadata checked against RetroGameTalk within 12h (${targetFreshness.fresh.length}/${targetSystems.length}). Stale = last checked >12h ago (${staleTargetCount}).${
@@ -4815,14 +4819,18 @@ export function CatalogPanel({
                             <>
                               <span
                                 className={`font-medium ${
-                                  indexer.waitingForSync ? 'text-crt-amber' : 'text-crt-phosphor'
+                                  indexer.waitingForSync || isScoresPhase
+                                    ? 'text-crt-amber'
+                                    : 'text-crt-phosphor'
                                 }`}
                               >
                                 {indexer.waitingForSync
                                   ? 'Waiting for sync scan'
-                                  : indexer.mode === 'delta'
-                                    ? 'Checking Catalog Updates'
-                                    : 'Indexing Catalog'}{' '}
+                                  : isScoresPhase
+                                    ? 'Syncing Users Scores'
+                                    : indexer.mode === 'delta'
+                                      ? 'Checking Catalog Updates'
+                                      : 'Indexing Catalog'}{' '}
                                 {indexer.systemsCompleted + (indexer.currentSystem ? 1 : 0)}/
                                 {Math.max(1, indexer.systemsTotal)}
                               </span>
@@ -4833,7 +4841,7 @@ export function CatalogPanel({
                                 </>
                               )}
                               {!indexer.waitingForSync &&
-                                indexer.totalPages > (indexer.mode === 'delta' ? 1 : 0) && (
+                                indexer.totalPages > (!isScoresPhase && indexer.mode === 'delta' ? 1 : 0) && (
                                 <>
                                   <span aria-hidden="true" className="text-crt-muted">·</span>
                                   <span className="text-crt-muted">
@@ -4845,35 +4853,11 @@ export function CatalogPanel({
                               <span className="text-crt-muted">
                                 {indexer.waitingForSync
                                   ? 'Resumes automatically once sync scan finishes'
-                                  : `${indexer.indexedCount.toLocaleString()} ${
-                                      indexer.mode === 'delta' ? 'updated' : 'indexed'
-                                    }`}
-                              </span>
-                            </>
-                          ) : ratingsSync?.active ? (
-                            <>
-                              <span className="text-crt-amber font-medium">
-                                Syncing Users Scores{' '}
-                                {ratingsSync.systemsCompleted + (ratingsSync.currentSystem ? 1 : 0)}/
-                                {Math.max(1, ratingsSync.systemsTotal)}
-                              </span>
-                              {ratingsSync.currentSystem && (
-                                <>
-                                  <span aria-hidden="true" className="text-crt-muted">·</span>
-                                  <span className="text-crt-text">{ratingsSync.currentSystem}</span>
-                                </>
-                              )}
-                              {ratingsSync.totalPages > 0 && (
-                                <>
-                                  <span aria-hidden="true" className="text-crt-muted">·</span>
-                                  <span className="text-crt-muted">
-                                    Page {ratingsSync.currentPage}/{ratingsSync.totalPages}
-                                  </span>
-                                </>
-                              )}
-                              <span aria-hidden="true" className="text-crt-muted">·</span>
-                              <span className="text-crt-muted">
-                                {ratingsSync.ratedCount.toLocaleString()} rated
+                                  : isScoresPhase
+                                    ? `${(indexer.ratedCount ?? 0).toLocaleString()} rated`
+                                    : `${indexer.indexedCount.toLocaleString()} ${
+                                        indexer.mode === 'delta' ? 'updated' : 'indexed'
+                                      }`}
                               </span>
                             </>
                           ) : (
@@ -4914,7 +4898,9 @@ export function CatalogPanel({
                         {indexer.active && (
                           <div className="h-1 w-full max-w-md bg-crt-bg border border-crt-border rounded-sm overflow-hidden">
                             <div
-                              className="h-full bg-crt-phosphor crt-indexer-bar"
+                              className={`h-full crt-indexer-bar ${
+                                isScoresPhase ? 'bg-crt-amber' : 'bg-crt-phosphor'
+                              }`}
                               style={{
                                 width: `${Math.min(
                                   100,
@@ -4926,29 +4912,6 @@ export function CatalogPanel({
                                           ? indexer.currentPage / indexer.totalPages
                                           : 0)) /
                                         Math.max(1, indexer.systemsTotal)) *
-                                        100,
-                                    ),
-                                  ),
-                                )}%`,
-                              }}
-                            />
-                          </div>
-                        )}
-                        {!indexer.active && ratingsSync?.active && (
-                          <div className="h-1 w-full max-w-md bg-crt-bg border border-crt-border rounded-sm overflow-hidden">
-                            <div
-                              className="h-full bg-crt-amber crt-indexer-bar"
-                              style={{
-                                width: `${Math.min(
-                                  100,
-                                  Math.max(
-                                    6,
-                                    Math.round(
-                                      ((ratingsSync.systemsCompleted +
-                                        (ratingsSync.totalPages > 0
-                                          ? ratingsSync.currentPage / ratingsSync.totalPages
-                                          : 0)) /
-                                        Math.max(1, ratingsSync.systemsTotal)) *
                                         100,
                                     ),
                                   ),
@@ -4972,7 +4935,11 @@ export function CatalogPanel({
                                 setIndexerBusy(false);
                               }
                             }}
-                            title="Pause background catalog indexing (already indexed games stay saved)"
+                            title={
+                              isScoresPhase
+                                ? 'Pause background Users Score sync (already fetched scores stay saved)'
+                                : 'Pause background catalog indexing (already indexed games stay saved)'
+                            }
                             className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono border border-crt-amber/55 text-crt-amber hover:bg-crt-amber/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                           >
                             <Pause className="h-3 w-3" />
@@ -5027,26 +4994,7 @@ export function CatalogPanel({
                             Full Re-index
                           </button>
                         )}
-                        {ratingsSync?.active && onStopRatingsSync ? (
-                          <button
-                            type="button"
-                            disabled={ratingsSyncBusy}
-                            onClick={async () => {
-                              setRatingsSyncBusy(true);
-                              try {
-                                await onStopRatingsSync();
-                              } finally {
-                                setRatingsSyncBusy(false);
-                              }
-                            }}
-                            title="Pause automatic Users Score sync (already fetched ratings stay saved)"
-                            className="inline-flex items-center gap-1.5 px-2 py-1 text-[11px] font-mono border border-crt-amber/55 text-crt-amber hover:bg-crt-amber/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
-                          >
-                            <Pause className="h-3 w-3" />
-                            Pause Scores
-                          </button>
-                        ) : null}
-                        {(!indexer.active || indexer.scope === 'filtered') &&
+                        {(!indexer.active || indexer.scope === 'filtered' || isScoresPhase) &&
                           indexer.remainingUnindexedSystems > 0 &&
                           onStartCatalogIndex && (
                             <button

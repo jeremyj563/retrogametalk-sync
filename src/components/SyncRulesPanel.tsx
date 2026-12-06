@@ -1240,7 +1240,8 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
             const targetAttentionCount = staleCount + unindexedCount;
             const allTargetsIndexed = targetSystemsCount > 0 && unindexedCount === 0;
             const hasAnyIndexedTarget = targetSystemsCount > unindexedCount;
-            const isDeltaRun = indexer.mode === 'delta';
+            const isScoresPhase = indexer.active && indexer.phase === 'scores';
+            const isDeltaRun = !isScoresPhase && indexer.mode === 'delta';
             const readinessIssues: string[] = [];
             if (unindexedCount > 0) readinessIssues.push(`${unindexedCount} unindexed`);
             if (staleCount > 0) readinessIssues.push(`${staleCount} stale (>12h)`);
@@ -1258,15 +1259,23 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
               <div className="border border-crt-border bg-crt-bg rounded-md px-4 py-3 flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0 flex-1 space-y-1">
                   <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
-                    <span className="font-semibold text-crt-text">Catalog Metadata Indexer</span>
+                    <span className="font-semibold text-crt-text">Catalog Indexer</span>
                     <span aria-hidden="true" className="text-crt-muted">·</span>
                     {indexer.active ? (
-                      <span className={indexer.waitingForSync ? 'text-crt-amber' : 'text-crt-phosphor'}>
+                      <span
+                        className={
+                          indexer.waitingForSync || isScoresPhase
+                            ? 'text-crt-amber'
+                            : 'text-crt-phosphor'
+                        }
+                      >
                         {indexer.waitingForSync
                           ? 'Waiting for sync scan'
-                          : isDeltaRun
-                            ? 'Checking updates'
-                            : 'Indexing'}{' '}
+                          : isScoresPhase
+                            ? 'Syncing Users Scores'
+                            : isDeltaRun
+                              ? 'Checking updates'
+                              : 'Indexing'}{' '}
                         {indexer.systemsCompleted + (indexer.currentSystem ? 1 : 0)}/
                         {Math.max(1, indexer.systemsTotal)}
                         {indexer.currentSystem ? ` · ${indexer.currentSystem}` : ''}
@@ -1275,9 +1284,11 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
                           : ''}
                         {indexer.waitingForSync
                           ? ' · resumes automatically after sync scan'
-                          : isDeltaRun
-                            ? ` · ${indexer.indexedCount} updated`
-                            : ` · ${indexer.indexedCount} cataloged`}
+                          : isScoresPhase
+                            ? ` · ${(indexer.ratedCount ?? 0).toLocaleString()} rated`
+                            : isDeltaRun
+                              ? ` · ${indexer.indexedCount} updated`
+                              : ` · ${indexer.indexedCount} cataloged`}
                       </span>
                     ) : readinessIssues.length > 0 ? (
                       <span
@@ -1298,7 +1309,9 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
                   {indexer.active && (
                     <div className="h-1 w-full max-w-md bg-crt-surface border border-crt-border rounded-sm overflow-hidden">
                       <div
-                        className="h-full bg-crt-phosphor crt-indexer-bar"
+                        className={`h-full crt-indexer-bar ${
+                          isScoresPhase ? 'bg-crt-amber' : 'bg-crt-phosphor'
+                        }`}
                         style={{
                           width: `${Math.min(
                             100,
@@ -1324,7 +1337,11 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
                     <button
                       type="button"
                       disabled={indexerBusy}
-                      title="Pause background catalog indexing (already indexed games stay saved)"
+                      title={
+                        isScoresPhase
+                          ? 'Pause background Users Score sync (already fetched scores stay saved)'
+                          : 'Pause background catalog indexing (already indexed games stay saved)'
+                      }
                       onClick={async () => {
                         if (!onStopCatalogIndex) return;
                         setIndexerBusy(true);
@@ -1337,7 +1354,7 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono border border-crt-amber/60 text-crt-amber hover:bg-crt-amber/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                     >
                       <Pause className="h-3.5 w-3.5" />
-                      Pause Indexing
+                      Pause
                     </button>
                   ) : (
                     <>

@@ -73,16 +73,22 @@ export interface SystemIndexCursor {
   scope: 'filtered' | 'full';
 }
 
+export type CatalogIndexerPhase = 'metadata' | 'scores';
+
 export interface CatalogIndexerStatus {
   active: boolean;
   scope: 'filtered' | 'full' | null;
-  mode?: 'delta' | 'full' | 'mixed' | null;
+  mode?: 'delta' | 'full' | 'mixed' | 'scores' | null;
+  phase?: CatalogIndexerPhase | null;
+  auto?: boolean;
   currentSystem: string | null;
   systemsCompleted: number;
   systemsTotal: number;
   currentPage: number;
   totalPages: number;
   indexedCount: number;
+  ratedCount?: number;
+  ratingsUpdatedCount?: number;
   remainingUnindexedSystems: number;
   waitingForSync?: boolean;
   lastError: string | null;
@@ -99,6 +105,7 @@ export interface RatingsSyncStatus {
   totalPages: number;
   updatedCount: number;
   ratedCount: number;
+  waitingForSync?: boolean;
   lastError: string | null;
 }
 

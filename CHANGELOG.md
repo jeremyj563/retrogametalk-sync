@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.58.0] - 2026-12-06
+
+- Unified **Catalog Metadata Indexing** and **Users Score Sync** into a single two-phase background **Catalog Indexer** (`metadata` → `scores`) that runs smoothly alongside active file downloads and eliminates duplicate pause controls:
+  - **Unified Two-Phase Backend Pipeline (`orchestrator.ts`, `catalogIndexerPlan.ts`, `types.ts`)**: Consolidated the separate ratings background worker into `startCatalogIndex` with a single `AbortController`, running Phase 1 game metadata indexing across target consoles first and seamlessly transitioning into Phase 2 Users Score & Most Voted syncing afterward. Both phases share the discovery-only yield gate (`waitIfSyncDiscoveryBusy`), fixing Users Score syncs stalling indefinitely at `0 rated` while Download Queues, Retry Queues, or sync file downloads are active. Added live mid-run Sync Rules queue reconciliation (`reconcileActiveScorePhaseQueue`) that preempts back to Phase 1 metadata whenever new unindexed consoles are added, preserved quiet 24-hour automatic score refreshes, and kept `/api/catalog/sync-ratings` endpoints and `status.ratingsSync` fully backward compatible.
+  - **Single Pause Control & Unified Progress UI (`CatalogPanel.tsx`, `OverviewPanel.tsx`, `SyncRulesPanel.tsx`, `RatingFilterDropdown.tsx`, `App.tsx`)**: Removed the duplicate **Pause Scores** button in **Catalog** in favor of a single **Pause** button across **Sync**, **Sync Rules**, **Catalog**, and the **Score** filter menu, displaying phosphor progress during Phase 1 metadata indexing and amber progress during Phase 2 Users Score syncing (plus `Waiting for sync scan` when briefly yielding to Sync discovery) while keeping the on-demand **Refresh** shortcut inside the **Score** dropdown.
+
 ## [1.57.1] - 2026-12-06
 
 - Fixed target console index freshness counts (`Update Target Consoles`, `Update Targets`, `Index Consoles`, `Index Remaining`, and `Index X/Y fresh`) not decrementing live as each console finishes background indexing or sync discovery:

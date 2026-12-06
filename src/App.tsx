@@ -1104,6 +1104,7 @@ export default function App() {
     let pendingIndexStateRefresh = false;
     let prevIndexerActive: boolean | null = null;
     let prevIndexerCompleted: number | null = null;
+    let prevIndexerPhase: string | null = null;
 
     const scheduleCatalogRefresh = (refreshIndexState = false) => {
       if (refreshIndexState) {
@@ -1130,15 +1131,18 @@ export default function App() {
 
         const nextIndexerActive = Boolean(nextStatus.indexer?.active);
         const nextIndexerCompleted = Number(nextStatus.indexer?.systemsCompleted ?? 0);
+        const nextIndexerPhase = nextStatus.indexer?.phase ?? null;
         if (
           prevIndexerActive !== null &&
           ((prevIndexerActive && !nextIndexerActive) ||
+            (prevIndexerPhase !== null && nextIndexerPhase !== prevIndexerPhase) ||
             (prevIndexerCompleted !== null && nextIndexerCompleted !== prevIndexerCompleted))
         ) {
           scheduleCatalogRefresh(true);
         }
         prevIndexerActive = nextIndexerActive;
         prevIndexerCompleted = nextIndexerCompleted;
+        prevIndexerPhase = nextIndexerPhase;
 
         setStatus(nextStatus);
         setConfig((prev) =>
@@ -1586,7 +1590,7 @@ export default function App() {
     const parsed = await readJsonSafely<{
       started?: boolean;
       targets?: string[];
-      mode?: 'delta' | 'full' | 'mixed' | null;
+      mode?: 'delta' | 'full' | 'mixed' | 'scores' | null;
       status?: ServiceStatusSnapshot;
       error?: string;
     }>(res);
@@ -1643,18 +1647,7 @@ export default function App() {
   };
 
   const handleStopRatingsSync = async () => {
-    setErrorBanner(null);
-    const res = await fetch('/api/catalog/sync-ratings/stop', { method: 'POST' });
-    const parsed = await readJsonSafely<{ status?: ServiceStatusSnapshot; error?: string }>(res);
-    if (!parsed.ok) {
-      setErrorBanner(parsed.errorMessage || `Failed to pause Users Score sync (HTTP ${res.status})`);
-      return;
-    }
-    if (parsed.data?.status) {
-      setStatus(parsed.data.status);
-    } else {
-      await loadInitialData();
-    }
+    await handleStopCatalogIndex();
   };
 
   const navItems: { id: NavSection; label: string }[] = [
