@@ -212,6 +212,85 @@ test('StorageHealthProber.markUnavailable and assertWritableOrThrow react instan
   );
 });
 
+test('StorageHealthProber holds online state through a single transient busy-NAS timeout and confirms offline on sustained stall', async () => {
+  const transitions: Array<{ availability: string; code: string | null }> = [];
+  let delayNextWriteMs = 0;
+  let holdHungForever = false;
+  let releaseHung: (() => void) | null = null;
+
+  const prober = new StorageHealthProber({
+    fsOps: {
+      mkdir: async () => undefined,
+      writeFile: async () => {
+        if (holdHungForever) {
+          await new Promise<void>((resolve) => {
+            releaseHung = resolve;
+          });
+          return;
+        }
+        if (delayNextWriteMs > 0) {
+          await new Promise((r) => setTimeout(r, delayNextWriteMs));
+        }
+      },
+      unlink: async () => undefined,
+      statfs: async () => ({ bavail: 2000n, blocks: 4000n, bsize: 4096n }),
+    },
+    onSnapshotChange: (snap) => {
+      transitions.push({ availability: snap.availability, code: snap.errorCode });
+    },
+  });
+
+  // Initial healthy probe establishes online baseline
+  const initial = await prober.probe('/mnt/roms', { timeoutMs: 250, onlineTtlMs: 1 });
+  assert.equal(initial.writable, true);
+  assert.equal(transitions.length, 1);
+  assert.equal(transitions[0]?.availability, 'online');
+
+  // Simulate a busy NAS flushing a large .7z file (writeFile takes 320ms > 250ms timeout)
+  await new Promise((r) => setTimeout(r, 10));
+  delayNextWriteMs = 320;
+  const duringFlush = await prober.probe('/mnt/roms', {
+    timeoutMs: 250,
+    onlineTtlMs: 1,
+    confirmTimeouts: 2,
+  });
+  // Must NOT flap to offline on the first soft timeout!
+  assert.equal(duringFlush.writable, true);
+  assert.equal(duringFlush.availability, 'online');
+  assert.equal(transitions.length, 1);
+
+  // Let the slow NAS write finish cleanly -> consecutive timeout counter resets silently
+  await new Promise((r) => setTimeout(r, 120));
+  assert.equal(transitions.length, 1);
+
+  // Now simulate a genuinely hung NAS past confirmTimeouts * timeoutMs (2 * 250ms = 500ms)
+  delayNextWriteMs = 0;
+  holdHungForever = true;
+  const firstHung = await prober.probe('/mnt/roms', {
+    timeoutMs: 250,
+    onlineTtlMs: 1,
+    confirmTimeouts: 2,
+  });
+  assert.equal(firstHung.writable, true, '1st soft timeout still defers');
+
+  await new Promise((r) => setTimeout(r, 270));
+  const confirmedHung = await prober.probe('/mnt/roms', {
+    timeoutMs: 250,
+    onlineTtlMs: 1,
+    confirmTimeouts: 2,
+  });
+  assert.equal(confirmedHung.writable, false);
+  assert.equal(confirmedHung.availability, 'offline');
+  assert.equal(confirmedHung.errorCode, 'STORAGE_PROBE_TIMEOUT');
+  assert.deepEqual(transitions, [
+    { availability: 'online', code: null },
+    { availability: 'offline', code: 'STORAGE_PROBE_TIMEOUT' },
+  ]);
+
+  const unblock = releaseHung as (() => void) | null;
+  unblock?.();
+});
+
 test('streamResponseToFileOffset converts local disk EHOSTDOWN to StorageUnavailableGuardrailError but preserves ENOSPC', async () => {
   const makeBody = () =>
     new ReadableStream<Uint8Array>({

@@ -11,10 +11,11 @@ export interface StorageHealthSnapshot {
   diskTotalBytes: number | null;
 }
 
-export const DEFAULT_STORAGE_PROBE_TIMEOUT_MS = 3_500;
-export const STORAGE_ONLINE_CACHE_TTL_MS = 15_000;
+export const DEFAULT_STORAGE_PROBE_TIMEOUT_MS = 8_000;
+export const STORAGE_ONLINE_CACHE_TTL_MS = 30_000;
 export const STORAGE_OFFLINE_CACHE_TTL_MS = 5_000;
 export const STORAGE_RECOVERY_POLL_INTERVAL_MS = 10_000;
+export const STORAGE_PROBE_CONFIRM_TIMEOUTS = 2;
 
 /**
  * POSIX errno codes indicating a mounted local or network volume (SMB/CIFS, NFS, USB)

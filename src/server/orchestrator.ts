@@ -18,6 +18,7 @@ import {
   evictLocalFilesForReleaseIds,
   getCatalogReleaseCountsBySystem,
   getCatalogTotalsAndSystems,
+  listQueuedReleaseByteEntries,
   getDataDir,
   getExistingReleaseLocalPaths,
   getInternalConfig,
@@ -133,6 +134,7 @@ import {
 } from '../shared/queueAutoResume.ts';
 import { canonicalizeSystemSlug, filterValidSystemSlugs } from '../shared/systemCatalog.ts';
 import {
+  adjustQueuedBytesForActiveTransfers,
   DiskSpaceGuardrailError,
   evaluateDiskSpaceGuardrail,
   type DiskSpaceEvaluation,
@@ -1963,7 +1965,7 @@ export class ScraperOrchestrator extends EventEmitter {
   }> {
     const cfg = getInternalConfig();
     const schema = getSchemaMigrationReport();
-    const health = await this.storageProber.probe(cfg.downloadDir, { timeoutMs: 3_000 });
+    const health = await this.storageProber.probe(cfg.downloadDir, { timeoutMs: 6_000 });
     return {
       podId: POD_ID,
       writable: health.writable,
@@ -3262,6 +3264,15 @@ export class ScraperOrchestrator extends EventEmitter {
       };
     });
 
+    const orderedActiveTransfers = this.getOrderedActiveTransfers();
+    const queuedByteSummary =
+      totals.queuedItems > 0
+        ? adjustQueuedBytesForActiveTransfers(
+            listQueuedReleaseByteEntries(),
+            orderedActiveTransfers,
+          )
+        : { queuedEstimatedBytes: 0, queuedSizedItems: 0, queuedUnsizedItems: 0 };
+
     return {
       podId: POD_ID,
       uptimeSeconds: Math.max(0, Math.floor(process.uptime())),
@@ -3270,7 +3281,7 @@ export class ScraperOrchestrator extends EventEmitter {
       build: resolveRuntimeBuildInfo(),
       activeRun: this.activeRun,
       activeTransfer: this.activeTransfer,
-      activeTransfers: this.getOrderedActiveTransfers(),
+      activeTransfers: orderedActiveTransfers,
       activeSyncItem: this.activeSyncItem,
       runProgress: this.activeRunProgress,
       transferHistory: [...this.transferHistory],
@@ -3287,7 +3298,12 @@ export class ScraperOrchestrator extends EventEmitter {
       ratingsSync: { ...this.ratingsSyncState },
       queueAutoResume:
         !this.activeRun && totals.queuedItems > 0 ? { ...this.queueAutoResumeStatus } : null,
-      totals,
+      totals: {
+        ...totals,
+        queuedEstimatedBytes: queuedByteSummary.queuedEstimatedBytes,
+        queuedSizedItems: queuedByteSummary.queuedSizedItems,
+        queuedUnsizedItems: queuedByteSummary.queuedUnsizedItems,
+      },
       systems,
       releaseTypes,
     };

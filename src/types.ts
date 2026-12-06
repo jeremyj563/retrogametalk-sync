@@ -654,6 +654,9 @@ export interface ServiceStatusSnapshot {
     skippedItems: number;
     failedItems: number;
     queuedItems: number;
+    queuedEstimatedBytes?: number;
+    queuedSizedItems?: number;
+    queuedUnsizedItems?: number;
     installedItems: number;
     outdatedInstalledItems?: number;
     outdatedLocalReadyItems?: number;

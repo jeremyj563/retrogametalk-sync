@@ -26,7 +26,8 @@ import {
   normalizePersistedQueueRecoveryState,
   type PersistedQueueRecoveryState,
 } from '../shared/queueAutoResume.ts';
-import { parseHumanFileSizeToBytes } from '../shared/fileSize.ts';
+import { estimateDownloadHintsBytes, parseHumanFileSizeToBytes } from '../shared/fileSize.ts';
+import type { QueuedReleaseByteEntry } from '../shared/diskGuardrails.ts';
 import {
   classifyFileRoleToTypeKeys,
   evaluateReleaseTypeMatch,
@@ -6025,6 +6026,93 @@ export function listReleasesNeedingRetry(options?: {
   const releaseIds = rows.map((r) => Number(r.id));
   const filesMap = loadFilesByReleaseIds(releaseIds);
   return rows.map((r) => mapReleaseRow(r, filesMap.get(Number(r.id)) || []));
+}
+
+/**
+ * Returns per-release remaining byte estimates for every release currently in
+ * `queued` or `downloading` state, excluding files already mirrored to disk and
+ * falling back to WP REST `downloadHints` size metadata when `file_size_bytes` is 0.
+ */
+export function listQueuedReleaseByteEntries(): QueuedReleaseByteEntry[] {
+  const rows = getDb().prepare(`
+    WITH queued_files AS (
+      SELECT
+        f.release_id,
+        SUM(CASE WHEN f.status IN ('downloaded', 'skipped') THEN COALESCE(f.file_size_bytes, 0) ELSE 0 END) AS downloaded_file_bytes,
+        SUM(CASE WHEN f.status NOT IN ('downloaded', 'skipped') THEN COALESCE(f.file_size_bytes, 0) ELSE 0 END) AS remaining_file_bytes
+      FROM catalog_release_files f
+      INNER JOIN catalog_releases r ON r.id = f.release_id
+      WHERE r.status IN ('queued', 'downloading')
+      GROUP BY f.release_id
+    )
+    SELECT
+      r.id,
+      COALESCE(r.file_size_bytes, 0) AS release_bytes,
+      COALESCE(qf.downloaded_file_bytes, 0) AS downloaded_file_bytes,
+      COALESCE(qf.remaining_file_bytes, 0) AS remaining_file_bytes,
+      CASE
+        WHEN COALESCE(r.file_size_bytes, 0) = 0 AND COALESCE(qf.remaining_file_bytes, 0) = 0
+        THEN r.metadata_json
+        ELSE NULL
+      END AS metadata_json
+    FROM catalog_releases r
+    LEFT JOIN queued_files qf ON qf.release_id = r.id
+    WHERE r.status IN ('queued', 'downloading')
+  `).all() as Array<{
+    id: number;
+    release_bytes: number;
+    downloaded_file_bytes: number;
+    remaining_file_bytes: number;
+    metadata_json: string | null;
+  }>;
+
+  return rows.map((row) => {
+    const remainingFileBytes = Math.max(0, Number(row.remaining_file_bytes || 0));
+    const downloadedFileBytes = Math.max(0, Number(row.downloaded_file_bytes || 0));
+    const releaseBytes = Math.max(0, Number(row.release_bytes || 0));
+
+    if (remainingFileBytes > 0) {
+      return {
+        itemId: Number(row.id),
+        remainingBytes: remainingFileBytes,
+        sized: true,
+      };
+    }
+
+    if (releaseBytes > 0) {
+      const remaining = Math.max(0, releaseBytes - downloadedFileBytes);
+      return {
+        itemId: Number(row.id),
+        remainingBytes: remaining,
+        sized: remaining > 0,
+      };
+    }
+
+    if (row.metadata_json) {
+      try {
+        const parsed = JSON.parse(row.metadata_json) as {
+          downloadHints?: Array<{ filename: string; fileSize: string }>;
+        };
+        const hintBytes = estimateDownloadHintsBytes(parsed?.downloadHints);
+        if (hintBytes > 0) {
+          const remaining = Math.max(0, hintBytes - downloadedFileBytes);
+          return {
+            itemId: Number(row.id),
+            remainingBytes: remaining,
+            sized: remaining > 0,
+          };
+        }
+      } catch {
+        // Ignore malformed metadata JSON
+      }
+    }
+
+    return {
+      itemId: Number(row.id),
+      remainingBytes: 0,
+      sized: false,
+    };
+  });
 }
 
 export function getCatalogTotalsAndSystems(): {

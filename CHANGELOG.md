@@ -4,6 +4,15 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.57.0] - 2026-12-06
+
+- Added live **Projected Disk Usage (After Queue)** across the sidebar telemetry, storage popover, and Sync dashboard so users can see at a glance how much space the current download queue will consume and whether it fits comfortably within available volume storage and the safety reserve:
+  - **Live-Adjusted Queue Size Estimation (`db.ts`, `diskGuardrails.ts`, `orchestrator.ts`)**: Added `listQueuedReleaseByteEntries` (excluding already-mirrored files on partial releases and falling back to WP REST download size hints when needed) plus `adjustQueuedBytesForActiveTransfers` so in-flight `.part` progress ticks down smoothly without double-counting and newly discovered `Content-Length` values update immediately. Exposed `queuedEstimatedBytes`, `queuedSizedItems`, and `queuedUnsizedItems` in `ServiceStatusSnapshot.totals` alongside `projectQueueDiskUsage` severity grading (`ok`, `tight`, `exceeds`).
+  - **Sidebar & Dashboard Storage Projection UI (`ServiceTelemetrySidebar.tsx`, `OverviewPanel.tsx`)**: Added an **After Queue** row under `Disk Used`, upgraded the **Repository Volume & Storage** popover with a dual-segment capacity bar (current usage + projected queue growth) and **Queued / Projected Archive / Projected Free** breakdown with reserve/shortfall warnings, and surfaced remaining queue size and projected free space on the **Local Archive Footprint** card, active run header, and paused queue banner.
+- Hardened **SMB / NAS Storage Health Probing** and smoothed out the **Storage Volume Unavailable** banner UX so heavy parallel writes to a spinning-disk NAS no longer trigger false-positive 1-second offline flaps:
+  - **Busy-NAS Timeout Hysteresis (`storageGuardrails.ts`, `storageHealth.ts`, `orchestrator.ts`)**: Increased the default storage health probe timeout (`3.5s` → `8s`; `/readyz` `3s` → `6s`), raised the online probe cache TTL (`15s` → `30s`) to halve metadata churn, and required 2 consecutive soft timeouts before marking a previously online share offline—eliminating false flaps during large `.7z` NAS flushes while keeping hard POSIX I/O errors (`EHOSTDOWN`, `EIO`, `ESTALE`, `EROFS`) instantaneous.
+  - **Smooth Storage Status Banner (`OverviewPanel.tsx`)**: Replaced the abrupt conditional offline alert popup with a smoothly animated `crt-accordion-grid` banner featuring a 1.5s client settle grace window for soft timeouts, calmer plain-language copy, and a brief phosphor **Storage Volume Reconnected** confirmation before gliding closed.
+
 ## [1.56.0] - 2026-12-06
 
 - Enabled **Concurrent Background Catalog Indexing** alongside active file downloads so users never have to pause or wait for a Download Queue, Retry Queue, or Full Sync download pass to index newly added consoles:

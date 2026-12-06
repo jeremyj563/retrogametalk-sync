@@ -4,6 +4,7 @@ import {
   DEFAULT_STORAGE_PROBE_TIMEOUT_MS,
   STORAGE_OFFLINE_CACHE_TTL_MS,
   STORAGE_ONLINE_CACHE_TTL_MS,
+  STORAGE_PROBE_CONFIRM_TIMEOUTS,
   StorageUnavailableGuardrailError,
   classifyStorageIoError,
   describeStorageErrno,
@@ -29,6 +30,7 @@ export interface StorageProbeOptions {
   timeoutMs?: number;
   onlineTtlMs?: number;
   offlineTtlMs?: number;
+  confirmTimeouts?: number;
 }
 
 /**
@@ -38,20 +40,25 @@ export interface StorageProbeOptions {
  * - Never executes synchronous fs calls on the Node.js event loop.
  * - Deduplicates concurrent probes so a stalled SMB share consumes at most ONE
  *   libuv threadpool worker instead of starving SQLite, static assets, or /healthz.
- * - Bounds every caller await with `timeoutMs` (default 3.5s); if the kernel syscall
- *   remains blocked, resolves immediately to `offline (STORAGE_PROBE_TIMEOUT)` and
- *   updates the cached snapshot automatically whenever the underlying syscall unwinds.
+ * - Bounds every caller await with `timeoutMs` (default 8s).
+ * - Hard POSIX errors (EHOSTDOWN, EIO, ESTALE, EROFS, etc.) flip offline immediately.
+ * - Soft timeouts while previously online require `confirmTimeouts` (default 2)
+ *   consecutive timeouts before flipping offline so brief NAS writeback flushes
+ *   during heavy parallel downloads never trigger false-positive offline flaps.
  */
 export class StorageHealthProber {
   private readonly fsOps: StorageProbeFsOps;
   private readonly onSnapshotChange?: (snapshot: StorageHealthSnapshot) => void;
   private cached: StorageHealthSnapshot | null = null;
   private inFlightRaw: {
+    seq: number;
     downloadDir: string;
     startedAtMs: number;
     promise: Promise<StorageHealthSnapshot>;
   } | null = null;
   private probeSeq = 0;
+  private consecutiveSoftTimeouts = 0;
+  private lastSoftTimeoutSeq = 0;
 
   constructor(options?: {
     fsOps?: Partial<StorageProbeFsOps>;
@@ -93,6 +100,7 @@ export class StorageHealthProber {
       diskFreeBytes: prev?.downloadDir === downloadDir ? prev.diskFreeBytes : null,
       diskTotalBytes: prev?.downloadDir === downloadDir ? prev.diskTotalBytes : null,
     };
+    this.consecutiveSoftTimeouts = 0;
     this.updateCache(next);
     return next;
   }
@@ -153,6 +161,7 @@ export class StorageHealthProber {
           diskFreeBytes,
           diskTotalBytes,
         };
+        this.consecutiveSoftTimeouts = 0;
         this.updateCache(onlineSnapshot);
         return onlineSnapshot;
       } catch (err) {
@@ -177,12 +186,14 @@ export class StorageHealthProber {
           diskFreeBytes: null,
           diskTotalBytes: null,
         };
+        this.consecutiveSoftTimeouts = 0;
         this.updateCache(failedSnapshot);
         return failedSnapshot;
       }
     })();
 
     const tracked = {
+      seq,
       downloadDir,
       startedAtMs: Date.now(),
       promise: rawPromise,
@@ -204,6 +215,12 @@ export class StorageHealthProber {
     const timeoutMs = Math.max(250, options?.timeoutMs ?? DEFAULT_STORAGE_PROBE_TIMEOUT_MS);
     const onlineTtlMs = options?.onlineTtlMs ?? STORAGE_ONLINE_CACHE_TTL_MS;
     const offlineTtlMs = options?.offlineTtlMs ?? STORAGE_OFFLINE_CACHE_TTL_MS;
+    const confirmTimeouts = Math.max(1, Math.round(options?.confirmTimeouts ?? STORAGE_PROBE_CONFIRM_TIMEOUTS));
+
+    if (this.cached && this.cached.downloadDir !== downloadDir) {
+      this.consecutiveSoftTimeouts = 0;
+      this.lastSoftTimeoutSeq = 0;
+    }
 
     if (!options?.force && this.cached && this.cached.downloadDir === downloadDir) {
       const ttl = this.cached.availability === 'online' ? onlineTtlMs : offlineTtlMs;
@@ -212,50 +229,73 @@ export class StorageHealthProber {
       }
     }
 
+    const resolveTimeoutSnapshot = (
+      probeSeqForTimeout: number,
+      elapsedSinceStartMs: number,
+    ): StorageHealthSnapshot => {
+      const currentCached =
+        this.cached && this.cached.downloadDir === downloadDir ? this.cached : null;
+      const canDeferSoftTimeout =
+        !options?.force &&
+        currentCached !== null &&
+        currentCached.availability === 'online' &&
+        confirmTimeouts > 1;
+
+      if (canDeferSoftTimeout) {
+        // Count a soft timeout once per distinct probe sequence (or if the SAME wedged
+        // syscall has now remained stuck for >= confirmTimeouts * timeoutMs).
+        if (probeSeqForTimeout !== this.lastSoftTimeoutSeq) {
+          this.consecutiveSoftTimeouts += 1;
+          this.lastSoftTimeoutSeq = probeSeqForTimeout;
+        }
+        const wedgedPastConfirmation = elapsedSinceStartMs >= timeoutMs * confirmTimeouts;
+        if (this.consecutiveSoftTimeouts < confirmTimeouts && !wedgedPastConfirmation) {
+          // Hold the last known online snapshot silently while the busy NAS finishes
+          // flushing, without flashing an offline alert or clearing disk space stats.
+          return currentCached;
+        }
+      }
+
+      const timeoutSnapshot: StorageHealthSnapshot = {
+        downloadDir,
+        checkedAtMs: Date.now(),
+        writable: false,
+        availability: 'offline',
+        errorCode: 'STORAGE_PROBE_TIMEOUT',
+        errorMessage: describeStorageErrno('STORAGE_PROBE_TIMEOUT', ` (${downloadDir})`),
+        diskFreeBytes: null,
+        diskTotalBytes: null,
+      };
+      this.updateCache(timeoutSnapshot);
+      return timeoutSnapshot;
+    };
+
     // If a previous kernel syscall to this same downloadDir is STILL wedged past timeoutMs,
-    // do not launch a second blocking syscall into the libuv threadpool. Return the timeout
-    // snapshot right away while waiting for the first syscall to unwind.
+    // do not launch a second blocking syscall into the libuv threadpool. Return either the
+    // deferred online snapshot (1st transient timeout) or confirmed offline timeout right away.
     if (this.inFlightRaw && this.inFlightRaw.downloadDir === downloadDir) {
       const elapsedMs = now - this.inFlightRaw.startedAtMs;
       if (elapsedMs >= timeoutMs) {
-        const wedgedSnapshot: StorageHealthSnapshot = {
-          downloadDir,
-          checkedAtMs: now,
-          writable: false,
-          availability: 'offline',
-          errorCode: 'STORAGE_PROBE_TIMEOUT',
-          errorMessage: describeStorageErrno('STORAGE_PROBE_TIMEOUT', ` (${downloadDir})`),
-          diskFreeBytes: null,
-          diskTotalBytes: null,
-        };
-        this.updateCache(wedgedSnapshot);
-        return wedgedSnapshot;
+        return resolveTimeoutSnapshot(this.inFlightRaw.seq, elapsedMs);
       }
     }
 
-    const rawPromise =
+    const activeTracked =
       this.inFlightRaw && this.inFlightRaw.downloadDir === downloadDir
-        ? this.inFlightRaw.promise
-        : this.startRawProbe(downloadDir);
+        ? this.inFlightRaw
+        : (() => {
+            this.startRawProbe(downloadDir);
+            return this.inFlightRaw!;
+          })();
 
     let timer: ReturnType<typeof setTimeout> | null = null;
     try {
       const result = await Promise.race([
-        rawPromise,
+        activeTracked.promise,
         new Promise<StorageHealthSnapshot>((resolve) => {
           timer = setTimeout(() => {
-            const timeoutSnapshot: StorageHealthSnapshot = {
-              downloadDir,
-              checkedAtMs: Date.now(),
-              writable: false,
-              availability: 'offline',
-              errorCode: 'STORAGE_PROBE_TIMEOUT',
-              errorMessage: describeStorageErrno('STORAGE_PROBE_TIMEOUT', ` (${downloadDir})`),
-              diskFreeBytes: null,
-              diskTotalBytes: null,
-            };
-            this.updateCache(timeoutSnapshot);
-            resolve(timeoutSnapshot);
+            const elapsedMs = Date.now() - activeTracked.startedAtMs;
+            resolve(resolveTimeoutSnapshot(activeTracked.seq, elapsedMs));
           }, timeoutMs);
         }),
       ]);

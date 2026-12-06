@@ -30,6 +30,7 @@ import {
 import {
   evaluateDiskSpaceGuardrail,
   formatReserveGbLabel,
+  projectQueueDiskUsage,
 } from '../shared/diskGuardrails';
 import {
   formatAllowedReleaseTypesSummary,
@@ -595,6 +596,25 @@ export function OverviewPanel({
   const [pausedQueueNotice, setPausedQueueNotice] = useState<string | null>(null);
   const [probingStorage, setProbingStorage] = useState(false);
   const [storageProbeNotice, setStorageProbeNotice] = useState<string | null>(null);
+  const [storageBannerMode, setStorageBannerMode] = useState<
+    'hidden' | 'offline' | 'read_only' | 'recovered'
+  >(() =>
+    status.storage.writable
+      ? 'hidden'
+      : resolveStorageAvailability(status.storage) === 'read_only'
+        ? 'read_only'
+        : 'offline',
+  );
+  const [lastStorageIssue, setLastStorageIssue] = useState<{
+    downloadDir: string;
+    errorCode: string | null;
+    errorMessage: string | null;
+  }>(() => ({
+    downloadDir: status.storage.downloadDir,
+    errorCode: status.storage.errorCode ?? null,
+    errorMessage: status.storage.errorMessage ?? null,
+  }));
+  const storageBannerTimerRef = useRef<number | null>(null);
   const [indexerBusy, setIndexerBusy] = useState(false);
   const [activeDetailItem, setActiveDetailItem] = useState<RepositoryItemRecord | null>(null);
   const [slowLoadingDetailId, setSlowLoadingDetailId] = useState<number | null>(null);
@@ -612,6 +632,69 @@ export function OverviewPanel({
       detailLoadingTimerRef.current = null;
     }
   }, []);
+
+  useEffect(() => {
+    if (storageBannerTimerRef.current !== null) {
+      window.clearTimeout(storageBannerTimerRef.current);
+      storageBannerTimerRef.current = null;
+    }
+
+    if (!status.storage.writable) {
+      const nextMode =
+        resolveStorageAvailability(status.storage) === 'read_only' ? 'read_only' : 'offline';
+      setLastStorageIssue({
+        downloadDir: status.storage.downloadDir,
+        errorCode: status.storage.errorCode ?? null,
+        errorMessage: status.storage.errorMessage ?? null,
+      });
+
+      // Soft probe timeouts get a brief settle grace window on the client so a momentary
+      // reconnect never causes a jarring layout jump; hard kernel errors show immediately.
+      const revealDelayMs =
+        status.storage.errorCode === 'STORAGE_PROBE_TIMEOUT' && storageBannerMode === 'hidden'
+          ? 1500
+          : 0;
+
+      if (revealDelayMs > 0) {
+        storageBannerTimerRef.current = window.setTimeout(() => {
+          storageBannerTimerRef.current = null;
+          setStorageBannerMode(nextMode);
+        }, revealDelayMs);
+      } else {
+        setStorageBannerMode(nextMode);
+      }
+      return;
+    }
+
+    // Storage is writable again: transition visible offline/read-only banner to a brief
+    // calm phosphor "Reconnected" confirmation before smoothly collapsing shut.
+    if (storageBannerMode === 'offline' || storageBannerMode === 'read_only') {
+      setStorageBannerMode('recovered');
+      setStorageProbeNotice(null);
+      return;
+    }
+
+    if (storageBannerMode === 'recovered') {
+      storageBannerTimerRef.current = window.setTimeout(() => {
+        storageBannerTimerRef.current = null;
+        setStorageBannerMode('hidden');
+      }, 3500);
+    }
+
+    return () => {
+      if (storageBannerTimerRef.current !== null) {
+        window.clearTimeout(storageBannerTimerRef.current);
+        storageBannerTimerRef.current = null;
+      }
+    };
+  }, [
+    status.storage.writable,
+    status.storage.availability,
+    status.storage.errorCode,
+    status.storage.errorMessage,
+    status.storage.downloadDir,
+    storageBannerMode,
+  ]);
 
   useEffect(() => clearDetailLoadingTimer, [clearDetailLoadingTimer]);
 
@@ -1689,6 +1772,30 @@ export function OverviewPanel({
     </div>
   );
 
+  const queueDiskProjection = useMemo(
+    () =>
+      projectQueueDiskUsage({
+        totalBytesOnDisk: status.storage.totalBytesOnDisk,
+        diskFreeBytes: status.storage.diskFreeBytes,
+        diskTotalBytes: status.storage.diskTotalBytes,
+        queuedItems: status.totals.queuedItems,
+        queuedEstimatedBytes: status.totals.queuedEstimatedBytes,
+        queuedSizedItems: status.totals.queuedSizedItems,
+        queuedUnsizedItems: status.totals.queuedUnsizedItems,
+        minFreeDiskGb: config.minFreeDiskGb,
+      }),
+    [
+      status.storage.totalBytesOnDisk,
+      status.storage.diskFreeBytes,
+      status.storage.diskTotalBytes,
+      status.totals.queuedItems,
+      status.totals.queuedEstimatedBytes,
+      status.totals.queuedSizedItems,
+      status.totals.queuedUnsizedItems,
+      config.minFreeDiskGb,
+    ],
+  );
+
   return (
     <div className="space-y-6 [overflow-anchor:none]">
       {/* Login / credentials notice until at least one login succeeds */}
@@ -1728,62 +1835,118 @@ export function OverviewPanel({
         </div>
       ) : null}
 
-      {/* Storage Volume Offline / Read-Only Banner */}
-      {!status.storage.writable && (() => {
-        const storageState = resolveStorageAvailability(status.storage);
-        const isOffline = storageState === 'offline';
+      {/* Storage Volume Offline / Read-Only / Reconnected Smooth Accordion Banner */}
+      {(() => {
+        const isOpen = storageBannerMode !== 'hidden';
+        const isRecovered = storageBannerMode === 'recovered';
+        const isReadOnly = storageBannerMode === 'read_only';
+        const issueDir = status.storage.downloadDir || lastStorageIssue.downloadDir;
+        const issueCode = !status.storage.writable
+          ? status.storage.errorCode ?? lastStorageIssue.errorCode
+          : null;
+        const issueMessage = !status.storage.writable
+          ? status.storage.errorMessage ?? lastStorageIssue.errorMessage
+          : null;
+        const friendlySubtitle = isRecovered
+          ? status.totals.queuedItems > 0
+            ? 'Archive volume is writable again — queued downloads will resume automatically.'
+            : 'Archive volume is back online and writable.'
+          : isReadOnly
+            ? `${issueMessage || 'Write access to the archive share is currently denied.'} Catalog metadata stays safe — restore write permissions before resuming downloads.`
+            : `${
+                issueCode === 'STORAGE_PROBE_TIMEOUT'
+                  ? 'The archive share is not responding to health checks.'
+                  : issueMessage || 'The mounted archive share is currently unreachable.'
+              } Catalog metadata stays safe${
+                status.totals.queuedItems > 0
+                  ? ' and queued downloads will auto-resume once it reconnects.'
+                  : ' — rechecking automatically every 10s.'
+              }`;
+
         return (
           <div
-            role="alert"
-            className="flex flex-wrap items-start justify-between gap-4 border border-crt-crimson/45 bg-crt-crimson/5 px-5 py-3.5 rounded-md"
+            aria-hidden={!isOpen}
+            inert={!isOpen || undefined}
+            data-open={isOpen ? 'true' : 'false'}
+            className={`!mt-0 crt-accordion-grid transition-opacity duration-300 motion-reduce:transition-none ${
+              isOpen ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
           >
-            <div className="flex items-start gap-3 text-sm text-crt-text min-w-0 flex-1">
-              <AlertTriangle className="h-4 w-4 text-crt-crimson shrink-0 mt-0.5" />
-              <div className="min-w-0 space-y-1">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs">
-                  <span className="font-semibold text-crt-crimson">
-                    {isOffline ? 'Storage Volume Offline' : 'Storage Volume Read-Only'}
-                  </span>
-                  {status.storage.errorCode && (
-                    <span className="text-crt-crimson/85">· {status.storage.errorCode}</span>
-                  )}
-                  <span className="text-crt-muted truncate">{status.storage.downloadDir}</span>
+            <div className="crt-accordion-inner">
+              <div
+                role={isRecovered ? 'status' : 'alert'}
+                className={`mb-6 flex flex-wrap items-center justify-between gap-4 border px-4 py-3 rounded-md transition-colors duration-300 ${
+                  isRecovered
+                    ? 'border-crt-phosphor/45 bg-crt-phosphor/6'
+                    : isReadOnly
+                      ? 'border-crt-amber/45 bg-crt-amber/6'
+                      : 'border-crt-crimson/45 bg-crt-crimson/6'
+                }`}
+              >
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 font-mono text-xs">
+                    <span
+                      className={`inline-flex items-center gap-1.5 font-semibold ${
+                        isRecovered
+                          ? 'text-crt-phosphor'
+                          : isReadOnly
+                            ? 'text-crt-amber'
+                            : 'text-crt-crimson'
+                      }`}
+                    >
+                      <span
+                        className={`h-2 w-2 rounded-full shrink-0 ${
+                          isRecovered
+                            ? 'bg-crt-phosphor'
+                            : isReadOnly
+                              ? 'bg-crt-amber'
+                              : 'bg-crt-crimson animate-pulse'
+                        }`}
+                      />
+                      {isRecovered
+                        ? 'Storage Volume Reconnected'
+                        : isReadOnly
+                          ? 'Storage Volume Read-Only'
+                          : 'Storage Volume Unavailable'}
+                    </span>
+                    <span className="text-crt-muted truncate">{issueDir}</span>
+                    {issueCode && (
+                      <span className="text-[11px] text-crt-muted/85">· {issueCode}</span>
+                    )}
+                  </div>
+                  <p className="text-xs font-mono text-crt-muted leading-relaxed break-words">
+                    {friendlySubtitle}
+                  </p>
+                  <EphemeralNotice
+                    message={storageProbeNotice}
+                    tone={status.storage.writable ? 'phosphor' : 'amber'}
+                    variant="compact"
+                    autoDismissMs={5000}
+                    onDismiss={() => setStorageProbeNotice(null)}
+                    surfaceClassName="text-[11px]"
+                  />
                 </div>
-                <p className="text-xs font-mono text-crt-muted break-words">
-                  {status.storage.errorMessage ||
-                    (isOffline
-                      ? 'The mounted archive share is currently unreachable.'
-                      : 'Write access to the mounted archive share is currently denied.')}{' '}
-                  Catalog metadata in SQLite remains safe
-                  {isOffline
-                    ? status.totals.queuedItems > 0
-                      ? ' — queued downloads are preserved and will auto-resume once writable.'
-                      : ' — monitoring every 10s until the volume reconnects.'
-                    : ' — restore write access before resuming downloads.'}
-                </p>
-                <EphemeralNotice
-                  message={storageProbeNotice}
-                  tone={status.storage.writable ? 'phosphor' : 'amber'}
-                  variant="compact"
-                  autoDismissMs={5000}
-                  onDismiss={() => setStorageProbeNotice(null)}
-                  surfaceClassName="text-[11px]"
-                />
+                {!isRecovered && (
+                  <button
+                    type="button"
+                    disabled={probingStorage}
+                    onClick={() => void handleProbeStorageNow()}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono font-medium border bg-crt-bg text-crt-text rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer ${
+                      isReadOnly
+                        ? 'border-crt-amber/55 hover:border-crt-amber hover:text-crt-amber'
+                        : 'border-crt-crimson/55 hover:border-crt-crimson hover:text-crt-crimson'
+                    }`}
+                  >
+                    {probingStorage ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>{probingStorage ? 'Checking...' : 'Check Now'}</span>
+                  </button>
+                )}
               </div>
             </div>
-            <button
-              type="button"
-              disabled={probingStorage}
-              onClick={() => void handleProbeStorageNow()}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-mono font-medium border border-crt-crimson/60 bg-crt-bg text-crt-text hover:border-crt-crimson hover:text-crt-crimson rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
-            >
-              {probingStorage ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-              ) : (
-                <RefreshCw className="h-3.5 w-3.5 shrink-0" />
-              )}
-              <span>{probingStorage ? 'Checking...' : 'Check Now'}</span>
-            </button>
           </div>
         );
       })()}
@@ -1870,6 +2033,36 @@ export function OverviewPanel({
                     {status.activeRun.downloadedCount > 0
                       ? ` · ${status.activeRun.downloadedCount} downloaded`
                       : ''}
+                    {queueDiskProjection.hasEstimate && (
+                      <>
+                        {' · '}
+                        <span
+                          title={`Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)}${
+                            queueDiskProjection.queuedUnsizedItems > 0
+                              ? ` (${queueDiskProjection.queuedSizedItems}/${queueDiskProjection.queuedItems} sized)`
+                              : ''
+                          } · Projected archive: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}${
+                            queueDiskProjection.projectedFreeBytes !== null
+                              ? queueDiskProjection.projectedFreeBytes < 0
+                                ? ` · Exceeds free space by ~${formatBytes(Math.abs(queueDiskProjection.projectedFreeBytes))}`
+                                : ` · Projected free: ~${formatBytes(queueDiskProjection.projectedFreeBytes)}`
+                              : ''
+                          }`}
+                          className={
+                            queueDiskProjection.severity === 'exceeds'
+                              ? 'text-crt-crimson font-semibold'
+                              : queueDiskProjection.severity === 'tight'
+                                ? 'text-crt-amber'
+                                : 'text-crt-muted'
+                          }
+                        >
+                          ~{formatBytes(queueDiskProjection.queuedRemainingBytes)} left
+                          {queueDiskProjection.shortfallBytes > 0
+                            ? ` (short ~${formatBytes(queueDiskProjection.shortfallBytes)})`
+                            : ''}
+                        </span>
+                      </>
+                    )}
                   </span>
                 ) : (
                   <EphemeralInlineNotice
@@ -2451,6 +2644,27 @@ export function OverviewPanel({
                   <span className="font-mono text-crt-text tabular-nums">
                     · {status.totals.queuedItems.toLocaleString()} release
                     {status.totals.queuedItems === 1 ? '' : 's'} waiting
+                    {queueDiskProjection.hasEstimate && (
+                      <>
+                        {' · '}
+                        <span
+                          className={
+                            queueDiskProjection.severity === 'exceeds'
+                              ? 'text-crt-crimson font-semibold'
+                              : queueDiskProjection.severity === 'tight'
+                                ? 'text-crt-amber'
+                                : 'text-crt-muted'
+                          }
+                        >
+                          ~{formatBytes(queueDiskProjection.queuedRemainingBytes)}
+                          {queueDiskProjection.shortfallBytes > 0
+                            ? ` (exceeds free by ~${formatBytes(queueDiskProjection.shortfallBytes)})`
+                            : queueDiskProjection.projectedFreeBytes !== null
+                              ? ` (~${formatBytes(queueDiskProjection.projectedFreeBytes)} free after)`
+                              : ''}
+                        </span>
+                      </>
+                    )}
                   </span>
                 </div>
                 <p className="text-xs font-mono text-crt-muted tabular-nums">
@@ -3003,11 +3217,7 @@ export function OverviewPanel({
         </div>
 
         {(() => {
-          const footprintGuardrail = evaluateDiskSpaceGuardrail({
-            diskFreeBytes: status.storage.diskFreeBytes,
-            estimatedBytes: 0,
-            minFreeDiskGb: config.minFreeDiskGb,
-          });
+          const footprintGuardrail = queueDiskProjection.guardrail;
           return (
             <div className="p-4 space-y-1">
               <div className="flex items-center justify-between gap-2">
@@ -3046,6 +3256,30 @@ export function OverviewPanel({
                       }`
                     : 'Volume writable'}
               </p>
+              {status.storage.writable && queueDiskProjection.hasEstimate && (
+                <p
+                  title={`Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)} across ${queueDiskProjection.queuedItems.toLocaleString()} release${queueDiskProjection.queuedItems === 1 ? '' : 's'}${
+                    queueDiskProjection.queuedUnsizedItems > 0
+                      ? ` (${queueDiskProjection.queuedSizedItems.toLocaleString()} sized · ${queueDiskProjection.queuedUnsizedItems.toLocaleString()} size pending)`
+                      : ''
+                  }. Projected archive footprint: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}.`}
+                  className={`text-[11px] font-mono tabular-nums ${
+                    queueDiskProjection.severity === 'exceeds'
+                      ? 'text-crt-crimson font-medium'
+                      : queueDiskProjection.severity === 'tight'
+                        ? 'text-crt-amber'
+                        : 'text-crt-phosphor/85'
+                  }`}
+                >
+                  {queueDiskProjection.shortfallBytes > 0
+                    ? `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} · short ~${formatBytes(queueDiskProjection.shortfallBytes)}`
+                    : queueDiskProjection.projectedFreeBytes !== null
+                      ? `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} (~${formatBytes(queueDiskProjection.projectedFreeBytes)} free${
+                          footprintGuardrail.exceedsUsable ? ' · below reserve' : ''
+                        })`
+                      : `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} (+~${formatBytes(queueDiskProjection.queuedRemainingBytes)})`}
+                </p>
+              )}
             </div>
           );
         })()}

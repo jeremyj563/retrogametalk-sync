@@ -3,6 +3,7 @@ import { Activity, ArrowUpRight } from 'lucide-react';
 import {
   evaluateDiskSpaceGuardrail,
   formatReserveGbLabel,
+  projectQueueDiskUsage,
 } from '../shared/diskGuardrails';
 import { formatStorageStatusLabel } from '../shared/storageGuardrails';
 import type { ScraperConfigPublic, ServiceStatusSnapshot, SyncRunRecord } from '../types';
@@ -122,6 +123,30 @@ export function ServiceTelemetrySidebar({
       label,
     };
   }, [status.storage.diskTotalBytes, status.storage.diskFreeBytes, status.storage.totalBytesOnDisk]);
+
+  const queueDiskProjection = useMemo(
+    () =>
+      projectQueueDiskUsage({
+        totalBytesOnDisk: status.storage.totalBytesOnDisk,
+        diskFreeBytes: status.storage.diskFreeBytes,
+        diskTotalBytes: status.storage.diskTotalBytes,
+        queuedItems: status.totals.queuedItems,
+        queuedEstimatedBytes: status.totals.queuedEstimatedBytes,
+        queuedSizedItems: status.totals.queuedSizedItems,
+        queuedUnsizedItems: status.totals.queuedUnsizedItems,
+        minFreeDiskGb: config?.minFreeDiskGb,
+      }),
+    [
+      status.storage.totalBytesOnDisk,
+      status.storage.diskFreeBytes,
+      status.storage.diskTotalBytes,
+      status.totals.queuedItems,
+      status.totals.queuedEstimatedBytes,
+      status.totals.queuedSizedItems,
+      status.totals.queuedUnsizedItems,
+      config?.minFreeDiskGb,
+    ],
+  );
 
   const latestRun = status.activeRun ?? (runs.length > 0 ? runs[0] : null);
   const shortSha =
@@ -291,6 +316,22 @@ export function ServiceTelemetrySidebar({
                     : formatStorageStatusLabel(status.storage, 'short')}
                 </span>
               </div>
+              {status.storage.writable && queueDiskProjection.hasEstimate && (
+                <div {...bindTopicHandlers('storage')} className={rowClass('storage')}>
+                  <span className="truncate">After Queue</span>
+                  <span
+                    className={`tabular-nums shrink-0 ${
+                      queueDiskProjection.severity === 'exceeds'
+                        ? 'text-crt-crimson font-semibold'
+                        : queueDiskProjection.severity === 'tight'
+                          ? 'text-crt-amber'
+                          : 'text-crt-phosphor/90'
+                    }`}
+                  >
+                    ~{formatBytes(queueDiskProjection.projectedArchiveBytes)}
+                  </span>
+                </div>
+              )}
               {status.storage.totalBytesOnDisk > 0 && onReclaimSpaceInCatalog && (
                 <div className="pt-1.5 mt-1 border-t border-crt-border/70 flex items-center justify-between gap-2 px-1.5">
                   <span
@@ -771,12 +812,67 @@ export function ServiceTelemetrySidebar({
                       {formatBytes(status.storage.diskTotalBytes)} ({volumeStats.label})
                     </span>
                   </div>
-                  <progress
-                    max={1000}
-                    value={Math.max(24, volumeStats.permille)}
-                    aria-label="Repository volume capacity usage"
-                    className="block h-1.5 w-full overflow-hidden rounded-xs bg-crt-bg border border-crt-border [&::-webkit-progress-bar]:bg-crt-bg [&::-webkit-progress-value]:bg-crt-phosphor [&::-moz-progress-bar]:bg-crt-phosphor"
-                  />
+                  {queueDiskProjection.hasEstimate &&
+                  queueDiskProjection.currentVolumePermille !== null &&
+                  queueDiskProjection.queuedVolumePermille !== null ? (
+                    <>
+                      <div
+                        role="img"
+                        aria-label={`Volume capacity ${volumeStats.label} used, projected ${
+                          queueDiskProjection.projectedVolumePct !== null
+                            ? `${Math.round(queueDiskProjection.projectedVolumePct)}%`
+                            : 'higher'
+                        } after queue`}
+                        className="flex h-1.5 w-full overflow-hidden rounded-xs bg-crt-bg border border-crt-border"
+                      >
+                        <div
+                          className="h-full bg-crt-phosphor"
+                          style={{
+                            width: `${Math.max(2.4, queueDiskProjection.currentVolumePermille / 10)}%`,
+                          }}
+                        />
+                        <div
+                          className={`h-full ${
+                            queueDiskProjection.severity === 'exceeds'
+                              ? 'bg-crt-crimson'
+                              : 'bg-crt-amber/80'
+                          }`}
+                          style={{
+                            width: `${Math.max(1, queueDiskProjection.queuedVolumePermille / 10)}%`,
+                          }}
+                        />
+                      </div>
+                      <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-crt-muted">
+                        <span>Now {volumeStats.label}</span>
+                        <span
+                          className={
+                            queueDiskProjection.severity === 'exceeds'
+                              ? 'text-crt-crimson font-semibold'
+                              : queueDiskProjection.severity === 'tight'
+                                ? 'text-crt-amber'
+                                : 'text-crt-amber/90'
+                          }
+                        >
+                          {queueDiskProjection.projectedVolumePct !== null
+                            ? queueDiskProjection.projectedVolumePct > 100
+                              ? `After queue >100% (${Math.round(queueDiskProjection.projectedVolumePct)}%)`
+                              : `After queue ~${
+                                  queueDiskProjection.projectedVolumePct < 10
+                                    ? queueDiskProjection.projectedVolumePct.toFixed(1)
+                                    : Math.round(queueDiskProjection.projectedVolumePct)
+                                }%`
+                            : 'After queue'}
+                        </span>
+                      </div>
+                    </>
+                  ) : (
+                    <progress
+                      max={1000}
+                      value={Math.max(24, volumeStats.permille)}
+                      aria-label="Repository volume capacity usage"
+                      className="block h-1.5 w-full overflow-hidden rounded-xs bg-crt-bg border border-crt-border [&::-webkit-progress-bar]:bg-crt-bg [&::-webkit-progress-value]:bg-crt-phosphor [&::-moz-progress-bar]:bg-crt-phosphor"
+                    />
+                  )}
                 </div>
               )}
 
@@ -787,6 +883,51 @@ export function ServiceTelemetrySidebar({
                     {formatBytes(status.storage.totalBytesOnDisk)}
                   </dd>
                 </div>
+                {queueDiskProjection.hasQueue && (
+                  <>
+                    <div className="flex items-center justify-between gap-3">
+                      <dt className="text-crt-muted">
+                        Queued ({queueDiskProjection.queuedItems.toLocaleString()})
+                      </dt>
+                      <dd className="text-crt-amber text-right whitespace-nowrap">
+                        {queueDiskProjection.hasEstimate
+                          ? `+~${formatBytes(queueDiskProjection.queuedRemainingBytes)}${
+                              queueDiskProjection.queuedUnsizedItems > 0
+                                ? ` (${queueDiskProjection.queuedSizedItems}/${queueDiskProjection.queuedItems} sized)`
+                                : ''
+                            }`
+                          : 'Size pending'}
+                      </dd>
+                    </div>
+                    {queueDiskProjection.hasEstimate && (
+                      <div className="flex items-center justify-between gap-3">
+                        <dt className="text-crt-muted">Projected Archive</dt>
+                        <dd className="text-crt-text font-semibold text-right whitespace-nowrap">
+                          ~{formatBytes(queueDiskProjection.projectedArchiveBytes)}
+                        </dd>
+                      </div>
+                    )}
+                    {queueDiskProjection.hasEstimate &&
+                      queueDiskProjection.projectedFreeBytes !== null && (
+                        <div className="flex items-center justify-between gap-3">
+                          <dt className="text-crt-muted">Projected Free</dt>
+                          <dd
+                            className={`text-right whitespace-nowrap font-semibold ${
+                              queueDiskProjection.severity === 'exceeds'
+                                ? 'text-crt-crimson'
+                                : queueDiskProjection.severity === 'tight'
+                                  ? 'text-crt-amber'
+                                  : 'text-crt-phosphor'
+                            }`}
+                          >
+                            {queueDiskProjection.projectedFreeBytes < 0
+                              ? `−${formatBytes(Math.abs(queueDiskProjection.projectedFreeBytes))} short`
+                              : `~${formatBytes(queueDiskProjection.projectedFreeBytes)}`}
+                          </dd>
+                        </div>
+                      )}
+                  </>
+                )}
                 <div className="flex items-center justify-between gap-3">
                   <dt className="text-crt-muted">Volume Free</dt>
                   <dd
@@ -824,6 +965,23 @@ export function ServiceTelemetrySidebar({
                   </dd>
                 </div>
               </dl>
+              {queueDiskProjection.hasEstimate &&
+                (queueDiskProjection.severity === 'exceeds' ||
+                  queueDiskProjection.severity === 'tight') && (
+                  <div
+                    className={`mt-2.5 pt-2 border-t border-crt-border text-[11px] font-mono leading-snug ${
+                      queueDiskProjection.severity === 'exceeds'
+                        ? 'text-crt-crimson'
+                        : 'text-crt-amber'
+                    }`}
+                  >
+                    {queueDiskProjection.shortfallBytes > 0
+                      ? `Queued downloads exceed free space by ~${formatBytes(queueDiskProjection.shortfallBytes)} — guardrail will pause at ${formatReserveGbLabel(queueDiskProjection.guardrail.reserveGb)} reserve.`
+                      : queueDiskProjection.guardrail.exceedsUsable
+                        ? `Queue dips below ${formatReserveGbLabel(queueDiskProjection.guardrail.reserveGb)} safety reserve — guardrail will pause automatically.`
+                        : 'Projected usage exceeds 90% of volume capacity.'}
+                  </div>
+                )}
             </>
           )}
         </div>
