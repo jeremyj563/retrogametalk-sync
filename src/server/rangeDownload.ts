@@ -197,17 +197,12 @@ export function pickIfRangeValidator(meta: Pick<PartialTransferMeta, 'etag' | 'l
   return null;
 }
 
-export function loadPartialTransferMeta(partPath: string): PartialTransferMeta | null {
-  const metaPath = getPartialMetaPath(partPath);
-  if (!fs.existsSync(partPath) || !fs.existsSync(metaPath)) {
-    return null;
-  }
+function parsePartialTransferMeta(
+  rawText: string,
+  partSize: number,
+): PartialTransferMeta | null {
   try {
-    const stat = fs.statSync(partPath);
-    if (!stat.isFile() || stat.size <= 0) {
-      return null;
-    }
-    const raw = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as Partial<PartialTransferMeta>;
+    const raw = JSON.parse(rawText) as Partial<PartialTransferMeta>;
     if (raw.version !== 1 || !Array.isArray(raw.completedRanges)) {
       return null;
     }
@@ -215,7 +210,7 @@ export function loadPartialTransferMeta(partPath: string): PartialTransferMeta |
       typeof raw.totalBytes === 'number' && Number.isFinite(raw.totalBytes) && raw.totalBytes > 0
         ? raw.totalBytes
         : null;
-    if (totalBytes !== null && stat.size > totalBytes) {
+    if (totalBytes !== null && partSize > totalBytes) {
       return null;
     }
     const ranges: ByteRange[] = [];
@@ -245,6 +240,40 @@ export function loadPartialTransferMeta(partPath: string): PartialTransferMeta |
       completedRanges: merged,
       updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : new Date().toISOString(),
     };
+  } catch {
+    return null;
+  }
+}
+
+export function loadPartialTransferMeta(partPath: string): PartialTransferMeta | null {
+  const metaPath = getPartialMetaPath(partPath);
+  if (!fs.existsSync(partPath) || !fs.existsSync(metaPath)) {
+    return null;
+  }
+  try {
+    const stat = fs.statSync(partPath);
+    if (!stat.isFile() || stat.size <= 0) {
+      return null;
+    }
+    return parsePartialTransferMeta(fs.readFileSync(metaPath, 'utf8'), stat.size);
+  } catch {
+    return null;
+  }
+}
+
+export async function loadPartialTransferMetaAsync(
+  partPath: string,
+): Promise<PartialTransferMeta | null> {
+  const metaPath = getPartialMetaPath(partPath);
+  try {
+    const [stat, rawText] = await Promise.all([
+      fs.promises.stat(partPath),
+      fs.promises.readFile(metaPath, 'utf8'),
+    ]);
+    if (!stat.isFile() || stat.size <= 0) {
+      return null;
+    }
+    return parsePartialTransferMeta(rawText, stat.size);
   } catch {
     return null;
   }

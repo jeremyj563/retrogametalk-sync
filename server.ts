@@ -50,6 +50,10 @@ import {
   probeRuntimeCapabilities,
 } from './src/server/chdService.ts';
 import { formatErrorDetails, isDebugLoggingEnabled, logServer } from './src/server/logger.ts';
+import {
+  extractRuntimeContextFromStatus,
+  RuntimeDiagnosticsCollector,
+} from './src/server/diagnostics.ts';
 import { AppAuthManager } from './src/server/appAuth.ts';
 import { ScraperOrchestrator } from './src/server/orchestrator.ts';
 import { getAchievementsSnapshot, markAchievementsSeen } from './src/server/achievements.ts';
@@ -86,6 +90,50 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 async function bootstrap() {
   initDb();
   const orchestrator = new ScraperOrchestrator();
+  const diagnostics = new RuntimeDiagnosticsCollector({
+    onHttpTrace: (trace) => {
+      const detail = `status=${trace.statusCode ?? 'none'}, duration=${trace.durationMs}ms${trace.aborted ? ', aborted=true' : ''}${trace.error ? `, error=${trace.error}` : ''}`;
+      if (trace.aborted) {
+        orchestrator.recordDiagnosticLog(
+          'warn',
+          'API',
+          `Client/proxy closed ${trace.method} ${trace.path} before response finished (${trace.durationMs}ms)`,
+          detail,
+        );
+      } else if ((trace.statusCode ?? 0) >= 500 || trace.durationMs >= 5_000) {
+        orchestrator.recordDiagnosticLog(
+          'warn',
+          'API',
+          `${trace.method} ${trace.path} responded HTTP ${trace.statusCode ?? '?'} in ${trace.durationMs}ms`,
+          detail,
+        );
+      } else {
+        orchestrator.recordDiagnosticLog(
+          'debug',
+          'API',
+          `${trace.method} ${trace.path} -> HTTP ${trace.statusCode ?? '?'} (${trace.durationMs}ms)`,
+          detail,
+        );
+      }
+    },
+    onEventLoopStall: (stall) => {
+      const inFlightDesc =
+        stall.inFlightHttp.length > 0
+          ? stall.inFlightHttp.map((r) => `${r.method} ${r.path} (${r.elapsedMs}ms)`).join('; ')
+          : 'none';
+      const detail = `lag=${stall.lagMs}ms, phase="${stall.runtime.currentPhase}", run=${stall.runtime.activeRunId ?? 'none'}, transfers=${stall.runtime.activeTransfersCount}, indexer=${stall.runtime.indexerActive ? `${stall.runtime.indexerPhase ?? 'active'}:${stall.runtime.indexerSystem ?? 'idle'}` : 'idle'}, storage=${stall.runtime.storageAvailability ?? 'unknown'}, rss=${stall.memory.rssMb}MB, heap=${stall.memory.heapUsedMb}MB, inFlight=[${inFlightDesc}]`;
+      orchestrator.recordDiagnosticLog(
+        stall.lagMs >= 3_000 ? 'warn' : 'debug',
+        'WATCHDOG',
+        `Event loop stall detected (${stall.lagMs}ms)`,
+        detail,
+      );
+    },
+  });
+  diagnostics.startEventLoopWatchdog(
+    () => extractRuntimeContextFromStatus(orchestrator.getStatusSnapshot()),
+    500,
+  );
   const chdManager = new ChdConversionManager(() => getDataDir());
   const appAuth = new AppAuthManager();
   const app = express();
@@ -140,9 +188,42 @@ async function bootstrap() {
   // Enforce App Authentication + CSRF protection on all remaining /api/* routes when APP_AUTH_PASSWORD is set
   app.use('/api', appAuth.requireAuthMiddleware);
 
+  // Track in-flight /api/* requests, slow routes, 4xx/5xx responses, and premature proxy aborts
+  app.use('/api', (req, res, next) => {
+    // Skip long-lived SSE event stream from request latency / abort tracking
+    if (req.path === '/events') {
+      next();
+      return;
+    }
+    const tracker = diagnostics.beginHttpRequest(req.method, req.originalUrl || req.url);
+    res.on('finish', () => {
+      tracker.finish(res.statusCode, false);
+    });
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        tracker.finish(res.statusCode || null, true);
+      }
+    });
+    next();
+  });
+
   // Service snapshot
   app.get('/api/status', (_req, res) => {
     res.json(orchestrator.getStatusSnapshot());
+  });
+
+  // Secret-redacted diagnostics bundle for bug reports and error banners
+  app.get('/api/diagnostics/bundle', (req, res) => {
+    const rawLimit = Number(req.query.logLimit);
+    const logLimit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(150, Math.floor(rawLimit)) : 80;
+    const bundle = diagnostics.buildBundle({
+      status: orchestrator.getStatusSnapshot(),
+      recentLogs: listActivityLogs(undefined, logLimit),
+      recentRuns: listSyncRuns(10),
+      logLimit,
+    });
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(bundle);
   });
 
   // Runtime binary capabilities & CHD cache usage
@@ -2046,6 +2127,7 @@ async function bootstrap() {
 
   const handleSignal = async (signal: string) => {
     console.log(`Received ${signal}; shutting down gracefully...`);
+    diagnostics.stopEventLoopWatchdog();
     await orchestrator.shutdown(signal);
     server.close(() => {
       process.exit(0);

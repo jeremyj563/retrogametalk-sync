@@ -4,6 +4,13 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.59.0] - 2026-12-06
+
+- Added **Rich Error Diagnostics Banner (`Copy Diagnostics`)**, **Verbose Server Event-Loop & API Debug Tracing**, and eliminated remaining synchronous SMB `/mnt/roms` calls in download/artwork/retry hot paths:
+  - **Actionable Top Error Banner & One-Click Copy Diagnostics (`AppErrorBanner.tsx`, `diagnosticsReport.ts`, `http.ts`, `App.tsx`, `CatalogPanel.tsx`)**: Upgraded the top crimson error banner so `Bad Gateway` and all other service/API errors display the failing action, HTTP method/endpoint, status code, elapsed time, timestamp, live SSE connection state, a plain-English cause hint, an expandable inline **Details** panel, and a **Copy Diagnostics** button (with LAN-HTTP clipboard fallback) that gathers a secret-redacted Markdown report from `/api/diagnostics/bundle` (falling back gracefully to browser-buffered telemetry and SSE logs if the pod is restarting).
+  - **Server Event-Loop Watchdog, API Request Tracing & Diagnostics Bundle (`diagnostics.ts`, `server.ts`, `orchestrator.ts`)**: Added a background event-loop lag watchdog (`500ms` ticks; logs `[DEBUG]` at `>= 1s` and `[WARN]` at `>= 3s` with active phase, transfers, indexer state, memory usage, and in-flight HTTP routes), `/api/*` request tracing middleware logging mutations, slow requests, `5xx` errors, and premature proxy/client aborts into stdout and live UI activity logs, indexer worker startup debug logs, and a secret-redacted `GET /api/diagnostics/bundle` endpoint.
+  - **Non-Blocking Async SMB Hot-Path Hardening (`rangeDownload.ts`, `rgtClient.ts`, `orchestrator.ts`)**: Replaced remaining synchronous `fs.existsSync`/`fs.statSync`/`fs.readFileSync`/`fs.mkdirSync` calls on `DOWNLOAD_DIR` during partial-transfer resume checks (`loadPartialTransferMetaAsync`), artwork/sidecar mirroring, and retry/download worker loops with async `fs.promises` operations, and deferred `startCatalogIndex`'s background worker with `setImmediate` so `POST /api/catalog/index` flushes `202 Accepted` immediately while downloads are active.
+
 ## [1.58.4] - 2026-12-06
 
 - Fixed **Catalog → Queue Downloads** repeatedly getting stuck showing `Queue Downloads (1)` and returning `"All selected releases are already downloaded."` when **Sync Rules** is active:

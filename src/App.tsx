@@ -7,6 +7,7 @@ import {
   Trophy,
 } from 'lucide-react';
 import { AppAuthGate } from './components/AppAuthGate';
+import { AppErrorBanner } from './components/AppErrorBanner';
 import { BrandMark } from './components/BrandMark';
 import { BulkInstallDock } from './components/BulkInstallDock';
 import { CrtArcadeModal } from './components/CrtArcadeModal';
@@ -14,7 +15,7 @@ import { CatalogPanel } from './components/CatalogPanel';
 import { CrtDisplayControl } from './components/CrtDisplayControl';
 import { DeviceExportPanel } from './components/DeviceExportPanel';
 import { DevicesFleetDrawer } from './components/DevicesFleetDrawer';
-import { EphemeralFloatingToast, EphemeralNotice } from './components/EphemeralNotice';
+import { EphemeralFloatingToast } from './components/EphemeralNotice';
 import { HeaderSoundDeck } from './components/HeaderSoundDeck';
 import { IdentifyDeviceModal } from './components/IdentifyDeviceModal';
 import { LivingNavIcon } from './components/LivingNavIcon';
@@ -63,6 +64,14 @@ import {
   isSemverTagRef,
   resolveGitRefDestination,
 } from './shared/gitUrl';
+import {
+  buildHttpErrorReport,
+  buildNetworkErrorReport,
+  normalizeErrorBannerInput,
+  recordClientHttpTrace,
+  type ErrorBannerInput,
+  type ErrorBannerReport,
+} from './utils/diagnosticsReport';
 import { syncDocumentFavicon } from './utils/favicon';
 import type {
   ActivityLogRecord,
@@ -911,7 +920,16 @@ export default function App() {
   const [signingOut, setSigningOut] = useState(false);
   const [actionPending, setActionPending] = useState(false);
   const [stopRequested, setStopRequested] = useState(false);
-  const [errorBanner, setErrorBanner] = useState<string | null>(null);
+  const [errorBanner, setErrorBannerState] = useState<ErrorBannerReport | null>(null);
+  const sseConnectedRef = useRef(sseConnected);
+  sseConnectedRef.current = sseConnected;
+  const setErrorBanner = useCallback((input: ErrorBannerInput | null) => {
+    if (input === null) {
+      setErrorBannerState(null);
+      return;
+    }
+    setErrorBannerState(normalizeErrorBannerInput(input, { sseConnected: sseConnectedRef.current }));
+  }, []);
   const [catalogRevision, setCatalogRevision] = useState(0);
   const [logsClearedRevision, setLogsClearedRevision] = useState(0);
   const [activeRetryItemId, setActiveRetryItemId] = useState<number | null>(null);
@@ -1075,9 +1093,18 @@ export default function App() {
         setPreflight(nextPreflight);
       }
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : 'Failed to connect to scraper service');
+      setErrorBanner(
+        buildNetworkErrorReport({
+          action: 'Load Service Status',
+          method: 'GET',
+          endpoint: '/api/status',
+          error: err,
+          durationMs: 0,
+          sseConnected: sseConnectedRef.current,
+        }),
+      );
     }
-  }, []);
+  }, [setErrorBanner]);
 
   const appAuthReadyAndUnlocked = Boolean(appAuth && (!appAuth.enabled || appAuth.authenticated));
 
@@ -1334,8 +1361,10 @@ export default function App() {
     setActionPending(true);
     setStopRequested(false);
     setErrorBanner(null);
+    const endpoint = '/api/runs/start';
+    const startedAt = performance.now();
     try {
-      const res = await fetch('/api/runs/start', {
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -1345,12 +1374,34 @@ export default function App() {
         }),
       });
       const parsed = await readJsonSafely<{ run?: SyncRunRecord; error?: string }>(res);
+      const durationMs = performance.now() - startedAt;
       if (!parsed.ok) {
-        throw new Error(parsed.errorMessage || `Failed to start run (HTTP ${res.status})`);
+        setErrorBanner(
+          buildHttpErrorReport({
+            action: 'Start Sync',
+            method: 'POST',
+            endpoint,
+            parsed,
+            durationMs,
+            fallbackMessage: `Failed to start run (HTTP ${res.status})`,
+            sseConnected: sseConnectedRef.current,
+          }),
+        );
+        return;
       }
+      recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Start Sync' });
       await loadInitialData();
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(
+        buildNetworkErrorReport({
+          action: 'Start Sync',
+          method: 'POST',
+          endpoint,
+          error: err,
+          durationMs: performance.now() - startedAt,
+          sseConnected: sseConnectedRef.current,
+        }),
+      );
     } finally {
       setActionPending(false);
     }
@@ -1361,16 +1412,40 @@ export default function App() {
     setStopRequested(true);
     setActionPending(true);
     setErrorBanner(null);
+    const endpoint = '/api/runs/stop';
+    const startedAt = performance.now();
     try {
-      const res = await fetch('/api/runs/stop', { method: 'POST' });
+      const res = await fetch(endpoint, { method: 'POST' });
       const parsed = await readJsonSafely<{ error?: string }>(res);
+      const durationMs = performance.now() - startedAt;
       if (!parsed.ok) {
         setStopRequested(false);
-        throw new Error(parsed.errorMessage || `Failed to stop run (HTTP ${res.status})`);
+        setErrorBanner(
+          buildHttpErrorReport({
+            action: 'Stop Run',
+            method: 'POST',
+            endpoint,
+            parsed,
+            durationMs,
+            fallbackMessage: `Failed to stop run (HTTP ${res.status})`,
+            sseConnected: sseConnectedRef.current,
+          }),
+        );
+        return;
       }
+      recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Stop Run' });
     } catch (err) {
       setStopRequested(false);
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(
+        buildNetworkErrorReport({
+          action: 'Stop Run',
+          method: 'POST',
+          endpoint,
+          error: err,
+          durationMs: performance.now() - startedAt,
+          sseConnected: sseConnectedRef.current,
+        }),
+      );
     } finally {
       setActionPending(false);
     }
@@ -1378,25 +1453,79 @@ export default function App() {
 
   const handleClearLogs = async (level: 'all' | LogLevel) => {
     setErrorBanner(null);
-    const res = await fetch(`/api/logs?level=${encodeURIComponent(level)}`, { method: 'DELETE' });
-    const parsed = await readJsonSafely<{ error?: string }>(res);
-    if (!parsed.ok) {
-      setErrorBanner(parsed.errorMessage || `Failed to clear logs (HTTP ${res.status})`);
-      return;
+    const endpoint = `/api/logs?level=${encodeURIComponent(level)}`;
+    const startedAt = performance.now();
+    try {
+      const res = await fetch(endpoint, { method: 'DELETE' });
+      const parsed = await readJsonSafely<{ error?: string }>(res);
+      const durationMs = performance.now() - startedAt;
+      if (!parsed.ok) {
+        setErrorBanner(
+          buildHttpErrorReport({
+            action: 'Clear Logs',
+            method: 'DELETE',
+            endpoint,
+            parsed,
+            durationMs,
+            fallbackMessage: `Failed to clear logs (HTTP ${res.status})`,
+            sseConnected: sseConnectedRef.current,
+          }),
+        );
+        return;
+      }
+      recordClientHttpTrace({ method: 'DELETE', endpoint, status: res.status, ok: true, durationMs, action: 'Clear Logs' });
+      setLogs((prev) => (level === 'all' ? [] : prev.filter((l) => l.level !== level)));
+      setLogsClearedRevision((r) => r + 1);
+    } catch (err) {
+      setErrorBanner(
+        buildNetworkErrorReport({
+          action: 'Clear Logs',
+          method: 'DELETE',
+          endpoint,
+          error: err,
+          durationMs: performance.now() - startedAt,
+          sseConnected: sseConnectedRef.current,
+        }),
+      );
     }
-    setLogs((prev) => (level === 'all' ? [] : prev.filter((l) => l.level !== level)));
-    setLogsClearedRevision((r) => r + 1);
   };
 
   const handleClearRuns = async () => {
     setErrorBanner(null);
-    const res = await fetch('/api/runs', { method: 'DELETE' });
-    const parsed = await readJsonSafely<{ error?: string }>(res);
-    if (!parsed.ok) {
-      setErrorBanner(parsed.errorMessage || `Failed to clear sync runs (HTTP ${res.status})`);
-      return;
+    const endpoint = '/api/runs';
+    const startedAt = performance.now();
+    try {
+      const res = await fetch(endpoint, { method: 'DELETE' });
+      const parsed = await readJsonSafely<{ error?: string }>(res);
+      const durationMs = performance.now() - startedAt;
+      if (!parsed.ok) {
+        setErrorBanner(
+          buildHttpErrorReport({
+            action: 'Clear Sync Runs',
+            method: 'DELETE',
+            endpoint,
+            parsed,
+            durationMs,
+            fallbackMessage: `Failed to clear sync runs (HTTP ${res.status})`,
+            sseConnected: sseConnectedRef.current,
+          }),
+        );
+        return;
+      }
+      recordClientHttpTrace({ method: 'DELETE', endpoint, status: res.status, ok: true, durationMs, action: 'Clear Sync Runs' });
+      setRuns((prev) => prev.filter((r) => r.status === 'running'));
+    } catch (err) {
+      setErrorBanner(
+        buildNetworkErrorReport({
+          action: 'Clear Sync Runs',
+          method: 'DELETE',
+          endpoint,
+          error: err,
+          durationMs: performance.now() - startedAt,
+          sseConnected: sseConnectedRef.current,
+        }),
+      );
     }
-    setRuns((prev) => prev.filter((r) => r.status === 'running'));
   };
 
   const handleRetryItem = async (
@@ -1409,21 +1538,48 @@ export default function App() {
     if (fileId) params.set('fileId', String(fileId));
     if (options?.dryRun) params.set('dryRun', 'true');
     const qs = params.toString() ? `?${params.toString()}` : '';
-    const res = await fetch(`/api/items/${itemId}/retry${qs}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ fileId, dryRun: Boolean(options?.dryRun) }),
-    });
-    const parsed = await readJsonSafely<{ run?: SyncRunRecord; error?: string }>(res);
-    if (!parsed.ok) {
-      setErrorBanner(parsed.errorMessage || `Retry failed (HTTP ${res.status})`);
-      return;
+    const endpoint = `/api/items/${itemId}/retry${qs}`;
+    const startedAt = performance.now();
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fileId, dryRun: Boolean(options?.dryRun) }),
+      });
+      const parsed = await readJsonSafely<{ run?: SyncRunRecord; error?: string }>(res);
+      const durationMs = performance.now() - startedAt;
+      if (!parsed.ok) {
+        setErrorBanner(
+          buildHttpErrorReport({
+            action: 'Retry Release',
+            method: 'POST',
+            endpoint,
+            parsed,
+            durationMs,
+            fallbackMessage: `Retry failed (HTTP ${res.status})`,
+            sseConnected: sseConnectedRef.current,
+          }),
+        );
+        return;
+      }
+      recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Retry Release' });
+      if (parsed.data?.run) {
+        activeRetryRunRef.current = { runId: parsed.data.run.id, itemId };
+        setActiveRetryItemId(itemId);
+      }
+      await loadInitialData();
+    } catch (err) {
+      setErrorBanner(
+        buildNetworkErrorReport({
+          action: 'Retry Release',
+          method: 'POST',
+          endpoint,
+          error: err,
+          durationMs: performance.now() - startedAt,
+          sseConnected: sseConnectedRef.current,
+        }),
+      );
     }
-    if (parsed.data?.run) {
-      activeRetryRunRef.current = { runId: parsed.data.run.id, itemId };
-      setActiveRetryItemId(itemId);
-    }
-    await loadInitialData();
   };
 
   const handleRetryAllFailed = async (options?: {
@@ -1432,17 +1588,43 @@ export default function App() {
     dryRun?: boolean;
   }) => {
     setErrorBanner(null);
-    const res = await fetch('/api/items/retry-failed', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(options || {}),
-    });
-    const parsed = await readJsonSafely<{ run?: SyncRunRecord; error?: string }>(res);
-    if (!parsed.ok) {
-      const msg = parsed.errorMessage || `Batch retry failed (HTTP ${res.status})`;
-      setErrorBanner(msg);
-      throw new Error(msg);
+    const endpoint = '/api/items/retry-failed';
+    const startedAt = performance.now();
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(options || {}),
+      });
+    } catch (err) {
+      const report = buildNetworkErrorReport({
+        action: 'Retry Failed Releases',
+        method: 'POST',
+        endpoint,
+        error: err,
+        durationMs: performance.now() - startedAt,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
     }
+    const parsed = await readJsonSafely<{ run?: SyncRunRecord; error?: string }>(res);
+    const durationMs = performance.now() - startedAt;
+    if (!parsed.ok) {
+      const report = buildHttpErrorReport({
+        action: 'Retry Failed Releases',
+        method: 'POST',
+        endpoint,
+        parsed,
+        durationMs,
+        fallbackMessage: `Batch retry failed (HTTP ${res.status})`,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
+    }
+    recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Retry Failed Releases' });
     await loadInitialData();
   };
 
@@ -1453,23 +1635,51 @@ export default function App() {
     liveSyncReload: import('./types').LiveSyncReloadReceipt | null;
     liveIndexerReload: import('./types').LiveIndexerReloadReceipt | null;
   }> => {
-    const res = await fetch('/api/config', {
-      method: 'PUT',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'rgt-sync',
-      },
-      body: JSON.stringify(patch),
-    });
+    const endpoint = '/api/config';
+    const startedAt = performance.now();
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'rgt-sync',
+        },
+        body: JSON.stringify(patch),
+      });
+    } catch (err) {
+      const report = buildNetworkErrorReport({
+        action: 'Save Configuration',
+        method: 'PUT',
+        endpoint,
+        error: err,
+        durationMs: performance.now() - startedAt,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
+    }
     const parsed = await readJsonSafely<{
       config?: ScraperConfigPublic;
       liveSyncReload?: import('./types').LiveSyncReloadReceipt | null;
       liveIndexerReload?: import('./types').LiveIndexerReloadReceipt | null;
       error?: string;
     }>(res);
+    const durationMs = performance.now() - startedAt;
     if (!parsed.ok || !parsed.data?.config) {
-      throw new Error(parsed.errorMessage || `Save failed (HTTP ${res.status})`);
+      const report = buildHttpErrorReport({
+        action: 'Save Configuration',
+        method: 'PUT',
+        endpoint,
+        parsed,
+        durationMs,
+        fallbackMessage: `Save failed (HTTP ${res.status})`,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
     }
+    recordClientHttpTrace({ method: 'PUT', endpoint, status: res.status, ok: true, durationMs, action: 'Save Configuration' });
     setConfig(parsed.data.config);
     await loadInitialData();
     return {
@@ -1496,11 +1706,27 @@ export default function App() {
     alreadyDownloadedCount?: number;
   } | void> => {
     setErrorBanner(null);
-    const res = await fetch('/api/items/download', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    });
+    const endpoint = '/api/items/download';
+    const startedAt = performance.now();
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+    } catch (err) {
+      const report = buildNetworkErrorReport({
+        action: 'Queue Downloads',
+        method: 'POST',
+        endpoint,
+        error: err,
+        durationMs: performance.now() - startedAt,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
+    }
     const parsed = await readJsonSafely<{
       run?: SyncRunRecord;
       queuedCount?: number;
@@ -1509,11 +1735,21 @@ export default function App() {
       alreadyDownloadedCount?: number;
       error?: string;
     }>(res);
+    const durationMs = performance.now() - startedAt;
     if (!parsed.ok) {
-      const msg = parsed.errorMessage || `Failed to queue downloads (HTTP ${res.status})`;
-      setErrorBanner(msg);
-      throw new Error(msg);
+      const report = buildHttpErrorReport({
+        action: 'Queue Downloads',
+        method: 'POST',
+        endpoint,
+        parsed,
+        durationMs,
+        fallbackMessage: `Failed to queue downloads (HTTP ${res.status})`,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
     }
+    recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Queue Downloads' });
     await loadInitialData();
     return {
       queuedCount: parsed.data?.queuedCount,
@@ -1528,18 +1764,44 @@ export default function App() {
     skippedCount?: number;
   } | void> => {
     setErrorBanner(null);
-    const res = await fetch('/api/queue/resume', { method: 'POST' });
+    const endpoint = '/api/queue/resume';
+    const startedAt = performance.now();
+    let res: Response;
+    try {
+      res = await fetch(endpoint, { method: 'POST' });
+    } catch (err) {
+      const report = buildNetworkErrorReport({
+        action: 'Resume Queue',
+        method: 'POST',
+        endpoint,
+        error: err,
+        durationMs: performance.now() - startedAt,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
+    }
     const parsed = await readJsonSafely<{
       run?: SyncRunRecord;
       queuedCount?: number;
       skippedCount?: number;
       error?: string;
     }>(res);
+    const durationMs = performance.now() - startedAt;
     if (!parsed.ok) {
-      const msg = parsed.errorMessage || `Failed to resume download queue (HTTP ${res.status})`;
-      setErrorBanner(msg);
-      throw new Error(msg);
+      const report = buildHttpErrorReport({
+        action: 'Resume Queue',
+        method: 'POST',
+        endpoint,
+        parsed,
+        durationMs,
+        fallbackMessage: `Failed to resume download queue (HTTP ${res.status})`,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
     }
+    recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Resume Queue' });
     await loadInitialData();
     return {
       queuedCount: parsed.data?.queuedCount,
@@ -1549,17 +1811,43 @@ export default function App() {
 
   const handleClearDownloadQueue = async (): Promise<{ clearedCount?: number } | void> => {
     setErrorBanner(null);
-    const res = await fetch('/api/queue/clear', { method: 'POST' });
+    const endpoint = '/api/queue/clear';
+    const startedAt = performance.now();
+    let res: Response;
+    try {
+      res = await fetch(endpoint, { method: 'POST' });
+    } catch (err) {
+      const report = buildNetworkErrorReport({
+        action: 'Clear Queue',
+        method: 'POST',
+        endpoint,
+        error: err,
+        durationMs: performance.now() - startedAt,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
+    }
     const parsed = await readJsonSafely<{
       ok?: boolean;
       clearedCount?: number;
       error?: string;
     }>(res);
+    const durationMs = performance.now() - startedAt;
     if (!parsed.ok) {
-      const msg = parsed.errorMessage || `Failed to clear paused queue (HTTP ${res.status})`;
-      setErrorBanner(msg);
-      throw new Error(msg);
+      const report = buildHttpErrorReport({
+        action: 'Clear Queue',
+        method: 'POST',
+        endpoint,
+        parsed,
+        durationMs,
+        fallbackMessage: `Failed to clear paused queue (HTTP ${res.status})`,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
     }
+    recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Clear Queue' });
     await loadInitialData();
     return {
       clearedCount: parsed.data?.clearedCount,
@@ -1568,13 +1856,39 @@ export default function App() {
 
   const handlePauseQueueAutoResume = async (): Promise<void> => {
     setErrorBanner(null);
-    const res = await fetch('/api/queue/pause-auto-resume', { method: 'POST' });
-    const parsed = await readJsonSafely<{ ok?: boolean; error?: string }>(res);
-    if (!parsed.ok) {
-      const msg = parsed.errorMessage || `Failed to pause auto-resume (HTTP ${res.status})`;
-      setErrorBanner(msg);
-      throw new Error(msg);
+    const endpoint = '/api/queue/pause-auto-resume';
+    const startedAt = performance.now();
+    let res: Response;
+    try {
+      res = await fetch(endpoint, { method: 'POST' });
+    } catch (err) {
+      const report = buildNetworkErrorReport({
+        action: 'Pause Auto-Resume',
+        method: 'POST',
+        endpoint,
+        error: err,
+        durationMs: performance.now() - startedAt,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
     }
+    const parsed = await readJsonSafely<{ ok?: boolean; error?: string }>(res);
+    const durationMs = performance.now() - startedAt;
+    if (!parsed.ok) {
+      const report = buildHttpErrorReport({
+        action: 'Pause Auto-Resume',
+        method: 'POST',
+        endpoint,
+        parsed,
+        durationMs,
+        fallbackMessage: `Failed to pause auto-resume (HTTP ${res.status})`,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
+    }
+    recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Pause Auto-Resume' });
     await loadInitialData();
   };
 
@@ -1583,11 +1897,32 @@ export default function App() {
     options?: { forceFull?: boolean },
   ) => {
     setErrorBanner(null);
-    const res = await fetch('/api/catalog/index', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope, forceFull: Boolean(options?.forceFull) }),
-    });
+    const endpoint = '/api/catalog/index';
+    const action = options?.forceFull
+      ? 'Full Re-index'
+      : scope === 'full'
+        ? 'Index All Consoles'
+        : 'Update Target Consoles';
+    const startedAt = performance.now();
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope, forceFull: Boolean(options?.forceFull) }),
+      });
+    } catch (err) {
+      const report = buildNetworkErrorReport({
+        action,
+        method: 'POST',
+        endpoint,
+        error: err,
+        durationMs: performance.now() - startedAt,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
+    }
     const parsed = await readJsonSafely<{
       started?: boolean;
       targets?: string[];
@@ -1595,11 +1930,21 @@ export default function App() {
       status?: ServiceStatusSnapshot;
       error?: string;
     }>(res);
+    const durationMs = performance.now() - startedAt;
     if (!parsed.ok) {
-      const msg = parsed.errorMessage || `Failed to start catalog indexing (HTTP ${res.status})`;
-      setErrorBanner(msg);
-      throw new Error(msg);
+      const report = buildHttpErrorReport({
+        action,
+        method: 'POST',
+        endpoint,
+        parsed,
+        durationMs,
+        fallbackMessage: `Failed to start catalog indexing (HTTP ${res.status})`,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
     }
+    recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action });
     if (parsed.data?.status) {
       setStatus(parsed.data.status);
     } else {
@@ -1609,37 +1954,90 @@ export default function App() {
 
   const handleStopCatalogIndex = async () => {
     setErrorBanner(null);
-    const res = await fetch('/api/catalog/index/stop', { method: 'POST' });
-    const parsed = await readJsonSafely<{ status?: ServiceStatusSnapshot; error?: string }>(res);
-    if (!parsed.ok) {
-      setErrorBanner(parsed.errorMessage || `Failed to pause catalog indexing (HTTP ${res.status})`);
-      return;
-    }
-    if (parsed.data?.status) {
-      setStatus(parsed.data.status);
-    } else {
-      await loadInitialData();
+    const endpoint = '/api/catalog/index/stop';
+    const startedAt = performance.now();
+    try {
+      const res = await fetch(endpoint, { method: 'POST' });
+      const parsed = await readJsonSafely<{ status?: ServiceStatusSnapshot; error?: string }>(res);
+      const durationMs = performance.now() - startedAt;
+      if (!parsed.ok) {
+        setErrorBanner(
+          buildHttpErrorReport({
+            action: 'Pause Catalog Indexer',
+            method: 'POST',
+            endpoint,
+            parsed,
+            durationMs,
+            fallbackMessage: `Failed to pause catalog indexing (HTTP ${res.status})`,
+            sseConnected: sseConnectedRef.current,
+          }),
+        );
+        return;
+      }
+      recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Pause Catalog Indexer' });
+      if (parsed.data?.status) {
+        setStatus(parsed.data.status);
+      } else {
+        await loadInitialData();
+      }
+    } catch (err) {
+      setErrorBanner(
+        buildNetworkErrorReport({
+          action: 'Pause Catalog Indexer',
+          method: 'POST',
+          endpoint,
+          error: err,
+          durationMs: performance.now() - startedAt,
+          sseConnected: sseConnectedRef.current,
+        }),
+      );
     }
   };
 
   const handleStartRatingsSync = async (scope: 'filtered' | 'full' = 'filtered') => {
     setErrorBanner(null);
-    const res = await fetch('/api/catalog/sync-ratings', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ scope }),
-    });
+    const endpoint = '/api/catalog/sync-ratings';
+    const startedAt = performance.now();
+    let res: Response;
+    try {
+      res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ scope }),
+      });
+    } catch (err) {
+      const report = buildNetworkErrorReport({
+        action: 'Refresh Users Scores',
+        method: 'POST',
+        endpoint,
+        error: err,
+        durationMs: performance.now() - startedAt,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
+    }
     const parsed = await readJsonSafely<{
       started?: boolean;
       targets?: string[];
       status?: ServiceStatusSnapshot;
       error?: string;
     }>(res);
+    const durationMs = performance.now() - startedAt;
     if (!parsed.ok) {
-      const msg = parsed.errorMessage || `Failed to start Users Score sync (HTTP ${res.status})`;
-      setErrorBanner(msg);
-      throw new Error(msg);
+      const report = buildHttpErrorReport({
+        action: 'Refresh Users Scores',
+        method: 'POST',
+        endpoint,
+        parsed,
+        durationMs,
+        fallbackMessage: `Failed to start Users Score sync (HTTP ${res.status})`,
+        sseConnected: sseConnectedRef.current,
+      });
+      setErrorBanner(report);
+      throw new Error(report.message);
     }
+    recordClientHttpTrace({ method: 'POST', endpoint, status: res.status, ok: true, durationMs, action: 'Refresh Users Scores' });
     if (parsed.data?.status) {
       setStatus(parsed.data.status);
     } else {
@@ -1838,18 +2236,30 @@ export default function App() {
       bulkInstaller.openModal();
       return;
     }
+    const activeDeviceId = bulkInstaller.activeDeviceProfile?.id;
+    const endpoint = activeDeviceId
+      ? `/api/items/outdated?deviceId=${encodeURIComponent(activeDeviceId)}`
+      : '/api/items/outdated';
+    const startedAt = performance.now();
     try {
-      const activeDeviceId = bulkInstaller.activeDeviceProfile?.id;
-      const res = await fetch(
-        activeDeviceId
-          ? `/api/items/outdated?deviceId=${encodeURIComponent(activeDeviceId)}`
-          : '/api/items/outdated',
-      );
+      const res = await fetch(endpoint);
       const parsed = await readJsonSafely<OutdatedInstalledSummary>(res);
+      const durationMs = performance.now() - startedAt;
       if (!parsed.ok || !parsed.data) {
-        setErrorBanner(parsed.errorMessage || 'Failed to load outdated installed games.');
+        setErrorBanner(
+          buildHttpErrorReport({
+            action: 'Check Outdated Games',
+            method: 'GET',
+            endpoint,
+            parsed,
+            durationMs,
+            fallbackMessage: 'Failed to load outdated installed games.',
+            sseConnected: sseConnectedRef.current,
+          }),
+        );
         return;
       }
+      recordClientHttpTrace({ method: 'GET', endpoint, status: res.status, ok: true, durationMs, action: 'Check Outdated Games' });
       if (parsed.data.localReadyIds.length === 0) {
         handleViewOutdatedInCatalog(activeDeviceId ?? null);
         return;
@@ -1873,9 +2283,18 @@ export default function App() {
         metaMap,
       );
     } catch (err) {
-      setErrorBanner(err instanceof Error ? err.message : String(err));
+      setErrorBanner(
+        buildNetworkErrorReport({
+          action: 'Check Outdated Games',
+          method: 'GET',
+          endpoint,
+          error: err,
+          durationMs: performance.now() - startedAt,
+          sseConnected: sseConnectedRef.current,
+        }),
+      );
     }
-  }, [bulkInstaller, config?.allowedReleaseTypes, handleViewOutdatedInCatalog]);
+  }, [bulkInstaller, config?.allowedReleaseTypes, handleViewOutdatedInCatalog, setErrorBanner]);
 
   const handlePreviewMountedDevicePaths = useCallback(() => {
     navigateToConfigTarget('storageMappings');
@@ -2464,12 +2883,13 @@ export default function App() {
 
         {/* Main Content Viewport */}
         <main className="flex-1 p-5 lg:p-7 min-w-0">
-          <EphemeralNotice
-            message={errorBanner}
-            tone="crimson"
+          <AppErrorBanner
+            error={errorBanner}
+            status={status}
+            logs={logs}
+            sseConnected={sseConnected}
             onDismiss={() => setErrorBanner(null)}
             className="mb-5"
-            surfaceClassName="px-4 py-3"
           />
 
           {!status || !config ? (
@@ -2541,6 +2961,7 @@ export default function App() {
                   onStopRatingsSync={handleStopRatingsSync}
                   onRefreshStatus={loadInitialData}
                   onEasterEggEffect={handleEasterEggEffect}
+                  onReportError={setErrorBanner}
                 />
               )}
               {section === 'sync-rules' && (

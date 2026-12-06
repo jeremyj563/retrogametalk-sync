@@ -102,6 +102,12 @@ import type {
   SyncOverrideMode,
   UserCollectionRecord,
 } from '../types';
+import {
+  buildHttpErrorReport,
+  buildNetworkErrorReport,
+  recordClientHttpTrace,
+  type ErrorBannerReport,
+} from '../utils/diagnosticsReport';
 import { CollectionPickerPopover } from './CollectionPickerPopover';
 import { LocalDiskTreePanel } from './LocalDiskTreePanel';
 import {
@@ -166,6 +172,7 @@ interface CatalogPanelProps {
   onStopRatingsSync?: () => Promise<void>;
   onRefreshStatus: () => Promise<void>;
   onEasterEggEffect?: (effect: SecretSearchEffect | 'clear_askew') => void;
+  onReportError?: (report: ErrorBannerReport) => void;
 }
 
 interface LazyCoverImageProps {
@@ -586,6 +593,7 @@ export function CatalogPanel({
   onStopRatingsSync,
   onRefreshStatus,
   onEasterEggEffect,
+  onReportError,
 }: CatalogPanelProps) {
   const initialViewMode: CatalogViewPrefs['viewMode'] = memoryCatalogViewPrefs.viewMode;
 
@@ -2761,20 +2769,45 @@ export function CatalogPanel({
     try {
       for (let offset = 0; offset < ids.length; offset += EVICT_BATCH_SIZE) {
         const batch = ids.slice(offset, offset + EVICT_BATCH_SIZE);
-        const res = await fetch('/api/items/evict-files', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Requested-With': 'rgt-sync',
-          },
-          body: JSON.stringify({
-            ids: batch,
-            ignoreInSync: options?.ignoreInSync === true,
-          }),
-        });
+        const batchStartedAt = performance.now();
+        let res: Response;
+        try {
+          res = await fetch('/api/items/evict-files', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Requested-With': 'rgt-sync',
+            },
+            body: JSON.stringify({
+              ids: batch,
+              ignoreInSync: options?.ignoreInSync === true,
+            }),
+          });
+        } catch (netErr) {
+          const report = buildNetworkErrorReport({
+            action: 'Free Space',
+            method: 'POST',
+            endpoint: '/api/items/evict-files',
+            error: netErr,
+            durationMs: performance.now() - batchStartedAt,
+          });
+          onReportError?.(report);
+          throw netErr;
+        }
         const parsed = await readJsonSafely<EvictLocalFilesResult & { error?: string }>(res);
+        const batchDurationMs = performance.now() - batchStartedAt;
         if (!parsed.ok || !parsed.data) {
           const errMsg = parsed.data?.error || parsed.errorMessage || `HTTP ${res.status}`;
+          onReportError?.(
+            buildHttpErrorReport({
+              action: 'Free Space',
+              method: 'POST',
+              endpoint: '/api/items/evict-files',
+              parsed,
+              durationMs: batchDurationMs,
+              fallbackMessage: errMsg,
+            }),
+          );
           const partialPrefix =
             aggregated.evictedItemsCount > 0
               ? `Partially freed ${formatBytes(aggregated.freedBytes)} from ${aggregated.evictedItemsCount.toLocaleString()} games before error: `
@@ -2785,6 +2818,14 @@ export function CatalogPanel({
           }
           throw new Error(errMsg);
         }
+        recordClientHttpTrace({
+          method: 'POST',
+          endpoint: '/api/items/evict-files',
+          status: res.status,
+          ok: true,
+          durationMs: batchDurationMs,
+          action: 'Free Space',
+        });
         const batchData = parsed.data;
         aggregated.evictedItemsCount += batchData.evictedItemsCount;
         aggregated.deletedFilesCount += batchData.deletedFilesCount;

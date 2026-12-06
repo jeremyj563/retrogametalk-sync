@@ -1151,6 +1151,24 @@ export class ScraperOrchestrator extends EventEmitter {
     this.emit('log', entry);
   }
 
+  recordDiagnosticLog(
+    level: 'debug' | 'info' | 'warn' | 'error',
+    scope: string,
+    message: string,
+    detail: string | null = null,
+  ): void {
+    if (level === 'debug' && !isDebugLoggingEnabled()) return;
+    const cleanScope = scope.trim().toUpperCase() || 'DIAG';
+    logServer(cleanScope, level, message, detail);
+    const entry = appendActivityLog(
+      level,
+      `[${cleanScope}] ${message}`,
+      detail,
+      this.activeRun?.id ?? null,
+    );
+    this.emit('log', entry);
+  }
+
   private emitStatus(): void {
     this.emit('status', this.getStatusSnapshot());
   }
@@ -3979,7 +3997,18 @@ export class ScraperOrchestrator extends EventEmitter {
       );
     }
 
-    void (async () => {
+    this.recordDiagnosticLog(
+      'debug',
+      'INDEXER',
+      `Scheduling catalog indexer background worker (phase=${initialPhase}, scope=${scope}, mode=${runMode})`,
+      `targets=${targetSlugs.length}, scoreTargets=${initialScoreTargets.length}, activeRun=${this.activeRun ? `#${this.activeRun.id} (${this.activeRun.triggerType})` : 'none'}, activeTransfers=${this.activeTransfers.size}`,
+    );
+
+    setImmediate(() => {
+      if (signal.aborted || this.shuttingDown || this.activeIndexerRun !== activeRun) {
+        return;
+      }
+      void (async () => {
       const indexerLogger: LoggerFn = (level, msg, detail) => {
         if (level === 'warn' || level === 'error') {
           this.log(level, msg, detail ?? null);
@@ -4399,7 +4428,8 @@ export class ScraperOrchestrator extends EventEmitter {
           this.evaluateAndEmitAchievements();
         }
       }
-    })();
+      })();
+    });
 
     return { started: true, targets: targetSlugs, mode: runMode };
   }
@@ -5575,7 +5605,8 @@ export class ScraperOrchestrator extends EventEmitter {
           const mirrored = resolveMirroredPaths(cfg.baseUrl, release.pageUrl || pageUrl, cfg.downloadDir, release.filename);
           const remotePath = release.remotePath || mirrored.remotePath;
           const expectedLocal = path.resolve(cfg.downloadDir, remotePath);
-          const alreadyExists = fs.existsSync(expectedLocal) && fs.statSync(expectedLocal).size > 0;
+          const existingStat = await fs.promises.stat(expectedLocal).catch(() => null);
+          const alreadyExists = Boolean(existingStat && existingStat.size > 0);
           if (alreadyExists) {
             skipped += 1;
           } else {
@@ -5662,9 +5693,10 @@ export class ScraperOrchestrator extends EventEmitter {
 
       // If no fresh download link was extracted and stored downloadUrl is just the page URL itself, fail explicitly
       const storedUrlClean = (targetFile.downloadUrl || '').split('#')[0];
-      const targetAlreadyOnDisk = Boolean(
-        targetFile.localPath && fs.existsSync(targetFile.localPath) && fs.statSync(targetFile.localPath).size > 0,
-      );
+      const targetStat = targetFile.localPath
+        ? await fs.promises.stat(targetFile.localPath).catch(() => null)
+        : null;
+      const targetAlreadyOnDisk = Boolean(targetStat && targetStat.size > 0);
       if (!matched) {
         runLogger(
           'debug',
@@ -6142,14 +6174,21 @@ export class ScraperOrchestrator extends EventEmitter {
                   const found = queuedItem.files.find((f) => f.id === entry.fileId);
                   if (found) extraFiles = [found];
                 } else {
-                  extraFiles = queuedItem.files.filter(
-                    (f) =>
+                  const candidateFiles: ReleaseFileRecord[] = [];
+                  for (const f of queuedItem.files) {
+                    if (
                       f.status === 'failed' ||
                       f.status === 'downloading' ||
                       f.status === 'queued' ||
-                      !f.localPath ||
-                      !fs.existsSync(f.localPath),
-                  );
+                      !f.localPath
+                    ) {
+                      candidateFiles.push(f);
+                    } else {
+                      const exists = await fs.promises.access(f.localPath).then(() => true, () => false);
+                      if (!exists) candidateFiles.push(f);
+                    }
+                  }
+                  extraFiles = candidateFiles;
                   if (extraFiles.length === 0 && queuedItem.files.length > 0) {
                     extraFiles = queuedItem.files;
                   }
@@ -6436,14 +6475,21 @@ export class ScraperOrchestrator extends EventEmitter {
                   const found = item.files.find((f) => f.id === entry.fileId);
                   if (found) filesToRetry = [found];
                 } else {
-                  filesToRetry = item.files.filter(
-                    (f) =>
+                  const candidateFiles: ReleaseFileRecord[] = [];
+                  for (const f of item.files) {
+                    if (
                       f.status === 'failed' ||
                       f.status === 'downloading' ||
                       f.status === 'queued' ||
-                      !f.localPath ||
-                      !fs.existsSync(f.localPath),
-                  );
+                      !f.localPath
+                    ) {
+                      candidateFiles.push(f);
+                    } else {
+                      const exists = await fs.promises.access(f.localPath).then(() => true, () => false);
+                      if (!exists) candidateFiles.push(f);
+                    }
+                  }
+                  filesToRetry = candidateFiles;
                   if (filesToRetry.length === 0 && item.files.length > 0) {
                     filesToRetry = item.files;
                   }
@@ -6771,14 +6817,21 @@ export class ScraperOrchestrator extends EventEmitter {
             const found = queuedItem.files.find((f) => f.id === entry.fileId);
             if (found) filesToRetry = [found];
           } else {
-            filesToRetry = queuedItem.files.filter(
-              (f) =>
+            const candidateFiles: ReleaseFileRecord[] = [];
+            for (const f of queuedItem.files) {
+              if (
                 f.status === 'failed' ||
                 f.status === 'downloading' ||
                 f.status === 'queued' ||
-                !f.localPath ||
-                !fs.existsSync(f.localPath),
-            );
+                !f.localPath
+              ) {
+                candidateFiles.push(f);
+              } else {
+                const exists = await fs.promises.access(f.localPath).then(() => true, () => false);
+                if (!exists) candidateFiles.push(f);
+              }
+            }
+            filesToRetry = candidateFiles;
             if (filesToRetry.length === 0 && queuedItem.files.length > 0) {
               filesToRetry = queuedItem.files;
             }
@@ -7074,7 +7127,8 @@ export class ScraperOrchestrator extends EventEmitter {
             );
             const remotePath = rel.remotePath || mirrored.remotePath;
             const expectedLocal = path.resolve(cfg.downloadDir, remotePath);
-            const alreadyExists = fs.existsSync(expectedLocal) && fs.statSync(expectedLocal).size > 0;
+            const existingStat = await fs.promises.stat(expectedLocal).catch(() => null);
+            const alreadyExists = Boolean(existingStat && existingStat.size > 0);
             if (alreadyExists) {
               skippedCount += 1;
             } else {
@@ -9373,7 +9427,7 @@ export class ScraperOrchestrator extends EventEmitter {
       if (res.outcome === 'skipped') {
         let existingMtimeIso: string | null = null;
         try {
-          existingMtimeIso = fs.statSync(res.localPath).mtime.toISOString();
+          existingMtimeIso = (await fs.promises.stat(res.localPath)).mtime.toISOString();
         } catch {
           existingMtimeIso = null;
         }

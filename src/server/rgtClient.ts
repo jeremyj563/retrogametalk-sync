@@ -14,7 +14,7 @@ import {
   findMissingByteRanges,
   getPartialMetaPath,
   isValidatorCompatibleForResume,
-  loadPartialTransferMeta,
+  loadPartialTransferMetaAsync,
   mergeByteRanges,
   parseContentRange,
   pickIfRangeValidator,
@@ -4010,7 +4010,7 @@ export class RetroGameTalkClient {
         const expectedPartPath = `${expectedLocalPath}.part`;
         const preExistingMeta = disableResumeForFreshRestart
           ? null
-          : loadPartialTransferMeta(expectedPartPath);
+          : await loadPartialTransferMetaAsync(expectedPartPath);
         disableResumeForFreshRestart = false;
 
         let initialRangeHeader: string | null = null;
@@ -4019,8 +4019,8 @@ export class RetroGameTalkClient {
         if (preExistingMeta && preExistingMeta.totalBytes && preExistingMeta.totalBytes > 0) {
           const missing = findMissingByteRanges(preExistingMeta.totalBytes, preExistingMeta.completedRanges);
           if (missing.length === 0) {
-            const partStat = fs.statSync(expectedPartPath);
-            if (partStat.size === preExistingMeta.totalBytes) {
+            const partStat = await fs.promises.stat(expectedPartPath).catch(() => null);
+            if (partStat && partStat.size === preExistingMeta.totalBytes) {
               await fs.promises.rename(expectedPartPath, expectedLocalPath);
               await removePartialTransferFiles(expectedPartPath, { keepPartial: true });
               return {
@@ -4368,7 +4368,7 @@ export class RetroGameTalkClient {
             }
             this.recordHostChunkCap(finalUrl, 1, log);
             this.recordHostChunkCap(activeDownloadUrl, 1, log);
-            if (fs.existsSync(expectedPartPath)) {
+            if (await fs.promises.access(expectedPartPath).then(() => true, () => false)) {
               partPath = expectedPartPath;
               keepPartialOnError = true;
             }
@@ -4392,7 +4392,7 @@ export class RetroGameTalkClient {
               lastMessage: `Session expired while downloading (${finalUrl})`,
             });
           }
-          if (fs.existsSync(expectedPartPath)) {
+          if (await fs.promises.access(expectedPartPath).then(() => true, () => false)) {
             partPath = expectedPartPath;
             keepPartialOnError = true;
           }
@@ -4467,7 +4467,7 @@ export class RetroGameTalkClient {
           : null;
 
         // If Content-Disposition resolved to a different filename, load that path's sidecar if present
-        const savedMeta = loadPartialTransferMeta(activePartPath);
+        const savedMeta = await loadPartialTransferMetaAsync(activePartPath);
         let isResuming = false;
         if (response.status === 206 && contentRange && savedMeta) {
           const validatorOk = isValidatorCompatibleForResume(savedMeta, {
@@ -6843,7 +6843,8 @@ export class RetroGameTalkClient {
     if (!forceRefresh) {
       for (const ext of knownExts) {
         const candidate = `${targetBasePathWithoutExt}${ext}`;
-        if (fs.existsSync(candidate) && fs.statSync(candidate).size > 0) {
+        const st = await fs.promises.stat(candidate).catch(() => null);
+        if (st && st.size > 0) {
           return { filePath: candidate, resolvedUrl: candidateUrls[0] || '', downloadedOrVerified: true };
         }
       }
@@ -6893,14 +6894,14 @@ export class RetroGameTalkClient {
         const finalPath = `${targetBasePathWithoutExt}${ext}`;
         const partPath = `${finalPath}.part`;
 
-        fs.mkdirSync(path.dirname(finalPath), { recursive: true });
+        await fs.promises.mkdir(path.dirname(finalPath), { recursive: true });
         await fs.promises.writeFile(partPath, buf);
         await fs.promises.rename(partPath, finalPath);
 
         // Remove stale sibling image files if extension changed (e.g. .jpg thumbnail -> .png full-res)
         for (const otherExt of knownExts) {
           const sibling = `${targetBasePathWithoutExt}${otherExt}`;
-          if (sibling !== finalPath && fs.existsSync(sibling)) {
+          if (sibling !== finalPath) {
             await fs.promises.unlink(sibling).catch(() => undefined);
           }
         }
@@ -6920,7 +6921,8 @@ export class RetroGameTalkClient {
     // If forceRefresh failed (e.g. offline), preserve any existing local file on disk
     for (const ext of knownExts) {
       const existing = `${targetBasePathWithoutExt}${ext}`;
-      if (fs.existsSync(existing) && fs.statSync(existing).size > 0) {
+      const st = await fs.promises.stat(existing).catch(() => null);
+      if (st && st.size > 0) {
         return { filePath: existing, resolvedUrl: candidateUrls[0] || '', downloadedOrVerified: false };
       }
     }
@@ -6962,21 +6964,25 @@ export class RetroGameTalkClient {
       throw new Error(`Unsafe metadata directory rejected: ${releaseDir}`);
     }
 
-    fs.mkdirSync(resolvedReleaseDir, { recursive: true });
+    await fs.promises.mkdir(resolvedReleaseDir, { recursive: true });
 
     // Automatically upgrade legacy thumbnail assets on disk if sidecar predates SCREENSHOT_FULLRES_VERSION
     let existingSidecarVersion = metadata.screenshotsFullResVersion ?? 0;
     const metaPath = path.join(resolvedReleaseDir, 'metadata.json');
-    if (existingSidecarVersion < SCREENSHOT_FULLRES_VERSION && fs.existsSync(metaPath)) {
+    if (existingSidecarVersion < SCREENSHOT_FULLRES_VERSION) {
       try {
-        const parsedSidecar = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as {
+        const rawSidecar = await fs.promises.readFile(metaPath, 'utf8');
+        const parsedSidecar = JSON.parse(rawSidecar) as {
           screenshotsFullResVersion?: number;
         };
         if (typeof parsedSidecar.screenshotsFullResVersion === 'number') {
           existingSidecarVersion = parsedSidecar.screenshotsFullResVersion;
         }
       } catch (sidecarErr) {
-        log?.('debug', `[Asset] Ignoring malformed sidecar "${metaPath}"`, formatErrorDetails(sidecarErr));
+        const code = (sidecarErr as NodeJS.ErrnoException | null)?.code;
+        if (code !== 'ENOENT') {
+          log?.('debug', `[Asset] Ignoring malformed sidecar "${metaPath}"`, formatErrorDetails(sidecarErr));
+        }
       }
     }
     const shouldForceRefresh =
