@@ -453,3 +453,45 @@ export function formatLiveIndexerReloadSummary(params: {
   return parts.join(' · ');
 }
 
+export interface ActiveRunDiscoveryContext {
+  activeRun: { triggerType?: string; mode?: string } | null | undefined;
+  activeRunDiscoveryInProgress: boolean;
+}
+
+/**
+ * Determines whether the background Catalog Indexer should yield to an active run.
+ *
+ * Pure file-transfer runs (`download` queues and `retry` queues) and the file-download
+ * phase of Full/Incremental Sync stream bytes primarily from download mirrors while
+ * touching the WordPress API only briefly per file, so lightweight paginated WP REST
+ * catalog indexing can run concurrently at full paced speed.
+ *
+ * The indexer only yields while a Full or Incremental Sync is actively executing its
+ * own catalog discovery / WP REST enumeration pass so the two never double-scan the
+ * same consoles or race on `systemIndexState` cursors.
+ */
+export function shouldCatalogIndexerYieldToActiveRun(
+  ctx: ActiveRunDiscoveryContext,
+): boolean {
+  if (!ctx.activeRun) return false;
+  if (ctx.activeRun.triggerType === 'download' || ctx.activeRun.triggerType === 'retry') {
+    return false;
+  }
+  return Boolean(ctx.activeRunDiscoveryInProgress);
+}
+
+/**
+ * Determines whether adding consoles in Sync Rules should kick off the background
+ * Catalog Indexer immediately instead of waiting for an active run to handle it.
+ *
+ * Only when a Full/Incremental Sync is actively inside its own catalog discovery pass
+ * does the sync run absorb newly added consoles immediately; in every other state
+ * (idle, Download Queue, Retry Queue, or during long file downloads in Full/Incremental
+ * Sync), the background indexer starts right away so newly selected consoles appear in
+ * Catalog without requiring the user to pause or wait for downloads to finish.
+ */
+export function shouldStartAutoCatalogIndexOnConsoleChange(
+  ctx: ActiveRunDiscoveryContext,
+): boolean {
+  return !shouldCatalogIndexerYieldToActiveRun(ctx);
+}

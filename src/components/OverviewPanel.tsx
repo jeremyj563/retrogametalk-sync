@@ -2663,13 +2663,19 @@ export function OverviewPanel({
                           setIndexerBusy(false);
                         }
                       }}
-                      title="Pause background catalog indexing (already indexed games stay saved)"
+                      title={
+                        status.indexer.waitingForSync
+                          ? 'Briefly waiting for the active sync discovery scan to finish — will resume automatically alongside downloads (click to pause)'
+                          : `Background catalog indexing${status.indexer.currentSystem ? ` (${status.indexer.currentSystem}${status.indexer.totalPages > 0 ? ` · Page ${status.indexer.currentPage}/${status.indexer.totalPages}` : ''})` : ''} — click to pause (already indexed games stay saved)`
+                      }
                       className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono border border-crt-amber/60 text-crt-amber hover:bg-crt-amber/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
                     >
                       <Pause className="h-3.5 w-3.5 shrink-0" />
                       <span>
-                        Indexing {status.indexer.systemsCompleted + (status.indexer.currentSystem ? 1 : 0)}/
-                        {Math.max(1, status.indexer.systemsTotal)} · Pause
+                        {status.indexer.waitingForSync
+                          ? 'Waiting for sync scan'
+                          : `Indexing ${status.indexer.systemsCompleted + (status.indexer.currentSystem ? 1 : 0)}/${Math.max(1, status.indexer.systemsTotal)}`}{' '}
+                        · Pause
                       </span>
                     </button>
                   ) : (

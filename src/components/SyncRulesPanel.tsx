@@ -1261,17 +1261,23 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
                     <span className="font-semibold text-crt-text">Catalog Metadata Indexer</span>
                     <span aria-hidden="true" className="text-crt-muted">·</span>
                     {indexer.active ? (
-                      <span className="text-crt-phosphor">
-                        {isDeltaRun ? 'Checking updates' : 'Indexing'}{' '}
+                      <span className={indexer.waitingForSync ? 'text-crt-amber' : 'text-crt-phosphor'}>
+                        {indexer.waitingForSync
+                          ? 'Waiting for sync scan'
+                          : isDeltaRun
+                            ? 'Checking updates'
+                            : 'Indexing'}{' '}
                         {indexer.systemsCompleted + (indexer.currentSystem ? 1 : 0)}/
                         {Math.max(1, indexer.systemsTotal)}
                         {indexer.currentSystem ? ` · ${indexer.currentSystem}` : ''}
-                        {indexer.totalPages > (isDeltaRun ? 1 : 0)
+                        {!indexer.waitingForSync && indexer.totalPages > (isDeltaRun ? 1 : 0)
                           ? ` · Page ${indexer.currentPage}/${indexer.totalPages}`
                           : ''}
-                        {isDeltaRun
-                          ? ` · ${indexer.indexedCount} updated`
-                          : ` · ${indexer.indexedCount} cataloged`}
+                        {indexer.waitingForSync
+                          ? ' · resumes automatically after sync scan'
+                          : isDeltaRun
+                            ? ` · ${indexer.indexedCount} updated`
+                            : ` · ${indexer.indexedCount} cataloged`}
                       </span>
                     ) : readinessIssues.length > 0 ? (
                       <span

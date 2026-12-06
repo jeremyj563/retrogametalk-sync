@@ -100,6 +100,8 @@ import {
   type PlannedCatalogIndexTarget,
   planCatalogIndexTargets,
   reconcileActiveCatalogIndexQueue,
+  shouldCatalogIndexerYieldToActiveRun,
+  shouldStartAutoCatalogIndexOnConsoleChange,
 } from '../shared/catalogIndexerPlan.ts';
 import {
   AUTO_RATINGS_POLL_INTERVAL_MS,
@@ -619,6 +621,7 @@ export class ScraperOrchestrator extends EventEmitter {
     totalPages: 0,
     indexedCount: 0,
     remainingUnindexedSystems: 0,
+    waitingForSync: false,
     lastError: null,
   };
   private indexerAbortController: AbortController | null = null;
@@ -649,7 +652,9 @@ export class ScraperOrchestrator extends EventEmitter {
   private ratingsSyncAbortController: AbortController | null = null;
   private ratingsAutoPausedByUser = false;
   private ratingsAutoRefreshTimer: NodeJS.Timeout | null = null;
-  private runFinishedWaiters: (() => void)[] = [];
+  private activeRunDiscoveryDepth = 0;
+  private discoveryFinishedWaiters = new Set<() => void>();
+  private runFinishedWaiters = new Set<() => void>();
   private priorityDownloadQueueIds: number[] = [];
   private priorityDownloadQueueSet = new Set<number>();
   private pendingDownloadQueueIds: number[] = [];
@@ -1397,13 +1402,16 @@ export class ScraperOrchestrator extends EventEmitter {
     // When consoles change during an active Catalog Indexer run, reconcile its live queue
     // immediately (aborting unchecked active consoles, dropping unchecked queued consoles,
     // and splicing newly added consoles directly into the run). Otherwise kick off background
-    // auto-indexing for newly added unindexed consoles outside an active Full/Incremental Sync.
-    const activeRunHandlesLiveIndex =
-      this.activeRun !== null && isSyncRunEligibleForLiveRuleReload(this.activeRun);
+    // auto-indexing immediately whenever no active Full/Incremental Sync discovery pass is
+    // already scanning consoles (including during active Download/Retry queues and file-download phases).
+    const shouldAutoStartIndexer = shouldStartAutoCatalogIndexOnConsoleChange({
+      activeRun: this.activeRun,
+      activeRunDiscoveryInProgress: this.activeRunDiscoveryDepth > 0,
+    });
     if (ruleDiff.changed && ruleDiff.consolesChanged && !this.shuttingDown) {
       if (this.indexerState.active && this.activeIndexerRun) {
         liveIndexerReload = this.reconcileLiveIndexerTargets(nextCfg);
-      } else if (!activeRunHandlesLiveIndex) {
+      } else if (shouldAutoStartIndexer) {
         void this.startCatalogIndex('filtered', { auto: true })
           .then((res) => {
             if (!res.started && !this.shuttingDown) {
@@ -3306,24 +3314,88 @@ export class ScraperOrchestrator extends EventEmitter {
     ).unindexed.length;
   }
 
-  private notifyActiveRunFinished(): void {
-    const waiters = this.runFinishedWaiters.splice(0, this.runFinishedWaiters.length);
+  private notifyActiveRunDiscoveryFinished(): void {
+    const waiters = Array.from(this.discoveryFinishedWaiters);
+    this.discoveryFinishedWaiters.clear();
     for (const resolve of waiters) {
       resolve();
     }
   }
 
+  private async withActiveRunDiscovery<T>(fn: () => Promise<T>): Promise<T> {
+    this.activeRunDiscoveryDepth += 1;
+    try {
+      return await fn();
+    } finally {
+      this.activeRunDiscoveryDepth = Math.max(0, this.activeRunDiscoveryDepth - 1);
+      if (this.activeRunDiscoveryDepth === 0) {
+        this.notifyActiveRunDiscoveryFinished();
+      }
+    }
+  }
+
+  private notifyActiveRunFinished(): void {
+    this.activeRunDiscoveryDepth = 0;
+    this.notifyActiveRunDiscoveryFinished();
+    const waiters = Array.from(this.runFinishedWaiters);
+    this.runFinishedWaiters.clear();
+    for (const resolve of waiters) {
+      resolve();
+    }
+  }
+
+  private async waitForWaiterSet(
+    waiters: Set<() => void>,
+    signal: AbortSignal,
+    timeoutMs: number,
+  ): Promise<void> {
+    await new Promise<void>((resolve) => {
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        waiters.delete(done);
+        signal.removeEventListener('abort', done);
+        resolve();
+      };
+      const timer = setTimeout(done, timeoutMs);
+      waiters.add(done);
+      signal.addEventListener('abort', done, { once: true });
+    });
+  }
+
   private async waitIfActiveRunBusy(signal: AbortSignal): Promise<void> {
     while (this.activeRun !== null && !signal.aborted && !this.shuttingDown) {
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          resolve();
-        }, 1200);
-        this.runFinishedWaiters.push(() => {
-          clearTimeout(timer);
-          resolve();
-        });
+      await this.waitForWaiterSet(this.runFinishedWaiters, signal, 1200);
+    }
+  }
+
+  private async waitIfSyncDiscoveryBusy(signal: AbortSignal): Promise<void> {
+    const shouldYield = () =>
+      shouldCatalogIndexerYieldToActiveRun({
+        activeRun: this.activeRun,
+        activeRunDiscoveryInProgress: this.activeRunDiscoveryDepth > 0,
       });
+
+    if (!shouldYield() || signal.aborted || this.shuttingDown) {
+      return;
+    }
+
+    if (this.indexerState.active && !this.indexerState.waitingForSync) {
+      this.indexerState = { ...this.indexerState, waitingForSync: true };
+      this.emitStatus();
+    }
+
+    try {
+      while (shouldYield() && !signal.aborted && !this.shuttingDown) {
+        await this.waitForWaiterSet(this.discoveryFinishedWaiters, signal, 1000);
+      }
+    } finally {
+      if (this.indexerState.waitingForSync) {
+        this.indexerState = { ...this.indexerState, waitingForSync: false };
+        this.emitStatus();
+      }
     }
   }
 
@@ -3574,6 +3646,7 @@ export class ScraperOrchestrator extends EventEmitter {
       totalPages: 0,
       indexedCount: 0,
       remainingUnindexedSystems: this.computeRemainingUnindexedSystemsCount(cfg),
+      waitingForSync: false,
       lastError: null,
     };
     this.emitStatus();
@@ -3616,7 +3689,7 @@ export class ScraperOrchestrator extends EventEmitter {
 
         while (activeRun.queue.length > 0) {
           if (signal.aborted || this.shuttingDown) break;
-          await this.waitIfActiveRunBusy(signal);
+          await this.waitIfSyncDiscoveryBusy(signal);
           if (signal.aborted || this.shuttingDown) break;
 
           const planned = activeRun.queue.shift();
@@ -3704,7 +3777,7 @@ export class ScraperOrchestrator extends EventEmitter {
                 this.indexerState.totalPages = totalPages;
                 this.emitCatalogUpdated('indexer_page');
                 this.emitStatus();
-                await this.waitIfActiveRunBusy(systemSignal);
+                await this.waitIfSyncDiscoveryBusy(systemSignal);
               },
             });
 
@@ -3800,6 +3873,7 @@ export class ScraperOrchestrator extends EventEmitter {
             active: false,
             mode: null,
             currentSystem: null,
+            waitingForSync: false,
             remainingUnindexedSystems: this.computeRemainingUnindexedSystemsCount(getInternalConfig()),
           };
           if (this.indexerAbortController === runAbortController) {
@@ -3829,6 +3903,7 @@ export class ScraperOrchestrator extends EventEmitter {
       active: false,
       mode: null,
       currentSystem: null,
+      waitingForSync: false,
     };
     this.log('info', 'Catalog background indexing paused by user');
     this.emitStatus();
@@ -7116,8 +7191,9 @@ export class ScraperOrchestrator extends EventEmitter {
         seedUrls: string[],
         scopeSystemSlug: string | null,
         preloadedFirstPage?: { url: string; html: string; finalUrl: string },
-      ) => {
-        const queue = [...seedUrls];
+      ) =>
+        this.withActiveRunDiscovery(async () => {
+          const queue = [...seedUrls];
 
         while (queue.length > 0) {
           if (signal.aborted) break;
@@ -7313,7 +7389,7 @@ export class ScraperOrchestrator extends EventEmitter {
 
           persistCounters();
         }
-      };
+      });
 
       // Resolve target console slugs (either user's Console Filter or all discovered RGT consoles)
       const explicitFilters = liveCfg.systemFilter
@@ -7472,6 +7548,7 @@ export class ScraperOrchestrator extends EventEmitter {
 
           // Phase 1: Ensure any unrefreshed target consoles (including newly added ones) are indexed/delta-checked
           if (shouldRefreshIndexes) {
+            await this.withActiveRunDiscovery(async () => {
             let phase1Guard = 0;
             while (!signal.aborted && phase1Guard < 200) {
               phase1Guard += 1;
@@ -7611,6 +7688,7 @@ export class ScraperOrchestrator extends EventEmitter {
                 htmlFallbackSystemsSet.add(systemSlug);
               }
             }
+            });
           }
 
           if (signal.aborted) break;
@@ -8155,40 +8233,48 @@ export class ScraperOrchestrator extends EventEmitter {
             const prevNewFound = newFound;
             const prevSkipped = skippedCount;
 
-            const resolvedRestBase = await this.client.resolveWpRestBaseForSystem(systemSlug, liveCfg, signal, runLogger);
-            if (resolvedRestBase) {
-              const restBaseKey = resolvedRestBase.toLowerCase();
-              if (scannedRestBases.has(restBaseKey)) {
-                runLogger(
-                  'debug',
-                  `[Crawl] Skipping duplicate target "${systemSlug}" (WP REST "${resolvedRestBase}" already scanned in this run)`,
-                );
-                continue;
+            const scanOutcome = await this.withActiveRunDiscovery(async () => {
+              const resolvedRestBase = await this.client.resolveWpRestBaseForSystem(systemSlug, liveCfg, signal, runLogger);
+              if (resolvedRestBase) {
+                const restBaseKey = resolvedRestBase.toLowerCase();
+                if (scannedRestBases.has(restBaseKey)) {
+                  runLogger(
+                    'debug',
+                    `[Crawl] Skipping duplicate target "${systemSlug}" (WP REST "${resolvedRestBase}" already scanned in this run)`,
+                  );
+                  return null;
+                }
+                scannedRestBases.add(restBaseKey);
               }
-              scannedRestBases.add(restBaseKey);
-            }
 
-            this.activeSyncItem = null;
-            this.activeRunProgress = null;
-            this.currentPhase = isDeltaMode
-              ? `${isDryRun ? 'Dry Run (Incremental)' : 'Checking'} ${systemSlug} (${scopeLabel}) since ${effectiveCutoffIso!.slice(0, 16).replace('T', ' ')} UTC`
-              : `${isDryRun ? 'Dry Run (Full)' : 'Full Sync'} (${scopeLabel}): enumerating ${systemSlug}`;
-            this.emitStatus();
+              this.activeSyncItem = null;
+              this.activeRunProgress = null;
+              this.currentPhase = isDeltaMode
+                ? `${isDryRun ? 'Dry Run (Incremental)' : 'Checking'} ${systemSlug} (${scopeLabel}) since ${effectiveCutoffIso!.slice(0, 16).replace('T', ' ')} UTC`
+                : `${isDryRun ? 'Dry Run (Full)' : 'Full Sync'} (${scopeLabel}): enumerating ${systemSlug}`;
+              this.emitStatus();
 
-            const deltaScanStartedAtIso = new Date().toISOString();
-            const wpRes = await this.client.listConsoleReleasesViaWpRest(systemSlug, liveCfg, {
-              modifiedAfterIso: effectiveCutoffIso,
-              signal,
-              log: runLogger,
-              onPageFetched: (wpPage, wpTotalPages) => {
-                pagesCrawled += 1;
-                successfulPages += 1;
-                this.currentPhase = isDeltaMode
-                  ? `${isDryRun ? 'Dry Run (Incremental)' : 'Checking'} ${systemSlug} (${scopeLabel}) · WP page ${wpPage}/${wpTotalPages}`
-                  : `${isDryRun ? 'Dry Run (Full)' : 'Full Sync'} (${scopeLabel}): ${systemSlug} · WP page ${wpPage}/${wpTotalPages}`;
-                persistCounters();
-              },
+              const deltaScanStartedAtIso = new Date().toISOString();
+              const wpRes = await this.client.listConsoleReleasesViaWpRest(systemSlug, liveCfg, {
+                modifiedAfterIso: effectiveCutoffIso,
+                signal,
+                log: runLogger,
+                onPageFetched: (wpPage, wpTotalPages) => {
+                  pagesCrawled += 1;
+                  successfulPages += 1;
+                  this.currentPhase = isDeltaMode
+                    ? `${isDryRun ? 'Dry Run (Incremental)' : 'Checking'} ${systemSlug} (${scopeLabel}) · WP page ${wpPage}/${wpTotalPages}`
+                    : `${isDryRun ? 'Dry Run (Full)' : 'Full Sync'} (${scopeLabel}): ${systemSlug} · WP page ${wpPage}/${wpTotalPages}`;
+                  persistCounters();
+                },
+              });
+              return { wpRes, deltaScanStartedAtIso };
             });
+
+            if (!scanOutcome) {
+              continue;
+            }
+            const { wpRes, deltaScanStartedAtIso } = scanOutcome;
 
             runLogger(
               'debug',

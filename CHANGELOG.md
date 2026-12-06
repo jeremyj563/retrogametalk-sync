@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.56.0] - 2026-12-06
+
+- Enabled **Concurrent Background Catalog Indexing** alongside active file downloads so users never have to pause or wait for a Download Queue, Retry Queue, or Full Sync download pass to index newly added consoles:
+  - **Phase-Aware Indexer Scheduling (`catalogIndexerPlan.ts`, `orchestrator.ts`)**: Replaced the blanket `waitIfActiveRunBusy` block on the background catalog indexer with `waitIfSyncDiscoveryBusy`, scoped strictly to active Full/Incremental Sync WP REST & HTML discovery phases (`activeRunDiscoveryDepth`). Background indexing now paginates at normal rate-limited speed right alongside parallel Download Queues, Retry Queues, and sync file downloads, and adding new systems in **Sync Rules** starts indexing them immediately without waiting for downloads to finish.
+  - **Live Waiting-for-Sync Status (`types.ts`, `OverviewPanel.tsx`, `CatalogPanel.tsx`, `SyncRulesPanel.tsx`)**: Added `waitingForSync` to `CatalogIndexerStatus` so if the indexer briefly yields during an active Sync discovery pass, the UI clearly shows `Waiting for sync scan` (and automatically resumes once downloads begin), plus enriched the Sync pause button tooltip with live console and page progress.
+
 ## [1.55.1] - 2026-12-05
 
 - Fixed multi-file parallel download progress in **Game Details** and **Catalog** when two or more files of the same release download concurrently:

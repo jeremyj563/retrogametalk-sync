@@ -84,6 +84,7 @@ export interface CatalogIndexerStatus {
   totalPages: number;
   indexedCount: number;
   remainingUnindexedSystems: number;
+  waitingForSync?: boolean;
   lastError: string | null;
 }
 

@@ -4813,10 +4813,16 @@ export function CatalogPanel({
                         <div className="flex flex-wrap items-center gap-1.5 font-mono tabular-nums">
                           {indexer.active ? (
                             <>
-                              <span className="text-crt-phosphor font-medium">
-                                {indexer.mode === 'delta'
-                                  ? 'Checking Catalog Updates'
-                                  : 'Indexing Catalog'}{' '}
+                              <span
+                                className={`font-medium ${
+                                  indexer.waitingForSync ? 'text-crt-amber' : 'text-crt-phosphor'
+                                }`}
+                              >
+                                {indexer.waitingForSync
+                                  ? 'Waiting for sync scan'
+                                  : indexer.mode === 'delta'
+                                    ? 'Checking Catalog Updates'
+                                    : 'Indexing Catalog'}{' '}
                                 {indexer.systemsCompleted + (indexer.currentSystem ? 1 : 0)}/
                                 {Math.max(1, indexer.systemsTotal)}
                               </span>
@@ -4826,7 +4832,8 @@ export function CatalogPanel({
                                   <span className="text-crt-text">{indexer.currentSystem}</span>
                                 </>
                               )}
-                              {indexer.totalPages > (indexer.mode === 'delta' ? 1 : 0) && (
+                              {!indexer.waitingForSync &&
+                                indexer.totalPages > (indexer.mode === 'delta' ? 1 : 0) && (
                                 <>
                                   <span aria-hidden="true" className="text-crt-muted">·</span>
                                   <span className="text-crt-muted">
@@ -4836,8 +4843,11 @@ export function CatalogPanel({
                               )}
                               <span aria-hidden="true" className="text-crt-muted">·</span>
                               <span className="text-crt-muted">
-                                {indexer.indexedCount.toLocaleString()}{' '}
-                                {indexer.mode === 'delta' ? 'updated' : 'indexed'}
+                                {indexer.waitingForSync
+                                  ? 'Resumes automatically once sync scan finishes'
+                                  : `${indexer.indexedCount.toLocaleString()} ${
+                                      indexer.mode === 'delta' ? 'updated' : 'indexed'
+                                    }`}
                               </span>
                             </>
                           ) : ratingsSync?.active ? (
