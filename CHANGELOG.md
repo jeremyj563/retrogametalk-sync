@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.54.1] - 2026-12-05
+
+- Fixed opaque Rust `hyper_util` DNS errors on broken upstream RetroGameTalk download links (such as `psx-iso/yume-nikki-ps-demo`, whose upstream `server_id: 71` produces an unresolvable `download.php` host) and added automatic mirror-host recovery:
+  - **Actionable DNS & Network Error Diagnostics (`rgtClient.ts`)**: Routed terminal `fetchWithRedirects` and `fetchRangeSlice` exceptions through `formatNetworkErrorStandalone` so Failed Queue and Activity Logs always name the exact unresolvable host (and redirect origin) instead of raw `hyper_util::client::legacy::Error(...)` internals, explicitly flagging missing-host `download.php` URLs caused by invalid upstream `server_id` values.
+  - **Automatic Signed-Link Mirror Recovery & Alternate Link Fallback (`rgtClient.ts`, `db.ts`, `orchestrator.ts`)**: Preserved alternate download URLs for duplicate filenames, added `listKnownDownloadMirrorHosts` to retrieve verified same-root-domain mirror hosts from prior successful downloads (prioritizing the same console), and updated `downloadFileAtomic` to politely probe known mirrors with byte-identical HMAC query strings on DNS failure without invalidating the WordPress session on HTTP 403/404. Also enabled fresh release-page link refresh on DNS failures when the upstream host has changed.
+
 ## [1.54.0] - 2026-12-05
 
 - Added one-click navigation from the left sidebar's **Catalog Health** error counter (`N err`) straight to the **Failed Queue** drawer on Sync:

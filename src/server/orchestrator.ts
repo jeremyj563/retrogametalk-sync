@@ -32,6 +32,7 @@ import {
   getSystemRatingsSyncState,
   listCatalogReleasesForRuleSync,
   listCatalogSystemsWithItems,
+  listKnownDownloadMirrorHosts,
   listPausedQueuedReleaseIds,
   listPinnedCatalogReleases,
   listReleasesNeedingRetry,
@@ -140,6 +141,7 @@ import {
   RetroGameTalkClient,
   SCREENSHOT_FULLRES_VERSION,
   type WpPostMetadata,
+  isDnsResolutionError,
   resolveMirroredPaths,
 } from './rgtClient.ts';
 import {
@@ -4562,8 +4564,18 @@ export class ScraperOrchestrator extends EventEmitter {
       const deduped = new Map<string, DiscoveredRelease>();
       for (const candidate of [...dynamic, ...linked]) {
         const key = candidate.filename.toLowerCase();
-        if (!deduped.has(key)) {
+        const existing = deduped.get(key);
+        if (!existing) {
           deduped.set(key, candidate);
+        } else if (
+          candidate.downloadUrl &&
+          candidate.downloadUrl !== existing.downloadUrl &&
+          !(existing.alternateDownloadUrls || []).includes(candidate.downloadUrl)
+        ) {
+          existing.alternateDownloadUrls = [
+            ...(existing.alternateDownloadUrls || []),
+            candidate.downloadUrl,
+          ];
         }
       }
       freshDownloads = Array.from(deduped.values());
@@ -6579,8 +6591,18 @@ export class ScraperOrchestrator extends EventEmitter {
           const combinedMap = new Map<string, DiscoveredRelease>();
           for (const d of [...dynamicReleases, ...relExtracted.downloads]) {
             const key = d.filename.toLowerCase();
-            if (!combinedMap.has(key)) {
+            const existing = combinedMap.get(key);
+            if (!existing) {
               combinedMap.set(key, d);
+            } else if (
+              d.downloadUrl &&
+              d.downloadUrl !== existing.downloadUrl &&
+              !(existing.alternateDownloadUrls || []).includes(d.downloadUrl)
+            ) {
+              existing.alternateDownloadUrls = [
+                ...(existing.alternateDownloadUrls || []),
+                d.downloadUrl,
+              ];
             }
           }
           const combined = Array.from(combinedMap.values());
@@ -8277,6 +8299,7 @@ export class ScraperOrchestrator extends EventEmitter {
 
     try {
       let activeRelease: DiscoveredRelease = { ...release, remotePath };
+      const fallbackMirrorHosts = listKnownDownloadMirrorHosts(cfg.baseUrl, release.systemName);
       let res: Awaited<ReturnType<RetroGameTalkClient['downloadFileAtomic']>>;
       try {
         res = await this.client.downloadFileAtomic(
@@ -8288,6 +8311,7 @@ export class ScraperOrchestrator extends EventEmitter {
             this.handleTransferProgress(workerKey, progress);
           },
           downloadLogger,
+          { fallbackMirrorHosts },
         );
       } catch (firstErr) {
         if (firstErr instanceof DiskSpaceGuardrailError) {
@@ -8297,9 +8321,11 @@ export class ScraperOrchestrator extends EventEmitter {
         const pageUrl = (release.pageUrl || '').split('#')[0];
         const isCloudflareErr = /cloudflare/i.test(firstMsg);
         const isRateLimitErr = /\b(?:429|503)\b|rate limit/i.test(firstMsg);
+        const isDnsErr = isDnsResolutionError(firstErr);
         const isAuthOrExpiredErr =
           !isCloudflareErr &&
           !isRateLimitErr &&
+          !isDnsErr &&
           /401|403|unauthorized|forbidden|authentication|login|nonce may have expired|expected archive binary/i.test(
             firstMsg,
           );
@@ -8307,11 +8333,13 @@ export class ScraperOrchestrator extends EventEmitter {
           !signal.aborted &&
           !isCloudflareErr &&
           pageUrl.startsWith('http') &&
-          (isAuthOrExpiredErr || /timed ?out|timedout|body|decode|econnreset|socket/i.test(firstMsg));
+          (isAuthOrExpiredErr ||
+            isDnsErr ||
+            /timed ?out|timedout|body|decode|econnreset|socket/i.test(firstMsg));
         runLogger(
           'debug',
           `[Download] First attempt failed for "${release.filename}"`,
-          `canRefreshLink=${canRefreshLink}, isAuthOrExpired=${isAuthOrExpiredErr}, error=${formatErrorDetails(firstErr)}`,
+          `canRefreshLink=${canRefreshLink}, isAuthOrExpired=${isAuthOrExpiredErr}, isDns=${isDnsErr}, error=${formatErrorDetails(firstErr)}`,
         );
         if (!canRefreshLink) {
           throw firstErr;
@@ -8343,16 +8371,50 @@ export class ScraperOrchestrator extends EventEmitter {
         );
         const linked = this.client.extractLinksFromHtml(pageData.html, pageData.finalUrl, cfg).downloads;
         const freshCandidates = [...dynamic, ...linked];
+        const sameFileCandidates = freshCandidates.filter(
+          (f) =>
+            f.filename.toLowerCase() === release.filename.toLowerCase() ||
+            f.remoteUrl === release.remoteUrl,
+        );
+        const getHostLower = (u: string): string => {
+          try {
+            return new URL(u).hostname.toLowerCase();
+          } catch {
+            return '';
+          }
+        };
+        const failedHostLower = getHostLower(activeRelease.downloadUrl);
         const matchedFresh =
-          freshCandidates.find((f) => f.filename.toLowerCase() === release.filename.toLowerCase()) ||
-          freshCandidates.find((f) => f.remoteUrl === release.remoteUrl) ||
+          sameFileCandidates.find((f) =>
+            isDnsErr
+              ? getHostLower(f.downloadUrl) !== failedHostLower
+              : f.downloadUrl !== activeRelease.downloadUrl,
+          ) ||
+          sameFileCandidates[0] ||
           (freshCandidates.length === 1 ? freshCandidates[0] : undefined);
 
-        if (!matchedFresh || (!didReauthenticate && matchedFresh.downloadUrl === activeRelease.downloadUrl)) {
+        const freshAlternates = sameFileCandidates
+          .map((f) => f.downloadUrl)
+          .filter((u) => {
+            if (!u || u === matchedFresh?.downloadUrl || u === activeRelease.downloadUrl) return false;
+            if (isDnsErr && getHostLower(u) === failedHostLower) return false;
+            return true;
+          });
+
+        const hasMeaningfulUpdate = Boolean(
+          matchedFresh &&
+            (didReauthenticate ||
+              freshAlternates.length > 0 ||
+              (isDnsErr
+                ? getHostLower(matchedFresh.downloadUrl) !== failedHostLower
+                : matchedFresh.downloadUrl !== activeRelease.downloadUrl)),
+        );
+
+        if (!matchedFresh || !hasMeaningfulUpdate) {
           runLogger(
             'debug',
             `[Download] Link refresh found no updated URL for "${release.filename}"`,
-            `candidates=${freshCandidates.length}, matched=${Boolean(matchedFresh)}, didReauth=${didReauthenticate}`,
+            `candidates=${freshCandidates.length}, matched=${Boolean(matchedFresh)}, isDns=${isDnsErr}, failedHost=${failedHostLower}, didReauth=${didReauthenticate}`,
           );
           throw firstErr;
         }
@@ -8362,7 +8424,11 @@ export class ScraperOrchestrator extends EventEmitter {
           `Refreshing download key and retrying ${release.filename}`,
           firstMsg,
         );
-        activeRelease = { ...matchedFresh, remotePath };
+        activeRelease = {
+          ...matchedFresh,
+          alternateDownloadUrls: freshAlternates.length > 0 ? freshAlternates : matchedFresh.alternateDownloadUrls,
+          remotePath,
+        };
         res = await this.client.downloadFileAtomic(
           activeRelease,
           cfg,
@@ -8372,10 +8438,12 @@ export class ScraperOrchestrator extends EventEmitter {
             this.handleTransferProgress(workerKey, progress);
           },
           downloadLogger,
+          { fallbackMirrorHosts },
         );
       }
 
       unregisterWorker();
+      const persistedDownloadUrl = res.resolvedDownloadUrl || activeRelease.downloadUrl;
 
       if (res.outcome === 'skipped') {
         let existingMtimeIso: string | null = null;
@@ -8388,7 +8456,7 @@ export class ScraperOrchestrator extends EventEmitter {
           releaseId,
           targetFileId: initial.file.id,
           remoteUrl: activeRelease.remoteUrl,
-          downloadUrl: activeRelease.downloadUrl,
+          downloadUrl: persistedDownloadUrl,
           remotePath: res.remotePath,
           localPath: res.localPath,
           filename: res.filename,
@@ -8410,7 +8478,7 @@ export class ScraperOrchestrator extends EventEmitter {
         releaseId,
         targetFileId: initial.file.id,
         remoteUrl: activeRelease.remoteUrl,
-        downloadUrl: activeRelease.downloadUrl,
+        downloadUrl: persistedDownloadUrl,
         remotePath: res.remotePath,
         localPath: res.localPath,
         filename: res.filename,

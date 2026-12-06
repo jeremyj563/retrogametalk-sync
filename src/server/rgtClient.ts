@@ -55,19 +55,137 @@ import type {
 
 export { classifyFileRole, decodeHtmlEntities, deriveReleaseTags, hasHtmlEntities } from './releaseTags.ts';
 
+export function isDnsResolutionError(err: unknown): boolean {
+  const anyErr = err as {
+    name?: string;
+    message?: string;
+    code?: string;
+    cause?: { code?: string; message?: string; cause?: { code?: string; message?: string } };
+  } | null;
+  const codes = [
+    String(anyErr?.code || ''),
+    String(anyErr?.cause?.code || ''),
+    String(anyErr?.cause?.cause?.code || ''),
+  ];
+  if (codes.some((c) => c === 'ENOTFOUND' || c === 'EAI_AGAIN')) {
+    return true;
+  }
+  const msg = [
+    String(anyErr?.message || ''),
+    String(anyErr?.cause?.message || ''),
+    String(anyErr?.cause?.cause?.message || ''),
+    typeof err === 'string' ? err : '',
+  ].join(' ');
+  return /dns error|failed to lookup address|name or service not known|nodename nor servname|name does not resolve|cannot resolve (?:hostname|download host)|mirror hostname is missing/i.test(
+    msg,
+  );
+}
+
+export function isMissingMirrorHostDownloadUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    return parsed.hostname.toLowerCase() === 'download.php';
+  } catch {
+    return false;
+  }
+}
+
+export function formatNetworkErrorStandalone(
+  err: unknown,
+  targetUrl: string,
+  originUrl?: string,
+): string {
+  const anyErr = err as {
+    name?: string;
+    message?: string;
+    code?: string;
+    cause?: { code?: string; message?: string; hostname?: string };
+  } | null;
+  const code = String(anyErr?.cause?.code || anyErr?.code || '');
+  const causeMsg = String(anyErr?.cause?.message || anyErr?.message || err || '');
+  let host = targetUrl;
+  try {
+    host = new URL(targetUrl).host || targetUrl;
+  } catch {
+    // Keep raw targetUrl
+  }
+  let redirectSuffix = '';
+  if (originUrl && originUrl !== targetUrl) {
+    try {
+      const originHost = new URL(originUrl).host;
+      if (originHost && originHost !== host) {
+        redirectSuffix = ` (redirected from ${originHost})`;
+      }
+    } catch {
+      // Ignore malformed originUrl
+    }
+  }
+
+  if (isDnsResolutionError(err)) {
+    if (isMissingMirrorHostDownloadUrl(targetUrl)) {
+      return 'Upstream RetroGameTalk broken download link: mirror hostname is missing (parsed host "download.php" — likely an invalid or misconfigured server_id on RGT).';
+    }
+    return `Cannot resolve hostname "${anyErr?.cause?.hostname || host}" (DNS lookup failed)${redirectSuffix} — verify DNS/network access or check whether this mirror host is offline or misconfigured upstream.`;
+  }
+  if (code === 'ECONNREFUSED' || /connectionrefused|connection refused/i.test(causeMsg)) {
+    return `Connection refused by "${host}"${redirectSuffix} — the target server appears to be down or unreachable on that port.`;
+  }
+  if (
+    anyErr?.name === 'TimeoutError' ||
+    anyErr?.name === 'ConnectTimeout' ||
+    anyErr?.name === 'ReadTimeout' ||
+    code === 'ETIMEDOUT' ||
+    code === 'UND_ERR_CONNECT_TIMEOUT' ||
+    /timed? out/i.test(causeMsg)
+  ) {
+    return `Connection to "${host}"${redirectSuffix} timed out — server may be down, firewalled, or unreachable.`;
+  }
+  if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET' || /connectionreset|connection reset|broken pipe/i.test(causeMsg)) {
+    return `Connection reset by "${host}"${redirectSuffix} before a response was received.`;
+  }
+  if (
+    code.startsWith('CERT_') ||
+    code.startsWith('ERR_TLS_') ||
+    code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
+    /certificate|tls|ssl|handshake/i.test(causeMsg)
+  ) {
+    return `TLS/SSL certificate error connecting to "${host}"${redirectSuffix}: ${causeMsg}`;
+  }
+  return causeMsg || `Network error connecting to "${host}"${redirectSuffix}`;
+}
+
+function wrapNetworkError(err: unknown, targetUrl: string, originUrl?: string): Error {
+  const formatted = formatNetworkErrorStandalone(err, targetUrl, originUrl);
+  const anyErr = err as { name?: string; code?: string; cause?: { code?: string } } | null;
+  const wrapped = new Error(formatted, { cause: err }) as Error & { code?: string };
+  const inheritedCode = anyErr?.code || anyErr?.cause?.code;
+  if (inheritedCode) {
+    wrapped.code = inheritedCode;
+  } else if (isDnsResolutionError(err)) {
+    wrapped.code = 'ENOTFOUND';
+  }
+  if (
+    anyErr?.name === 'TimeoutError' ||
+    anyErr?.name === 'ConnectTimeout' ||
+    anyErr?.name === 'ReadTimeout'
+  ) {
+    wrapped.name = anyErr.name;
+  }
+  return wrapped;
+}
+
 function isNonRetryableNetworkErrorStandalone(err: unknown): boolean {
   const anyErr = err as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string } } | null;
   const code = String(anyErr?.cause?.code || anyErr?.code || '');
   const msg = String(anyErr?.cause?.message || anyErr?.message || err || '');
   return (
-    code === 'ENOTFOUND' ||
+    isDnsResolutionError(err) ||
     code === 'ECONNREFUSED' ||
     code === 'ERR_INVALID_URL' ||
     code === 'ERR_TLS_CERT_ALTNAME_INVALID' ||
     code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
     code.startsWith('CERT_') ||
     anyErr?.name === 'InvalidURL' ||
-    /dns error|failed to lookup address|name or service not known|nodename nor servname/i.test(msg) ||
     /connectionrefused|connection refused/i.test(msg) ||
     /certificate|unknownissuer|invalidpeer|cert_/i.test(msg)
   );
@@ -164,6 +282,61 @@ export function buildHtmlEntityDecodedDownloadUrl(rawUrl: string): string | null
   return `${prefix}${rewritten.join('&')}${suffix}`;
 }
 
+const VALID_HOSTNAME_RE = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+
+export function isEligibleMirrorFallbackHost(candidateHost: string, baseUrl: string): boolean {
+  const cleanHost = (candidateHost || '').trim().toLowerCase();
+  if (!cleanHost || cleanHost === 'download.php' || !VALID_HOSTNAME_RE.test(cleanHost)) {
+    return false;
+  }
+  try {
+    const baseHost = new URL(baseUrl).hostname.toLowerCase();
+    if (!baseHost || cleanHost === baseHost || cleanHost === `www.${baseHost}`) {
+      return false;
+    }
+    return isSameRootDomain(cleanHost, baseHost);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Rewrites a broken RetroGameTalk `download.php` URL (either a missing-host URL parsed as
+ * `https://download.php/?file=...` from an invalid upstream `server_id`, or an unresolvable
+ * mirror subdomain like `https://dead.retrogametalk.com/download.php?file=...`) onto a known
+ * working mirror host while preserving the raw query string byte-for-byte for HMAC integrity.
+ */
+export function buildMirrorHostFallbackUrl(rawUrl: string, mirrorHost: string): string | null {
+  const cleanMirrorHost = (mirrorHost || '').trim().toLowerCase();
+  if (!cleanMirrorHost || cleanMirrorHost === 'download.php' || !VALID_HOSTNAME_RE.test(cleanMirrorHost)) {
+    return null;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+  if (!parsed.searchParams.has('file')) return null;
+
+  const currentHost = parsed.hostname.toLowerCase();
+  const isMissingHostDownloadPhp = currentHost === 'download.php';
+  const isDownloadPhpPath = parsed.pathname.toLowerCase().endsWith('/download.php');
+  if (!isMissingHostDownloadPhp && !isDownloadPhpPath) {
+    return null;
+  }
+  if (currentHost === cleanMirrorHost) {
+    return null;
+  }
+
+  const queryStart = rawUrl.indexOf('?');
+  if (queryStart === -1) return null;
+  const rawSuffix = rawUrl.slice(queryStart);
+  const targetPath = isMissingHostDownloadPhp && parsed.pathname === '/' ? '/download.php' : parsed.pathname;
+  return `${parsed.protocol}//${cleanMirrorHost}${targetPath}${rawSuffix}`;
+}
+
 const DEFAULT_BROWSER_USER_AGENTS = new Set([
   '',
   'Mozilla/5.0 (compatible; RetroGameTalkSync/1.0)',
@@ -226,6 +399,7 @@ export interface DiscoveredRelease {
   remoteUrl: string;
   pageUrl: string;
   downloadUrl: string;
+  alternateDownloadUrls?: string[];
   remotePath: string;
   filename: string;
   displayLabel?: string;
@@ -917,6 +1091,7 @@ export class RetroGameTalkClient {
   private hostStreamQueues = new Map<string, Promise<void>>();
   private hostStreamHolders = new Map<string, { token: symbol; filename: string; acquiredAt: number }>();
   private hostStreamWaiterCounts = new Map<string, number>();
+  private observedMirrorHosts = new Set<string>();
   private authStatus: AuthSessionStatus = {
     configured: false,
     authenticated: false,
@@ -1238,49 +1413,22 @@ export class RetroGameTalkClient {
     return isNonRetryableNetworkErrorStandalone(err);
   }
 
-  private formatNetworkError(err: unknown, targetUrl: string): string {
-    const anyErr = err as { name?: string; message?: string; code?: string; cause?: { code?: string; message?: string; hostname?: string } } | null;
-    const code = String(anyErr?.cause?.code || anyErr?.code || '');
-    const causeMsg = String(anyErr?.cause?.message || anyErr?.message || err || '');
-    let host = targetUrl;
+  private recordObservedMirrorHost(urlStr: string, baseUrl: string): void {
     try {
-      host = new URL(targetUrl).host || targetUrl;
+      const parsed = new URL(urlStr);
+      if (
+        parsed.pathname.toLowerCase().endsWith('/download.php') &&
+        isEligibleMirrorFallbackHost(parsed.hostname, baseUrl)
+      ) {
+        this.observedMirrorHosts.add(parsed.hostname.toLowerCase());
+      }
     } catch {
-      // Keep raw targetUrl
+      // Ignore malformed URLs
     }
+  }
 
-    if (
-      code === 'ENOTFOUND' ||
-      code === 'EAI_AGAIN' ||
-      /dns error|failed to lookup address|name or service not known|nodename nor servname/i.test(causeMsg)
-    ) {
-      return `Cannot resolve hostname "${anyErr?.cause?.hostname || host}" — verify the URL spelling and DNS/network access.`;
-    }
-    if (code === 'ECONNREFUSED' || /connectionrefused|connection refused/i.test(causeMsg)) {
-      return `Connection refused by "${host}" — the target server appears to be down or unreachable on that port.`;
-    }
-    if (
-      anyErr?.name === 'TimeoutError' ||
-      anyErr?.name === 'ConnectTimeout' ||
-      anyErr?.name === 'ReadTimeout' ||
-      code === 'ETIMEDOUT' ||
-      code === 'UND_ERR_CONNECT_TIMEOUT' ||
-      /timed? out/i.test(causeMsg)
-    ) {
-      return `Connection to "${host}" timed out — server may be down, firewalled, or unreachable.`;
-    }
-    if (code === 'ECONNRESET' || code === 'UND_ERR_SOCKET' || /connectionreset|connection reset|broken pipe/i.test(causeMsg)) {
-      return `Connection reset by "${host}" before a response was received.`;
-    }
-    if (
-      code.startsWith('CERT_') ||
-      code.startsWith('ERR_TLS_') ||
-      code === 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' ||
-      /certificate|tls|ssl|handshake/i.test(causeMsg)
-    ) {
-      return `TLS/SSL certificate error connecting to "${host}": ${causeMsg}`;
-    }
-    return causeMsg || `Network error connecting to "${host}"`;
+  private formatNetworkError(err: unknown, targetUrl: string, originUrl?: string): string {
+    return formatNetworkErrorStandalone(err, targetUrl, originUrl);
   }
 
   private isRetryableStreamError(err: unknown): boolean {
@@ -1624,13 +1772,17 @@ export class RetroGameTalkClient {
           `nonRetryable=${nonRetryable}, attempt=${attempt}/${retryCfg.maxRetries}, ${errDetails}`,
         );
         if (nonRetryable) {
-          throw err;
+          throw wrapNetworkError(err, currentUrl, currentUrl !== url ? url : undefined);
         }
         attempt += 1;
         if (attempt > retryCfg.maxRetries) {
-          throw err;
+          throw wrapNetworkError(err, currentUrl, currentUrl !== url ? url : undefined);
         }
-        log?.('warn', `Network retry (${attempt}/${retryCfg.maxRetries}) for ${currentUrl}`, this.formatNetworkError(err, currentUrl));
+        log?.(
+          'warn',
+          `Network retry (${attempt}/${retryCfg.maxRetries}) for ${currentUrl}`,
+          this.formatNetworkError(err, currentUrl, currentUrl !== url ? url : undefined),
+        );
         continue;
       }
 
@@ -3344,6 +3496,7 @@ export class RetroGameTalkClient {
         const platformParam = dlUrl.searchParams.get('platform');
         const canonicalRemoteUrl = `${pageUrl.split('#')[0]}#${encodeURIComponent(filename)}`;
 
+        this.recordObservedMirrorHost(dlUrl.toString(), config.baseUrl);
         results.push({
           remoteUrl: canonicalRemoteUrl,
           pageUrl,
@@ -3619,10 +3772,11 @@ export class RetroGameTalkClient {
       );
     } catch (err) {
       const latency = performance.now() - started;
-      if (!signal.aborted) {
-        this.rateLimiter.recordError(latency);
+      if (signal.aborted) {
+        throw err;
       }
-      throw err;
+      this.rateLimiter.recordError(latency);
+      throw wrapNetworkError(err, targetUrl);
     }
 
     const latency = performance.now() - started;
@@ -3728,12 +3882,14 @@ export class RetroGameTalkClient {
     signal: AbortSignal,
     onProgress: (p: DownloadProgress) => void,
     log?: LoggerFn,
+    options?: { fallbackMirrorHosts?: string[] },
   ): Promise<{
     outcome: 'downloaded' | 'skipped';
     localPath: string;
     remotePath: string;
     filename: string;
     bytes: number;
+    resolvedDownloadUrl?: string;
   }> {
     // 1. Pre-request filename deduplication check at mirrored local path
     const expectedLocalPath = path.resolve(config.downloadDir, release.remotePath);
@@ -3762,7 +3918,12 @@ export class RetroGameTalkClient {
     let configuredChunkConcurrency = Math.max(1, Math.min(4, Math.round(liveDownloadCfg.downloadChunkConcurrency ?? 1)));
     let chunkThresholdBytes = Math.max(4, Math.min(128, Math.round(liveDownloadCfg.downloadChunkMinSizeMb ?? 32))) * 1024 * 1024;
     let activeDownloadUrl = release.downloadUrl;
+    const triedAlternateUrls = new Set<string>([release.downloadUrl]);
+    const remainingAlternateUrls = (release.alternateDownloadUrls || []).filter(
+      (u) => Boolean(u && u !== release.downloadUrl),
+    );
     let triedEntityDecodedFallback = false;
+    let triedMirrorHostFallback = false;
     let effectiveChunks = this.getEffectiveHostChunkConcurrency(activeDownloadUrl, configuredChunkConcurrency);
     let disableResumeForFreshRestart = false;
     let mirrorBurstTriggeredInTransfer = false;
@@ -3869,21 +4030,226 @@ export class RetroGameTalkClient {
           }
         }
 
-        const { response, finalUrl } = await this.fetchWithRedirects(
-          activeDownloadUrl,
-          config,
-          {
-            method: 'GET',
-            headers: requestHeaders,
-          },
-          signal,
-          log,
-          8,
-          headerTimeoutMs,
-          effectiveChunks <= 1,
-          true,
-          emitPreTransferStatus,
-        );
+        let response!: ImpitResponse;
+        let finalUrl = activeDownloadUrl;
+        try {
+          const fetched = await this.fetchWithRedirects(
+            activeDownloadUrl,
+            config,
+            {
+              method: 'GET',
+              headers: requestHeaders,
+            },
+            signal,
+            log,
+            8,
+            headerTimeoutMs,
+            effectiveChunks <= 1,
+            true,
+            emitPreTransferStatus,
+          );
+          response = fetched.response;
+          finalUrl = fetched.finalUrl;
+        } catch (connectErr) {
+          if (signal.aborted || !isDnsResolutionError(connectErr)) {
+            throw connectErr;
+          }
+
+          // 1. If the release page exposed an alternate download link for the same filename, try it first
+          const nextAlt = remainingAlternateUrls.find((u) => !triedAlternateUrls.has(u));
+          if (nextAlt) {
+            triedAlternateUrls.add(nextAlt);
+            const failedHost = safeHostname(activeDownloadUrl);
+            activeDownloadUrl = nextAlt;
+            streamAttempt -= 1;
+            log?.(
+              'warn',
+              `DNS resolution failed for "${failedHost}" on ${release.filename}; trying alternate release link (${safeHostname(nextAlt)})`,
+              nextAlt,
+            );
+            continue;
+          }
+
+          // 2. If a signed download.php URL has a missing/unresolvable mirror host (e.g. RGT invalid server_id
+          // producing https:///download.php?... -> host "download.php", or a retired subdomain), politely probe
+          // known working same-root-domain mirror hosts without invalidating the WordPress session on 403/404.
+          const failedHost = safeHostname(activeDownloadUrl).toLowerCase();
+          const missingHostBrokenLink = isMissingMirrorHostDownloadUrl(activeDownloadUrl);
+          const isSameRootBrokenDownloadPhp = (() => {
+            if (missingHostBrokenLink) return true;
+            try {
+              const parsedBad = new URL(activeDownloadUrl);
+              const baseHost = new URL(config.baseUrl).hostname.toLowerCase();
+              return (
+                parsedBad.pathname.toLowerCase().endsWith('/download.php') &&
+                parsedBad.searchParams.has('file') &&
+                isSameRootDomain(parsedBad.hostname.toLowerCase(), baseHost)
+              );
+            } catch {
+              return false;
+            }
+          })();
+
+          if (!triedMirrorHostFallback && isSameRootBrokenDownloadPhp) {
+            triedMirrorHostFallback = true;
+            const candidateHosts: string[] = [];
+            const seenHosts = new Set<string>([failedHost]);
+            for (const host of [...(options?.fallbackMirrorHosts || []), ...this.observedMirrorHosts]) {
+              const clean = (host || '').trim().toLowerCase();
+              if (!clean || seenHosts.has(clean)) continue;
+              if (!isEligibleMirrorFallbackHost(clean, config.baseUrl)) continue;
+              seenHosts.add(clean);
+              candidateHosts.push(clean);
+              if (candidateHosts.length >= 12) break;
+            }
+
+            if (candidateHosts.length > 0) {
+              log?.(
+                'warn',
+                `DNS resolution failed for "${failedHost}" on ${release.filename}; probing ${candidateHosts.length} known mirror host(s) for recovery`,
+                activeDownloadUrl,
+              );
+              let recoveredFetch: { response: ImpitResponse; finalUrl: string; candidateUrl: string; mirrorHost: string } | null = null;
+              let probedCount = 0;
+              let notFoundCount = 0;
+              let authRejectCount = 0;
+              let consecutiveAuthRejects = 0;
+              let otherFailCount = 0;
+
+              for (const mirrorHost of candidateHosts) {
+                if (signal.aborted) {
+                  throw new DOMException('Aborted', 'AbortError');
+                }
+                const candidateUrl = buildMirrorHostFallbackUrl(activeDownloadUrl, mirrorHost);
+                if (!candidateUrl) continue;
+                probedCount += 1;
+                emitPreTransferStatus(
+                  `Probing mirror ${probedCount}/${candidateHosts.length}…`,
+                  `Original host "${failedHost}" did not resolve; checking known mirror ${mirrorHost}`,
+                );
+                try {
+                  const probe = await this.fetchWithRedirects(
+                    candidateUrl,
+                    config,
+                    {
+                      method: 'GET',
+                      headers: requestHeaders,
+                    },
+                    signal,
+                    log,
+                    6,
+                    Math.min(headerTimeoutMs, 25_000),
+                    false,
+                    true,
+                  );
+
+                  if (probe.response.status === 416 && initialRangeHeader) {
+                    await probe.response.body?.cancel().catch(() => undefined);
+                    await removePartialTransferFiles(expectedPartPath);
+                    disableResumeForFreshRestart = true;
+                    activeDownloadUrl = candidateUrl;
+                    streamAttempt -= 1;
+                    log?.(
+                      'info',
+                      `Located ${release.filename} on alternate mirror ${mirrorHost} (restarting from byte 0 after HTTP 416)`,
+                    );
+                    recoveredFetch = {
+                      response: probe.response,
+                      finalUrl: probe.finalUrl,
+                      candidateUrl,
+                      mirrorHost,
+                    };
+                    break;
+                  }
+
+                  if (probe.response.ok) {
+                    const probeCt = (probe.response.headers.get('content-type') || '').toLowerCase();
+                    if (probeCt.includes('text/html') && !probeCt.includes('octet-stream')) {
+                      const snippet = await probe.response.text().catch(() => '');
+                      if (
+                        this.isCloudflareChallenge(probe.response.status, probe.response.headers, snippet) ||
+                        isThrottleErrorPageUrl(probe.finalUrl) ||
+                        isHtmlThrottleBody(snippet)
+                      ) {
+                        log?.('debug', `[Download] Mirror fallback aborted on ${mirrorHost} (Cloudflare/throttle HTML)`);
+                        break;
+                      }
+                      otherFailCount += 1;
+                      continue;
+                    }
+                    recoveredFetch = {
+                      response: probe.response,
+                      finalUrl: probe.finalUrl,
+                      candidateUrl,
+                      mirrorHost,
+                    };
+                    break;
+                  }
+
+                  const probeSnippet = await probe.response.text().catch(() => '');
+                  if (this.isCloudflareChallenge(probe.response.status, probe.response.headers, probeSnippet)) {
+                    log?.('debug', `[Download] Mirror fallback aborted on ${mirrorHost} (Cloudflare challenge)`);
+                    break;
+                  }
+                  if (probe.response.status === 404) {
+                    notFoundCount += 1;
+                    consecutiveAuthRejects = 0;
+                  } else if (probe.response.status === 401 || probe.response.status === 403) {
+                    authRejectCount += 1;
+                    consecutiveAuthRejects += 1;
+                    if (consecutiveAuthRejects >= 2) {
+                      log?.(
+                        'debug',
+                        `[Download] Mirror fallback stopped early after ${consecutiveAuthRejects} consecutive HTTP ${probe.response.status} signature rejections`,
+                      );
+                      break;
+                    }
+                  } else {
+                    otherFailCount += 1;
+                    consecutiveAuthRejects = 0;
+                  }
+                } catch (probeErr) {
+                  if (signal.aborted) throw probeErr;
+                  if (probeErr instanceof RangeThrottleError) {
+                    log?.('debug', `[Download] Mirror fallback aborted due to mirror throttle on ${mirrorHost}`);
+                    break;
+                  }
+                  otherFailCount += 1;
+                }
+              }
+
+              if (recoveredFetch) {
+                if (disableResumeForFreshRestart) {
+                  continue;
+                }
+                response = recoveredFetch.response;
+                finalUrl = recoveredFetch.finalUrl;
+                activeDownloadUrl = recoveredFetch.candidateUrl;
+                log?.(
+                  'info',
+                  `Recovered ${release.filename} via known mirror ${recoveredFetch.mirrorHost} (original host "${failedHost}" did not resolve)`,
+                  recoveredFetch.candidateUrl,
+                );
+              } else {
+                const parts: string[] = [];
+                if (notFoundCount > 0) parts.push(`${notFoundCount} HTTP 404`);
+                if (authRejectCount > 0) parts.push(`${authRejectCount} HTTP 403/401`);
+                if (otherFailCount > 0) parts.push(`${otherFailCount} other`);
+                const summary = parts.length > 0 ? parts.join(', ') : 'no match';
+                const baseMsg = missingHostBrokenLink
+                  ? `Upstream RetroGameTalk broken download link: mirror hostname is missing (parsed host "download.php" — likely an invalid server_id on RGT); probed ${probedCount} known mirror(s) (${summary}) without finding the file.`
+                  : `Cannot resolve download host "${failedHost}" (DNS lookup failed); probed ${probedCount} known mirror(s) (${summary}) without finding the file.`;
+                const errWithCode = new Error(baseMsg, { cause: connectErr }) as Error & { code?: string };
+                errWithCode.code = 'ENOTFOUND';
+                throw errWithCode;
+              }
+            } else {
+              throw connectErr;
+            }
+          } else {
+            throw connectErr;
+          }
+        }
 
         // Stale resume range (e.g. remote file shrunk): discard .part and restart cleanly
         if (response.status === 416 && initialRangeHeader) {
@@ -4003,6 +4369,9 @@ export class RetroGameTalkClient {
           throw new Error(`Expected archive binary but received HTML (${finalUrl}); session or nonce may have expired`);
         }
 
+        // Record live-verified mirror host once we receive a genuine binary response
+        this.recordObservedMirrorHost(finalUrl, config.baseUrl);
+
         // 2. Resolve exact filename from Content-Disposition or query param/path
         const rawDisposition = response.headers.get('content-disposition');
         const headerFilename = parseContentDispositionFilename(rawDisposition);
@@ -4033,6 +4402,7 @@ export class RetroGameTalkClient {
               remotePath: finalRemotePath,
               filename: finalFilename,
               bytes: stat.size,
+              resolvedDownloadUrl: activeDownloadUrl,
             };
           }
         }
@@ -4579,6 +4949,7 @@ export class RetroGameTalkClient {
               remotePath: finalRemotePath,
               filename: finalFilename,
               bytes: totalBytes,
+              resolvedDownloadUrl: activeDownloadUrl,
             };
           } catch (rangeErr) {
             await flushMeta(false).catch(() => undefined);
@@ -4705,6 +5076,7 @@ export class RetroGameTalkClient {
             remotePath: finalRemotePath,
             filename: finalFilename,
             bytes: bytesReceived,
+            resolvedDownloadUrl: activeDownloadUrl,
           };
         } catch (streamErr) {
           await fileHandle.close().catch(() => undefined);

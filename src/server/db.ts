@@ -7106,3 +7106,88 @@ export function getCatalogNamingPreviewSamples(seed = 0): {
   return { samples, candidateCounts };
 }
 
+/**
+ * Returns distinct working `download.php` mirror hostnames previously observed across
+ * successful/skipped downloads under the same root domain as `baseUrl`, prioritizing
+ * mirrors that served the requested `preferredSystemName`.
+ */
+export function listKnownDownloadMirrorHosts(
+  baseUrl: string,
+  preferredSystemName?: string,
+  limit = 12,
+): string[] {
+  const safeLimit = Math.max(1, Math.min(32, Math.floor(limit)));
+  let baseHost = '';
+  try {
+    baseHost = new URL(baseUrl).hostname.toLowerCase();
+  } catch {
+    return [];
+  }
+  const baseParts = baseHost.split('.').filter(Boolean);
+  const rootDomain = baseParts.length <= 2 ? baseHost : baseParts.slice(-2).join('.');
+  if (!rootDomain) return [];
+
+  const preferredSys = (preferredSystemName || '').trim().toLowerCase();
+  const validHostRe = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/i;
+
+  try {
+    const conn = getDb();
+    const rows = conn
+      .prepare(
+        `SELECT f.download_url, r.system_name
+         FROM catalog_release_files f
+         JOIN catalog_releases r ON r.id = f.release_id
+         WHERE f.status IN ('downloaded', 'skipped')
+           AND f.download_url LIKE '%download.php%'
+         ORDER BY f.id DESC
+         LIMIT 2000`,
+      )
+      .all() as Array<{ download_url: string; system_name: string }>;
+
+    const counts = new Map<string, { sameSystem: number; total: number }>();
+    for (const row of rows) {
+      let parsed: URL;
+      try {
+        parsed = new URL(String(row.download_url || ''));
+      } catch {
+        continue;
+      }
+      const host = parsed.hostname.toLowerCase();
+      if (
+        !host ||
+        host === 'download.php' ||
+        host === baseHost ||
+        host === `www.${baseHost}` ||
+        !validHostRe.test(host)
+      ) {
+        continue;
+      }
+      const hostParts = host.split('.').filter(Boolean);
+      const hostRoot = hostParts.length <= 2 ? host : hostParts.slice(-2).join('.');
+      if (hostRoot !== rootDomain) continue;
+      if (!parsed.pathname.toLowerCase().endsWith('/download.php')) continue;
+
+      const entry = counts.get(host) || { sameSystem: 0, total: 0 };
+      entry.total += 1;
+      if (preferredSys && String(row.system_name || '').trim().toLowerCase() === preferredSys) {
+        entry.sameSystem += 1;
+      }
+      counts.set(host, entry);
+    }
+
+    return Array.from(counts.entries())
+      .sort((a, b) => {
+        if ((b[1].sameSystem > 0) !== (a[1].sameSystem > 0)) {
+          return b[1].sameSystem > 0 ? 1 : -1;
+        }
+        if (b[1].sameSystem !== a[1].sameSystem) {
+          return b[1].sameSystem - a[1].sameSystem;
+        }
+        return b[1].total - a[1].total;
+      })
+      .slice(0, safeLimit)
+      .map(([host]) => host);
+  } catch {
+    return [];
+  }
+}
