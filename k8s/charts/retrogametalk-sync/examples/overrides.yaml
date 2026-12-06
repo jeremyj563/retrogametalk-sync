@@ -16,3 +16,23 @@ podAnnotations:
   k9scli.io/auto-port-forwards: retrogametalk-sync::3000:3000
 scraper:
   debug: true
+csi-driver-smb:
+  enabled: true
+  windows:
+    enabled: false
+smb:
+  enabled: true
+  source: "//wdmycloudmirror.jerlyd.com/rgt-sync"
+  mountPath: /mnt/roms
+  mountOptions:
+  - dir_mode=0777
+  - file_mode=0666
+  - uid=100
+  - gid=101
+  - vers=2.1
+  - noserverino
+  - mfsymlinks
+  - actimeo=30
+  credentials:
+    username: ""
+    password: ""
