@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.58.1] - 2026-12-06
+
+- Fixed **Users Score Sync** showing `0 rated` for every console after RetroGameTalk redesigned its repository card markup:
+  - **Redesigned `.rgt-card` Parser (`rgtClient.ts`)**: Updated `parseRgtDatabaseCardsHtml` to parse RetroGameTalk's new `<article class="rgt-card">` markup (`a.rgt-card-cover`, `a.rgt-card-title`, `.rgt-card-star`, `.rgt-card-dl`) alongside legacy `.game-container` cards, and added `.rgt-card-star` to detail-page rating extraction.
+  - **Resilient Multi-Page Pagination (`rgtClient.ts`)**: Added `.rgt-pagination` / `data-max-pages` / `max_num_pages` detection, JS-rendered pagination probing on archive HTML pages, and multi-page pagination support for the `repo-db/v1/database` JSON fallback (with duplicate-page stop guards so unauthenticated public fallbacks still exit cleanly after page 1).
+
 ## [1.58.0] - 2026-12-06
 
 - Unified **Catalog Metadata Indexing** and **Users Score Sync** into a single two-phase background **Catalog Indexer** (`metadata` → `scores`) that runs smoothly alongside active file downloads and eliminates duplicate pause controls:

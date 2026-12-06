@@ -647,8 +647,8 @@ export function normalizeComparableReleaseUrl(rawUrl: string): string {
 }
 
 /**
- * Parses RetroGameTalk database/archive HTML cards (`.game-container`) to extract
- * each release's canonical URL, Users Score (out of 5.0, null when 0/unrated),
+ * Parses RetroGameTalk database/archive HTML cards (`.rgt-card` and legacy `.game-container`)
+ * to extract each release's canonical URL, Users Score (out of 5.0, null when 0/unrated),
  * RGT total downloads counter, and next/total pagination metadata.
  */
 export function parseRgtDatabaseCardsHtml(html: string, baseUrl: string): ParsedRgtDatabasePage {
@@ -659,11 +659,14 @@ export function parseRgtDatabaseCardsHtml(html: string, baseUrl: string): Parsed
   const cards: RgtCardRatingEntry[] = [];
   const seen = new Set<string>();
 
-  $('.game-container').each((_, el) => {
+  $('article.rgt-card, .rgt-card, .game-container').each((_, el) => {
     const $card = $(el);
     const rawHref =
+      $card.find('a.rgt-card-cover[href]').first().attr('href') ||
+      $card.find('a.rgt-card-title[href]').first().attr('href') ||
       $card.find('a.cover-link[href]').first().attr('href') ||
       $card.find('.bottom-section a[href]').first().attr('href') ||
+      $card.find('a[href]:not(.rgt-card-com)').first().attr('href') ||
       $card.find('a[href]').first().attr('href');
     if (!rawHref) return;
     let pageUrl: string;
@@ -680,11 +683,13 @@ export function parseRgtDatabaseCardsHtml(html: string, baseUrl: string): Parsed
     seen.add(key);
 
     const scoreText =
+      $card.find('.rgt-card-star').first().text().replace(/\s+/g, ' ').trim() ||
       $card.find('.score').first().text().replace(/\s+/g, ' ').trim() ||
       $card.find('[title*="Users Rating" i], [title*="Users Score" i]').first().text().replace(/\s+/g, ' ').trim();
     const userRating = normalizeUserRating(scoreText);
 
     const dlTextRaw =
+      $card.find('.rgt-card-dl').first().text().replace(/\s+/g, ' ').trim() ||
       $card.find('.downloads').first().text().replace(/\s+/g, ' ').trim() ||
       $card.find('[title*="Total Downloads" i]').first().text().replace(/\s+/g, ' ').trim();
     const rgtDownloadsText = dlTextRaw || null;
@@ -702,6 +707,7 @@ export function parseRgtDatabaseCardsHtml(html: string, baseUrl: string): Parsed
   const rawNextHref =
     $('a.next.page-numbers[href]').first().attr('href') ||
     $('a.page-numbers.next[href]').first().attr('href') ||
+    $('a.rgt-page-next[href], .rgt-pagination a.next[href], a[aria-label*="Next" i][href]').first().attr('href') ||
     $('a[rel="next"][href]').first().attr('href') ||
     $('link[rel="next"][href]').first().attr('href') ||
     null;
@@ -714,17 +720,32 @@ export function parseRgtDatabaseCardsHtml(html: string, baseUrl: string): Parsed
   }
 
   let totalPages: number | null = null;
-  $('a.page-numbers, span.page-numbers, .pagination a, .pagination span, [data-page]').each((_, el) => {
-    const $el = $(el);
-    const candidates = [$el.attr('data-page'), $el.text().replace(/,/g, '').trim()];
-    for (const cand of candidates) {
-      if (!cand || !/^\d+$/.test(cand)) continue;
-      const n = Number(cand);
-      if (Number.isInteger(n) && n > 0 && n <= 10_000) {
-        totalPages = totalPages === null ? n : Math.max(totalPages, n);
-      }
+  const registerTotalPages = (raw: string | undefined | null) => {
+    const cand = String(raw ?? '').replace(/,/g, '').trim();
+    if (!cand || !/^\d+$/.test(cand)) return;
+    const n = Number(cand);
+    if (Number.isInteger(n) && n > 0 && n <= 10_000) {
+      totalPages = totalPages === null ? n : Math.max(totalPages, n);
     }
+  };
+
+  $(
+    'a.page-numbers, span.page-numbers, .pagination a, .pagination span, .rgt-pagination a, .rgt-pagination button, .rgt-pagination span, [data-page], [data-max-pages], [data-total-pages], [data-max-num-pages]',
+  ).each((_, el) => {
+    const $el = $(el);
+    registerTotalPages($el.attr('data-max-pages'));
+    registerTotalPages($el.attr('data-total-pages'));
+    registerTotalPages($el.attr('data-max-num-pages'));
+    registerTotalPages($el.attr('data-page'));
+    registerTotalPages($el.text());
   });
+
+  if (totalPages === null) {
+    const inlineMaxMatch = html.match(/["']?(?:max_num_pages|maxPages|totalPages)["']?\s*[:=]\s*(\d{1,5})\b/);
+    if (inlineMaxMatch?.[1]) {
+      registerTotalPages(inlineMaxMatch[1]);
+    }
+  }
 
   return { cards, nextPageUrl, totalPages };
 }
@@ -6116,57 +6137,115 @@ export class RetroGameTalkClient {
       } else if (parsed.totalPages && page < parsed.totalPages) {
         page += 1;
         nextUrl = buildArchivePageUrl(page);
+      } else if (parsed.totalPages === null && parsed.cards.length >= 12 && ratedOnPage > 0) {
+        // Redesigned archive templates may render pagination client-side via JS; probe the next
+        // archive page cleanly (existing 404, 0-card, and repeated-first-card guards halt cleanly).
+        page += 1;
+        nextUrl = buildArchivePageUrl(page);
       } else {
         nextUrl = null;
       }
     }
 
-    // Fallback to public repo-db/v1/database page 1 if authenticated HTML crawl yielded nothing
+    // Fallback to repo-db/v1/database API when the HTML archive shell renders cards via JS or
+    // returns no SSR cards (supports multi-page crawl when authenticated, or top page when public).
     if (pagesFetched === 0 && !signal?.aborted) {
       try {
-        const qs = new URLSearchParams({
-          types: restBase,
-          orderby: 'meta__voted',
-          order: 'desc',
-        });
-        const endpoint = new URL(`wp-json/repo-db/v1/database?${qs.toString()}`, repoBase).toString();
-        const { response } = await this.fetchWithRedirects(
-          endpoint,
-          config,
-          { method: 'GET', headers: { Accept: 'application/json' } },
-          signal,
-          log,
-        );
-        if (response.ok) {
+        let apiPage = 1;
+        let apiTotalPages = 1;
+        let apiPrevFirstKey: string | null = null;
+        let apiRank = 1;
+        let apiPaginationCapped = false;
+        const apiSeenUrls = new Set<string>();
+
+        while (!signal?.aborted) {
+          if (maxPages && pagesFetched >= maxPages) break;
+          const qs = new URLSearchParams({
+            types: restBase,
+            orderby: 'meta__voted',
+            order: 'desc',
+          });
+          if (apiPage > 1) {
+            qs.set('paged', String(apiPage));
+            qs.set('page', String(apiPage));
+          }
+          const endpoint = new URL(`wp-json/repo-db/v1/database?${qs.toString()}`, repoBase).toString();
+          const { response } = await this.fetchWithRedirects(
+            endpoint,
+            config,
+            { method: 'GET', headers: { Accept: 'application/json' } },
+            signal,
+            log,
+          );
+          if (!response.ok) {
+            await response.body?.cancel().catch(() => undefined);
+            break;
+          }
           const payload = (await response.json()) as {
             html?: string;
             max_num_pages?: number;
+            current_page?: number;
           };
           const parsed = parseRgtDatabaseCardsHtml(String(payload?.html || ''), repoBase);
-          if (parsed.cards.length > 0) {
-            let fallbackRank = 1;
-            const rankedFallbackCards = parsed.cards.map((card) => ({
-              ...card,
-              votedRank: card.userRating !== null && card.userRating > 0 ? fallbackRank++ : null,
-            }));
-            pagesFetched = 1;
-            totalPages = Math.max(1, Number(payload?.max_num_pages) || 1);
-            collected.push(...rankedFallbackCards);
-            if (onPageFetched && !signal?.aborted) {
-              await onPageFetched({ page: 1, totalPages: 1, cards: rankedFallbackCards });
-            }
-            return {
-              supported: true,
-              cards: collected,
-              pagesFetched: 1,
-              totalPages: 1,
-              stoppedEarlyUnrated: false,
-              usedFallback: true,
-              errorReason: null,
-            };
+          if (parsed.cards.length === 0) break;
+
+          const firstKey = normalizeComparableReleaseUrl(parsed.cards[0].pageUrl);
+          if (apiPrevFirstKey && firstKey === apiPrevFirstKey) {
+            apiPaginationCapped = true;
+            break;
           }
-        } else {
-          await response.body?.cancel().catch(() => undefined);
+          apiPrevFirstKey = firstKey;
+
+          const reportedMaxPages = Math.max(1, Number(payload?.max_num_pages) || 1);
+          if (reportedMaxPages > apiTotalPages) {
+            apiTotalPages = reportedMaxPages;
+          }
+
+          const freshCards: RgtCardRatingEntry[] = [];
+          let ratedOnPage = 0;
+          for (const card of parsed.cards) {
+            const key = normalizeComparableReleaseUrl(card.pageUrl);
+            if (!key || apiSeenUrls.has(key)) continue;
+            apiSeenUrls.add(key);
+            const isRated = card.userRating !== null && card.userRating > 0;
+            const rankedCard: RgtCardRatingEntry = {
+              ...card,
+              votedRank: isRated ? apiRank++ : null,
+            };
+            if (isRated) ratedOnPage += 1;
+            freshCards.push(rankedCard);
+            collected.push(rankedCard);
+          }
+
+          pagesFetched = apiPage;
+          totalPages = Math.max(apiTotalPages, apiPage);
+          if (onPageFetched && !signal?.aborted) {
+            await onPageFetched({
+              page: apiPage,
+              totalPages,
+              cards: freshCards,
+            });
+          }
+
+          if (ratedOnPage === 0) {
+            stoppedEarlyUnrated = true;
+            break;
+          }
+          if (apiPage >= apiTotalPages) break;
+          apiPage += 1;
+        }
+
+        if (pagesFetched > 0) {
+          const usedFallback = apiPaginationCapped || (pagesFetched === 1 && apiTotalPages > 1 && !stoppedEarlyUnrated);
+          return {
+            supported: true,
+            cards: collected,
+            pagesFetched,
+            totalPages: usedFallback ? 1 : Math.max(apiTotalPages, pagesFetched),
+            stoppedEarlyUnrated,
+            usedFallback,
+            errorReason: null,
+          };
         }
       } catch (fallbackErr) {
         if (signal?.aborted) throw fallbackErr;
@@ -6472,7 +6551,7 @@ export class RetroGameTalkClient {
       const ratingTextCandidates = [
         $('[itemprop="ratingValue"]').first().attr('content'),
         $('[itemprop="ratingValue"]').first().text(),
-        $('.rgt-score, .rgt-rating, .rgt-user-score, .users-score, .rmp-rating-widget__results .js-rmp-avg-rating, .kk-star-ratings .kksr-legend, .post-ratings').first().text(),
+        $('.rgt-card-star, .rgt-score, .rgt-rating, .rgt-user-score, .users-score, .rmp-rating-widget__results .js-rmp-avg-rating, .kk-star-ratings .kksr-legend, .post-ratings').first().text(),
         $('.score[title*="Rating" i], .score[title*="Score" i], [title*="Users Rating" i], [title*="Users Score" i]').first().text(),
         $('[data-rating]').first().attr('data-rating'),
         $('[data-score]').first().attr('data-score'),

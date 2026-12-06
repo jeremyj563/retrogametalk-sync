@@ -170,6 +170,57 @@ test('parseRgtDatabaseCardsHtml parses live RGT card scores, downloads, and pagi
   assert.equal(parsed.cards[2].rgtDownloads, 19);
 });
 
+test('parseRgtDatabaseCardsHtml parses redesigned RGT article.rgt-card markup and pagination metadata', () => {
+  const redesignedHtml = `
+    <div class="rgt-grid" data-max-pages="33">
+      <article class="rgt-card" data-id="48">
+        <a class="rgt-card-cover" href="https://retrogametalk.com/repo/nds-roms/download-all-pokemon-games-roms/" title="Download all (34) Pokemon games ROMS">
+          <img loading="lazy" src="https://retrogametalk.com/repo/wp-content/uploads/2013/05/pokemon-rompack-250x250.jpg" alt="Pokemon">
+        </a>
+        <div class="console nds-roms" title="Console">NDS</div>
+        <div class="rgt-card-body">
+          <a class="rgt-card-title" href="https://retrogametalk.com/repo/nds-roms/download-all-pokemon-games-roms/">Download all (34) Pokemon games ROMS</a>
+        </div>
+        <div class="rgt-card-stats">
+          <span class="rgt-card-dl" title="Total downloads"><svg><use href="#download-solid"></use></svg>104.4k</span>
+          <span class="rgt-card-star" title="Users rating"><svg><use href="#star-solid"></use></svg>3.3</span>
+          <a class="rgt-card-com" href="https://retrogametalk.com/repo/nds-roms/download-all-pokemon-games-roms/?xf-comments=1" title="Comments">34</a>
+        </div>
+      </article>
+      <article class="rgt-card" data-id="317045">
+        <a class="rgt-card-cover" href="/repo/nds-roms/geometry-dash-ds-port/" title="Geometry Dash DS"></a>
+        <div class="rgt-card-stats">
+          <span class="rgt-card-dl" title="Total downloads"><svg><use href="#download-solid"></use></svg>133</span>
+          <span class="rgt-card-star" title="Users rating"><svg><use href="#star-solid"></use></svg>5</span>
+        </div>
+      </article>
+      <article class="rgt-card" data-id="999999">
+        <a class="rgt-card-title" href="https://retrogametalk.com/repo/nds-roms/brand-new-unrated/">Brand New Unrated</a>
+        <div class="rgt-card-stats">
+          <span class="rgt-card-dl" title="Total downloads">12</span>
+        </div>
+      </article>
+    </div>
+  `;
+
+  const parsed = rgtMod.parseRgtDatabaseCardsHtml(redesignedHtml, 'https://retrogametalk.com/repo/');
+  assert.equal(parsed.cards.length, 3);
+  assert.equal(parsed.totalPages, 33);
+
+  assert.equal(parsed.cards[0].pageUrl, 'https://retrogametalk.com/repo/nds-roms/download-all-pokemon-games-roms/');
+  assert.equal(parsed.cards[0].userRating, 3.3);
+  assert.equal(parsed.cards[0].rgtDownloads, 104400);
+  assert.equal(parsed.cards[0].rgtDownloadsText, '104.4k');
+
+  assert.equal(parsed.cards[1].pageUrl, 'https://retrogametalk.com/repo/nds-roms/geometry-dash-ds-port/');
+  assert.equal(parsed.cards[1].userRating, 5);
+  assert.equal(parsed.cards[1].rgtDownloads, 133);
+
+  assert.equal(parsed.cards[2].pageUrl, 'https://retrogametalk.com/repo/nds-roms/brand-new-unrated/');
+  assert.equal(parsed.cards[2].userRating, null);
+  assert.equal(parsed.cards[2].rgtDownloads, 12);
+});
+
 test('extractReleaseMetadata parses Users Score and vote count from detail page HTML', () => {
   const client = new rgtMod.RetroGameTalkClient(
     new AdaptiveRateLimiter({ baseDelayMs: 0, minDelayMs: 0, maxDelayMs: 100, backoffMultiplier: 1 }),
