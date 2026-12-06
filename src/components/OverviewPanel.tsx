@@ -1227,13 +1227,24 @@ export function OverviewPanel({
     }
     prevReleaseIdentityRef.current = activeReleaseIdentityKey;
   }, [activeReleaseIdentityKey]);
-  const activeDetailTransfer = useMemo(() => {
-    if (!activeDetailItem) return null;
-    return (
-      parallelTransfers.find((t) => t.itemId === activeDetailItem.id) ??
-      (status.activeTransfer?.itemId === activeDetailItem.id ? status.activeTransfer : null)
-    );
+  const activeDetailTransfers = useMemo(() => {
+    if (!activeDetailItem) return [];
+    const matching = parallelTransfers.filter((t) => t.itemId === activeDetailItem.id);
+    if (matching.length > 0) return matching;
+    if (status.activeTransfer?.itemId === activeDetailItem.id) {
+      return [status.activeTransfer];
+    }
+    return [];
   }, [activeDetailItem, parallelTransfers, status.activeTransfer]);
+  const activeDetailTransfer = activeDetailTransfers[0] ?? null;
+  const activeDetailTransferFileKey = useMemo(
+    () =>
+      activeDetailTransfers
+        .map((t) => (t.fileId != null ? `id:${t.fileId}` : `name:${t.filename}`))
+        .sort()
+        .join('|'),
+    [activeDetailTransfers],
+  );
 
   const activeDownloadDrawerNavigation = useMemo(
     () =>
@@ -1251,19 +1262,23 @@ export function OverviewPanel({
     [parallelReleaseCards, activeDetailItem?.id, navigatingDetail, openSyncItemDetail],
   );
 
-  // Immediately re-fetch the open detail item when its live transfer finishes so
+  // Immediately re-fetch the open detail item when any of its live file transfers finishes so
   // status, downloaded files, and mounted-device install actions appear without waiting
-  const prevDetailTransferItemIdRef = useRef<number | null>(null);
+  const prevDetailTransferSigRef = useRef<{ itemId: number; fileKey: string } | null>(null);
   useEffect(() => {
-    const prevTransferItemId = prevDetailTransferItemIdRef.current;
-    const nextTransferItemId = activeDetailTransfer?.itemId ?? null;
-    prevDetailTransferItemIdRef.current = nextTransferItemId;
+    const prev = prevDetailTransferSigRef.current;
+    const nextItemId = activeDetailItem?.id ?? null;
+    const nextFileKey = activeDetailTransferFileKey;
+    prevDetailTransferSigRef.current =
+      nextItemId !== null && nextFileKey
+        ? { itemId: nextItemId, fileKey: nextFileKey }
+        : null;
 
     if (
-      prevTransferItemId === null ||
-      nextTransferItemId === prevTransferItemId ||
+      !prev ||
       !activeDetailItem ||
-      activeDetailItem.id !== prevTransferItemId
+      activeDetailItem.id !== prev.itemId ||
+      nextFileKey === prev.fileKey
     ) {
       return;
     }
@@ -1285,7 +1300,7 @@ export function OverviewPanel({
     return () => {
       cancelled = true;
     };
-  }, [activeDetailTransfer?.itemId, activeDetailItem]);
+  }, [activeDetailTransferFileKey, activeDetailItem]);
 
   const { sdRootHandle, activeDeviceProfile, activeDeviceName } = installer;
   const effectiveMountedDeviceName = activeDeviceName || sdRootHandle?.name || null;
@@ -3316,6 +3331,7 @@ export function OverviewPanel({
         activeRun={Boolean(status.activeRun)}
         activeRunRecord={status.activeRun}
         activeTransfer={activeDetailTransfer}
+        activeTransfers={activeDetailTransfers}
         canSync={Boolean(status.auth.hasCompletedLogin)}
         retryingItem={activeRetryItemId === activeDetailItem?.id}
         mountedDeviceName={effectiveMountedDeviceName}

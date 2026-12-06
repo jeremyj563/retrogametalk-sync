@@ -4,6 +4,11 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.55.1] - 2026-12-05
+
+- Fixed multi-file parallel download progress in **Game Details** and **Catalog** when two or more files of the same release download concurrently:
+  - **Parallel Transfer Matching (`transferProgress.ts`, `GameDetailDrawer.tsx`, `OverviewPanel.tsx`, `CatalogPanel.tsx`, `FailedQueueDrawer.tsx`)**: Updated `resolveFileTransferProgress` and `resolveItemTransferProgress` to inspect all active parallel workers (`activeTransfers` / `parallelTransfers`) instead of only the primary worker, so sibling files downloading in parallel show live byte/speed/percentage bars instead of getting stuck on `"Preparing"`, overall release progress sums all active files accurately (e.g. `96%` instead of `47%` when two files are at `95%` and `96%`), and the Game Details top transfer strip displays each concurrent active file bar cleanly.
+
 ## [1.55.0] - 2026-12-05
 
 - Added full **NAS / CIFS / SMB Outage Resilience** across health probes, download pipelines, UI telemetry, and Helm defaults so an unexpected NAS shutdown or LAN disconnect never crashes the pod or burns through queued downloads:

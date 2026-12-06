@@ -1126,6 +1126,7 @@ export function FailedQueueDrawer({
         activeRun={Boolean(status.activeRun)}
         activeRunRecord={status.activeRun}
         activeTransfer={activeDetailTransfer}
+        activeTransfers={status.activeTransfers}
         canSync={Boolean(status.auth.hasCompletedLogin)}
         retryingItem={effectiveRetryingId === activeDetailItem?.id}
         mountedDeviceName={effectiveMountedDeviceName}

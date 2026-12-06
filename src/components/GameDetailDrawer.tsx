@@ -106,6 +106,7 @@ interface GameDetailDrawerProps {
   activeRun: boolean;
   activeRunRecord?: ActiveRunLike | null;
   activeTransfer?: ActiveTransferState | null;
+  activeTransfers?: ActiveTransferState[];
   canSync: boolean;
   retryingItem?: boolean;
   mountedDeviceName?: string | null;
@@ -310,6 +311,7 @@ export function GameDetailDrawer({
   activeRun,
   activeRunRecord = null,
   activeTransfer = null,
+  activeTransfers,
   canSync,
   retryingItem = false,
   mountedDeviceName = null,
@@ -1520,7 +1522,13 @@ export function GameDetailDrawer({
     item.releaseTags.length > 0 ? item.releaseTags.join(' · ') : item.releaseType,
   ].filter(Boolean);
 
-  const itemTransfer = resolveItemTransferProgress(item.status, item.id, activeTransfer, item.files);
+  const itemTransfer = resolveItemTransferProgress(
+    item.status,
+    item.id,
+    activeTransfer,
+    item.files,
+    activeTransfers,
+  );
 
   return (
     <>
@@ -1764,54 +1772,108 @@ export function GameDetailDrawer({
               </div>
             )}
 
-            <div className={itemTransfer.overall.show ? 'pt-2 border-t border-crt-border/70 space-y-1.5' : 'space-y-2'}>
-              <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
-                <div
-                  className={`flex items-center gap-2 min-w-0 ${
-                    itemTransfer.mode === 'preparing' ? 'text-crt-amber' : 'text-crt-phosphor'
-                  }`}
-                >
-                  <Download className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate text-crt-text">
-                    {itemTransfer.overall.show ? 'Current File: ' : ''}
-                    {itemTransfer.filename || 'Preparing release transfer…'}
-                  </span>
-                  {itemTransfer.fileSequenceLabel && (
-                    <span className="text-crt-muted whitespace-nowrap shrink-0 tabular-nums">
-                      · {itemTransfer.fileSequenceLabel}
-                    </span>
-                  )}
-                </div>
-                <div className="flex items-center gap-2.5 text-crt-muted tabular-nums whitespace-nowrap shrink-0">
-                  <span>{itemTransfer.bytesLabel}</span>
-                  {itemTransfer.speedLabel && <span>{itemTransfer.speedLabel}</span>}
-                  {itemTransfer.percent !== null && (
-                    <span className="text-crt-phosphor font-semibold">{itemTransfer.percent}%</span>
-                  )}
-                </div>
+            {itemTransfer.parallelFiles && itemTransfer.parallelFiles.length > 1 ? (
+              <div className={itemTransfer.overall.show ? 'pt-2 border-t border-crt-border/70 space-y-2' : 'space-y-2'}>
+                {itemTransfer.parallelFiles.map((pf, idx) => (
+                  <div key={`${pf.filename}-${idx}`} className="space-y-1">
+                    <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
+                      <div
+                        className={`flex items-center gap-2 min-w-0 ${
+                          pf.mode === 'preparing' ? 'text-crt-amber' : 'text-crt-phosphor'
+                        }`}
+                      >
+                        <Download className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate text-crt-text">
+                          {pf.filename || 'Preparing release transfer…'}
+                        </span>
+                        {pf.fileSequenceLabel && (
+                          <span className="text-crt-muted whitespace-nowrap shrink-0 tabular-nums">
+                            · {pf.fileSequenceLabel}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2.5 text-crt-muted tabular-nums whitespace-nowrap shrink-0">
+                        <span>{pf.bytesLabel}</span>
+                        {pf.speedLabel && <span>{pf.speedLabel}</span>}
+                        {pf.percent !== null && (
+                          <span className="text-crt-phosphor font-semibold">{pf.percent}%</span>
+                        )}
+                      </div>
+                    </div>
+                    <div
+                      role="progressbar"
+                      aria-label={`Download progress for ${pf.filename || item.title}`}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={pf.percent ?? undefined}
+                      className="h-1.5 w-full bg-crt-surface border border-crt-border rounded-sm overflow-hidden"
+                    >
+                      {pf.mode === 'determinate' ? (
+                        <div
+                          className="h-full bg-crt-phosphor crt-progress-beam transition-all duration-200"
+                          style={{ width: `${pf.percent}%` }}
+                        />
+                      ) : (
+                        <div
+                          className={`h-full crt-progress-indeterminate ${
+                            pf.mode === 'preparing' ? 'bg-crt-amber' : 'bg-crt-phosphor'
+                          }`}
+                        />
+                      )}
+                    </div>
+                  </div>
+                ))}
               </div>
-              <div
-                role="progressbar"
-                aria-label={`Current file download progress for ${item.title}`}
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={itemTransfer.percent ?? undefined}
-                className="h-1.5 w-full bg-crt-surface border border-crt-border rounded-sm overflow-hidden"
-              >
-                {itemTransfer.mode === 'determinate' ? (
+            ) : (
+              <div className={itemTransfer.overall.show ? 'pt-2 border-t border-crt-border/70 space-y-1.5' : 'space-y-2'}>
+                <div className="flex flex-wrap items-center justify-between gap-3 text-xs font-mono">
                   <div
-                    className="h-full bg-crt-phosphor crt-progress-beam transition-all duration-200"
-                    style={{ width: `${itemTransfer.percent}%` }}
-                  />
-                ) : (
-                  <div
-                    className={`h-full crt-progress-indeterminate ${
-                      itemTransfer.mode === 'preparing' ? 'bg-crt-amber' : 'bg-crt-phosphor'
+                    className={`flex items-center gap-2 min-w-0 ${
+                      itemTransfer.mode === 'preparing' ? 'text-crt-amber' : 'text-crt-phosphor'
                     }`}
-                  />
-                )}
+                  >
+                    <Download className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate text-crt-text">
+                      {itemTransfer.overall.show ? 'Current File: ' : ''}
+                      {itemTransfer.filename || 'Preparing release transfer…'}
+                    </span>
+                    {itemTransfer.fileSequenceLabel && (
+                      <span className="text-crt-muted whitespace-nowrap shrink-0 tabular-nums">
+                        · {itemTransfer.fileSequenceLabel}
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2.5 text-crt-muted tabular-nums whitespace-nowrap shrink-0">
+                    <span>{itemTransfer.bytesLabel}</span>
+                    {itemTransfer.speedLabel && <span>{itemTransfer.speedLabel}</span>}
+                    {itemTransfer.percent !== null && (
+                      <span className="text-crt-phosphor font-semibold">{itemTransfer.percent}%</span>
+                    )}
+                  </div>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-label={`Current file download progress for ${item.title}`}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={itemTransfer.percent ?? undefined}
+                  className="h-1.5 w-full bg-crt-surface border border-crt-border rounded-sm overflow-hidden"
+                >
+                  {itemTransfer.mode === 'determinate' ? (
+                    <div
+                      className="h-full bg-crt-phosphor crt-progress-beam transition-all duration-200"
+                      style={{ width: `${itemTransfer.percent}%` }}
+                    />
+                  ) : (
+                    <div
+                      className={`h-full crt-progress-indeterminate ${
+                        itemTransfer.mode === 'preparing' ? 'bg-crt-amber' : 'bg-crt-phosphor'
+                      }`}
+                    />
+                  )}
+                </div>
               </div>
-            </div>
+            )}
           </div>
         )}
 
@@ -2185,7 +2247,12 @@ export function GameDetailDrawer({
                   const isRowDownloadStarted = downloadStartedKey === rowDownloadKey;
                   const showSecondaryFilename =
                     file.displayLabel && file.displayLabel.trim() !== file.filename.trim();
-                  const fileTransfer = resolveFileTransferProgress(file, item.id, activeTransfer);
+                  const fileTransfer = resolveFileTransferProgress(
+                    file,
+                    item.id,
+                    activeTransfer,
+                    activeTransfers,
+                  );
 
                   return (
                     <div

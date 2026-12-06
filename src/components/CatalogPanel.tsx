@@ -5810,6 +5810,7 @@ export function CatalogPanel({
                       item.id,
                       status.activeTransfer,
                       item.files,
+                      status.activeTransfers,
                     );
                     const itemInstall = resolveItemDeviceInstallState(
                       item.id,
@@ -6429,6 +6430,7 @@ export function CatalogPanel({
                     item.id,
                     status.activeTransfer,
                     item.files,
+                    status.activeTransfers,
                   );
                   const itemInstall = resolveItemDeviceInstallState(
                     item.id,
@@ -6992,6 +6994,7 @@ export function CatalogPanel({
         activeRun={Boolean(status.activeRun)}
         activeRunRecord={status.activeRun}
         activeTransfer={status.activeTransfer}
+        activeTransfers={status.activeTransfers}
         canSync={Boolean(status.auth.hasCompletedLogin)}
         retryingItem={effectiveRetryingId === activeDetailItem?.id}
         mountedDeviceName={effectiveMountedDeviceName}
