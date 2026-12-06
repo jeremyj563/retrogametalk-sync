@@ -167,7 +167,7 @@ helm upgrade --install rgt-sync ./k8s/charts/retrogametalk-sync \
 
 ### NAS Permissions & Distribution Notes
 
-- **Non-Root Container Compatibility:** The container runs as an unprivileged Alpine system user (`rgt`) and CIFS ignores Kubernetes `fsGroup`. Default `smb.mountOptions` (`dir_mode=0777`, `file_mode=0666`, `vers=3.0`, `noserverino`, `mfsymlinks`) work out of the box across TrueNAS, Synology, Unraid, Samba, and Windows shares. Hardened clusters can override `smb.mountOptions` with explicit `uid=` / `gid=` paired with `podSecurityContext`.
+- **Non-Root Container Compatibility:** The container runs as an unprivileged Alpine system user (`rgt`) and CIFS ignores Kubernetes `fsGroup`. Default `smb.mountOptions` (`dir_mode=0777`, `file_mode=0666`, `vers=3.0`, `noserverino`, `mfsymlinks`, `actimeo=30`) work out of the box across TrueNAS, Synology, Unraid, Samba, and Windows shares. For older SMB2-only NAS appliances (such as WD My Cloud Mirror), override `vers=3.0` with `vers=2.1`. Hardened clusters can also pass explicit `uid=` / `gid=` options paired with `podSecurityContext`.
 - **Safe Uninstalls:** The static SMB `PersistentVolume` uses `persistentVolumeReclaimPolicy: Retain` by default so `helm uninstall` never deletes files on your NAS.
 - **Pre-Existing SMB PVC:** If you manage SMB PVs/PVCs externally, set `smb.enabled: true` and `smb.existingClaim: <pvc-name>` to bypass PV/PVC/Secret creation.
 - **k3s / MicroK8s / Talos:** Nodes need Linux kernel CIFS support (`cifs` module). Any upstream `csi-driver-smb` chart settings (for example `csi-driver-smb.linux.kubelet: /var/snap/microk8s/common/var/lib/kubelet` on MicroK8s) can be passed directly under `csi-driver-smb:` in your values file.
@@ -196,6 +196,7 @@ helm install rgt-optical ./k8s/charts/retrogametalk-sync \
 
 ## 6. Health Probes & Prometheus Metrics
 
+- **Startup Probe:** `GET /healthz` (`initialDelaySeconds: 5`, `periodSeconds: 5`, `failureThreshold: 30`) — guards cold container boots and SQLite migrations before liveness probes begin, while existing-library disk catalog reconciliation runs asynchronously in the background after HTTP listen
 - **Liveness Probe:** `GET /healthz` (`initialDelaySeconds: 10`, `periodSeconds: 30`)
 - **Readiness Probe:** `GET /readyz` — checks SQLite readiness (`DATA_DIR`) and confirms `DOWNLOAD_DIR` (`/run/repo`, or `/mnt/roms` when SMB is enabled) is writable (returns `503` if your PVC or CIFS/SMB share disconnects or is read-only)
 - **Prometheus Metrics:** `GET /metrics` (`prometheus.io/scrape: "true"`, port `3000`, path `/metrics` automatically annotated on Pod templates)

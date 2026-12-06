@@ -47,9 +47,10 @@ smb:
   mountOptions:
     - dir_mode=0777
     - file_mode=0666
-    - vers=3.0
+    - vers=3.0            # Use vers=2.1 for older SMB2-only NAS devices (e.g. WD My Cloud Mirror)
     - noserverino
     - mfsymlinks
+    - actimeo=30
   credentials:
     # Recommended: reference a pre-created Secret containing `username`, `password`, and optional `domain`:
     #   kubectl -n rgt-sync create secret generic rgt-smb-credentials \

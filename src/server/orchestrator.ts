@@ -698,6 +698,7 @@ export class ScraperOrchestrator extends EventEmitter {
     systemDiskUsage: Map<string, { filesOnDisk: number; bytesOnDisk: number }>;
   } | null = null;
   private diskStatsRefreshPromise: Promise<void> | null = null;
+  private diskReconciliationPromise: Promise<{ releasesImported: number; filesImported: number }> | null = null;
   private diskStatsDirty = true;
   private lastWritableCheck: { downloadDir: string; checkedAtMs: number; writable: boolean } | null = null;
 
@@ -719,10 +720,8 @@ export class ScraperOrchestrator extends EventEmitter {
       this.client.setPersistedLastAuthenticatedAt(persistedAuthAt);
     }
 
-    const reconciled = this.reconcileDiskCatalog(cfg);
-    const refreshedCfg = reconciled.releasesImported > 0 ? getInternalConfig() : cfg;
     const { totals } = getCatalogTotalsAndSystems();
-    const authSnap = this.client.getAuthStatus(refreshedCfg, persistedAuthAt);
+    const authSnap = this.client.getAuthStatus(cfg, persistedAuthAt);
     const authLabel = authSnap.authenticated
       ? 'Active'
       : authSnap.hasCompletedLogin
@@ -734,14 +733,14 @@ export class ScraperOrchestrator extends EventEmitter {
     const schemaReport = getSchemaMigrationReport();
     const seededBaseline = runSilentBaselineCatchUp();
     console.log(
-      `[${new Date().toISOString()}] [STARTUP] [INFO] Persistence initialized — DATA_DIR="${getDataDir()}", DOWNLOAD_DIR="${refreshedCfg.downloadDir}", schema=v${schemaReport.currentVersion}/v${schemaReport.targetVersion}, auth=${authLabel} (hasCompletedLogin=${authSnap.hasCompletedLogin}, cookies=[${hydrated.cookieNames}]), discoveredSystems=${refreshedCfg.discoveredSystems.length}, catalogReleases=${totals.totalCatalogItems} (reconciledFromDisk=${reconciled.releasesImported}), silentBaselineTrophies=${seededBaseline.length}, debugLogging=${isDebugLoggingEnabled() ? 'enabled' : 'disabled'}`,
+      `[${new Date().toISOString()}] [STARTUP] [INFO] Persistence initialized — DATA_DIR="${getDataDir()}", DOWNLOAD_DIR="${cfg.downloadDir}", schema=v${schemaReport.currentVersion}/v${schemaReport.targetVersion}, auth=${authLabel} (hasCompletedLogin=${authSnap.hasCompletedLogin}, cookies=[${hydrated.cookieNames}]), discoveredSystems=${cfg.discoveredSystems.length}, catalogReleases=${totals.totalCatalogItems} (diskReconciliation=background), silentBaselineTrophies=${seededBaseline.length}, debugLogging=${isDebugLoggingEnabled() ? 'enabled' : 'disabled'}`,
     );
 
-    this.reconfigureScheduler(refreshedCfg);
-    this.scheduleDiskStatsRefresh(refreshedCfg.downloadDir, true);
-    this.scheduleStartupQueueAutoResume(refreshedCfg, authSnap.hasCompletedLogin);
+    this.reconfigureScheduler(cfg);
+    this.scheduleBackgroundDiskReconciliation(cfg);
+    this.scheduleStartupQueueAutoResume(cfg, authSnap.hasCompletedLogin);
 
-    void probeRuntimeCapabilities(getDataDir(), refreshedCfg.discExportConfig?.chdCacheMaxGb ?? 0)
+    void probeRuntimeCapabilities(getDataDir(), cfg.discExportConfig?.chdCacheMaxGb ?? 0)
       .then(() => {
         if (!this.shuttingDown) {
           this.emitStatus();
@@ -751,7 +750,7 @@ export class ScraperOrchestrator extends EventEmitter {
         // Non-fatal startup probe error
       });
 
-    if (authSnap.hasCompletedLogin && refreshedCfg.username && refreshedCfg.password) {
+    if (authSnap.hasCompletedLogin && cfg.username && cfg.password) {
       setTimeout(() => {
         if (this.shuttingDown) return;
         void (async () => {
@@ -789,9 +788,49 @@ export class ScraperOrchestrator extends EventEmitter {
     this.ratingsAutoRefreshTimer.unref();
   }
 
-  private reconcileDiskCatalog(cfg: ScraperConfigInternal): { releasesImported: number; filesImported: number } {
+  public waitForDiskReconciliation(): Promise<{ releasesImported: number; filesImported: number }> {
+    return this.diskReconciliationPromise ?? Promise.resolve({ releasesImported: 0, filesImported: 0 });
+  }
+
+  private scheduleBackgroundDiskReconciliation(cfg: ScraperConfigInternal): void {
+    this.diskReconciliationPromise = new Promise((resolve) => {
+      const timer = setImmediate(() => {
+        if (this.shuttingDown) {
+          resolve({ releasesImported: 0, filesImported: 0 });
+          return;
+        }
+        void this.reconcileDiskCatalogAsync(cfg)
+          .then((res) => {
+            if (!this.shuttingDown) {
+              if (res.releasesImported > 0) {
+                runSilentBaselineCatchUp();
+                this.diskStatsDirty = true;
+                this.emitStatus();
+              }
+              this.scheduleDiskStatsRefresh(cfg.downloadDir, true);
+            }
+            resolve(res);
+          })
+          .catch((err) => {
+            this.log('warn', 'Background disk catalog reconciliation failed', formatErrorDetails(err));
+            if (!this.shuttingDown) {
+              this.scheduleDiskStatsRefresh(cfg.downloadDir, true);
+            }
+            resolve({ releasesImported: 0, filesImported: 0 });
+          });
+      });
+      timer.unref?.();
+    });
+  }
+
+  private async reconcileDiskCatalogAsync(
+    cfg: ScraperConfigInternal,
+  ): Promise<{ releasesImported: number; filesImported: number }> {
+    const startedAtMs = Date.now();
     const root = path.resolve(cfg.downloadDir);
-    if (!fs.existsSync(root)) {
+    try {
+      await fs.promises.access(root);
+    } catch {
       return { releasesImported: 0, filesImported: 0 };
     }
 
@@ -808,16 +847,19 @@ export class ScraperOrchestrator extends EventEmitter {
 
     let sysEntries: fs.Dirent[];
     try {
-      sysEntries = fs.readdirSync(root, { withFileTypes: true });
+      sysEntries = await fs.promises.readdir(root, { withFileTypes: true });
     } catch {
       return { releasesImported: 0, filesImported: 0 };
     }
 
     let releasesImported = 0;
     let filesImported = 0;
+    let scannedDirs = 0;
     const reconciledSystems = new Set<string>();
+    const COVER_NAMES = ['cover.jpg', 'cover.jpeg', 'cover.png', 'cover.webp', 'cover.gif'];
 
     for (const sysEntry of sysEntries) {
+      if (this.shuttingDown) break;
       if (!sysEntry.isDirectory() || sysEntry.name.startsWith('.') || sysEntry.name === 'screenshots') {
         continue;
       }
@@ -826,14 +868,20 @@ export class ScraperOrchestrator extends EventEmitter {
       const sysAbs = path.join(root, systemName);
       let relEntries: fs.Dirent[];
       try {
-        relEntries = fs.readdirSync(sysAbs, { withFileTypes: true });
+        relEntries = await fs.promises.readdir(sysAbs, { withFileTypes: true });
       } catch {
         continue;
       }
 
       for (const relEntry of relEntries) {
+        if (this.shuttingDown) break;
         if (!relEntry.isDirectory() || relEntry.name.startsWith('.') || relEntry.name === 'screenshots') {
           continue;
+        }
+
+        scannedDirs += 1;
+        if (scannedDirs % 20 === 0) {
+          await new Promise<void>((resolve) => setImmediate(resolve));
         }
 
         const releaseSlug = relEntry.name;
@@ -843,11 +891,43 @@ export class ScraperOrchestrator extends EventEmitter {
         }
 
         try {
+          // Single directory listing avoids 10+ redundant stat/exists round-trips per folder on SMB/NFS shares.
+          const dirEntries = await fs.promises.readdir(absReleaseDir, { withFileTypes: true });
+          const fileEntryByLower = new Map<string, fs.Dirent>();
+          let screenshotsDirName: string | null = null;
+          const releaseFiles: string[] = [];
+
+          for (const de of dirEntries) {
+            const lower = de.name.toLowerCase();
+            if (de.isDirectory()) {
+              if (lower === 'screenshots') {
+                screenshotsDirName = de.name;
+              }
+              continue;
+            }
+            if (!de.isFile()) continue;
+            fileEntryByLower.set(lower, de);
+            if (
+              !de.name.startsWith('.') &&
+              !isEphemeralPartFile(de.name) &&
+              de.name !== 'metadata.json' &&
+              de.name !== 'scraper.db' &&
+              de.name !== 'scraper.db-wal' &&
+              de.name !== 'scraper.db-shm' &&
+              de.name !== 'cookies.json' &&
+              !/^cover\.(jpg|jpeg|png|webp|gif)$/i.test(de.name)
+            ) {
+              releaseFiles.push(de.name);
+            }
+          }
+          releaseFiles.sort((a, b) => a.localeCompare(b));
+
           let meta: ReleaseMetadata | null = null;
-          const metaPath = path.join(absReleaseDir, 'metadata.json');
-          if (fs.existsSync(metaPath)) {
+          const metaEntry = fileEntryByLower.get('metadata.json');
+          if (metaEntry) {
             try {
-              meta = JSON.parse(fs.readFileSync(metaPath, 'utf8')) as ReleaseMetadata;
+              const rawMeta = await fs.promises.readFile(path.join(absReleaseDir, metaEntry.name), 'utf8');
+              meta = JSON.parse(rawMeta) as ReleaseMetadata;
             } catch (metaErr) {
               this.log(
                 'debug',
@@ -858,59 +938,56 @@ export class ScraperOrchestrator extends EventEmitter {
             }
           }
 
-          let coverLocalPath: string | null = null;
-          const coverCandidates: string[] = [];
-          if (meta?.coverLocalRelPath) {
-            coverCandidates.push(path.resolve(absReleaseDir, meta.coverLocalRelPath));
-          }
-          for (const ext of ['.jpg', '.jpeg', '.png', '.webp', '.gif']) {
-            coverCandidates.push(path.join(absReleaseDir, `cover${ext}`));
-          }
-          for (const candidate of coverCandidates) {
-            if (
-              candidate.startsWith(absReleaseDir + path.sep) &&
-              fs.existsSync(candidate) &&
-              fs.statSync(candidate).isFile()
-            ) {
-              coverLocalPath = candidate;
-              break;
-            }
+          if (releaseFiles.length === 0 && !meta) {
+            continue;
           }
 
-          const screenshotLocalPaths: string[] = [];
-          const shotsDir = path.join(absReleaseDir, 'screenshots');
-          if (fs.existsSync(shotsDir) && fs.statSync(shotsDir).isDirectory()) {
-            const shotFiles = fs
-              .readdirSync(shotsDir)
-              .filter((f) => !f.startsWith('.') && !isEphemeralPartFile(f))
-              .sort();
-            for (const sf of shotFiles) {
-              const absShot = path.join(shotsDir, sf);
-              if (fs.statSync(absShot).isFile()) {
-                screenshotLocalPaths.push(absShot);
+          let coverLocalPath: string | null = null;
+          if (meta?.coverLocalRelPath) {
+            const candidate = path.resolve(absReleaseDir, meta.coverLocalRelPath);
+            if (candidate.startsWith(absReleaseDir + path.sep)) {
+              const relFromDir = path.relative(absReleaseDir, candidate);
+              if (!relFromDir.includes(path.sep)) {
+                const matched = fileEntryByLower.get(relFromDir.toLowerCase());
+                if (matched) {
+                  coverLocalPath = path.join(absReleaseDir, matched.name);
+                }
+              } else {
+                try {
+                  if ((await fs.promises.stat(candidate)).isFile()) {
+                    coverLocalPath = candidate;
+                  }
+                } catch {
+                  // Cover referenced in metadata not found on disk
+                }
+              }
+            }
+          }
+          if (!coverLocalPath) {
+            for (const coverName of COVER_NAMES) {
+              const matched = fileEntryByLower.get(coverName);
+              if (matched) {
+                coverLocalPath = path.join(absReleaseDir, matched.name);
+                break;
               }
             }
           }
 
-          const releaseFiles = fs
-            .readdirSync(absReleaseDir, { withFileTypes: true })
-            .filter(
-              (de) =>
-                de.isFile() &&
-                !de.name.startsWith('.') &&
-                !isEphemeralPartFile(de.name) &&
-                de.name !== 'metadata.json' &&
-                de.name !== 'scraper.db' &&
-                de.name !== 'scraper.db-wal' &&
-                de.name !== 'scraper.db-shm' &&
-                de.name !== 'cookies.json' &&
-                !/^cover\.(jpg|jpeg|png|webp|gif)$/i.test(de.name),
-            )
-            .map((de) => de.name)
-            .sort((a, b) => a.localeCompare(b));
-
-          if (releaseFiles.length === 0 && !meta) {
-            continue;
+          const screenshotLocalPaths: string[] = [];
+          if (screenshotsDirName) {
+            const shotsDir = path.join(absReleaseDir, screenshotsDirName);
+            try {
+              const shotEntries = await fs.promises.readdir(shotsDir, { withFileTypes: true });
+              const shotNames = shotEntries
+                .filter((de) => de.isFile() && !de.name.startsWith('.') && !isEphemeralPartFile(de.name))
+                .map((de) => de.name)
+                .sort();
+              for (const sf of shotNames) {
+                screenshotLocalPaths.push(path.join(shotsDir, sf));
+              }
+            } catch {
+              // Skip unreadable screenshots directory
+            }
           }
 
           const canonicalSys = canonicalizeSystemSlug(systemName) || systemName;
@@ -943,12 +1020,17 @@ export class ScraperOrchestrator extends EventEmitter {
             reconciledSystems.add(canonicalSys);
           }
 
+          const existingFileByName = new Map(
+            parent.files.map((f) => [f.filename.toLowerCase(), f]),
+          );
+
           for (const filename of releaseFiles) {
+            if (this.shuttingDown) break;
             const absFile = path.join(absReleaseDir, filename);
             let sizeBytes = 0;
             let mtimeIso = new Date().toISOString();
             try {
-              const st = fs.statSync(absFile);
+              const st = await fs.promises.stat(absFile);
               sizeBytes = st.size;
               mtimeIso = st.mtime.toISOString();
             } catch (statErr) {
@@ -960,20 +1042,32 @@ export class ScraperOrchestrator extends EventEmitter {
               continue;
             }
 
-            const fileRemoteUrl = `${remoteUrl}#${encodeURIComponent(filename)}`;
+            const existingFile = existingFileByName.get(filename.toLowerCase());
+            const fileRemoteUrl = existingFile?.remoteUrl || `${remoteUrl}#${encodeURIComponent(filename)}`;
+            const fileDownloadUrl = existingFile?.downloadUrl || fileRemoteUrl;
             upsertReleaseFile({
               releaseId: parent.id,
+              targetFileId: existingFile?.id,
               remoteUrl: fileRemoteUrl,
-              downloadUrl: fileRemoteUrl,
-              remotePath: `${remotePath}/${filename}`,
+              downloadUrl: fileDownloadUrl,
+              remotePath: existingFile?.remotePath || `${remotePath}/${filename}`,
               localPath: absFile,
               filename,
-              displayLabel: filename,
+              displayLabel: existingFile?.displayLabel || filename,
               fileSizeBytes: sizeBytes,
               status: 'downloaded',
               downloadedAt: mtimeIso,
+              preserveExistingDownloadedAt: true,
             });
             filesImported += 1;
+          }
+
+          if (releasesImported % 250 === 0) {
+            this.log(
+              'info',
+              `Reconciling disk catalog in background: ${releasesImported} release(s) (${filesImported} file(s)) imported so far...`,
+              root,
+            );
           }
         } catch (dirErr) {
           // Skip malformed on-disk directory without blocking startup
@@ -991,9 +1085,10 @@ export class ScraperOrchestrator extends EventEmitter {
     }
 
     if (releasesImported > 0) {
+      const elapsedSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
       this.log(
         'info',
-        `Reconciled ${releasesImported} existing release(s) (${filesImported} file(s)) from local disk into catalog`,
+        `Reconciled ${releasesImported} existing release(s) (${filesImported} file(s)) from local disk into catalog in ${elapsedSec}s`,
         root,
       );
     }
@@ -3736,6 +3831,13 @@ export class ScraperOrchestrator extends EventEmitter {
   private async executeScheduledQueueAutoResume(attempt: number): Promise<void> {
     this.queueAutoResumeTimer = null;
     if (this.shuttingDown || this.activeRun) return;
+
+    // Wait for background disk reconciliation to finish so already-present SMB/NAS files
+    // are recognized before auto-resuming queued downloads.
+    if (this.diskReconciliationPromise) {
+      await this.diskReconciliationPromise;
+      if (this.shuttingDown || this.activeRun) return;
+    }
 
     const pausedIds = listPausedQueuedReleaseIds();
     if (pausedIds.length === 0) {

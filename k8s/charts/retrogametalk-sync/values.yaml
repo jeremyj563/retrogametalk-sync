@@ -101,14 +101,16 @@ smb:
   # CIFS mount options passed to `mount.cifs`.
   # Default permissive file/dir modes allow the container's non-root `rgt` system user to write
   # and rename `.part` downloads across TrueNAS, Synology, Unraid, Samba, and Windows shares
-  # (CIFS ignores Kubernetes `fsGroup`). Hardened clusters can override with explicit `uid=`/`gid=`
-  # paired with `podSecurityContext`.
+  # (CIFS ignores Kubernetes `fsGroup`). `actimeo=30` caches directory attributes for faster
+  # catalog scans on NAS shares. For older SMB2-only NAS appliances (e.g. WD My Cloud Mirror),
+  # override `vers=3.0` with `vers=2.1`.
   mountOptions:
     - dir_mode=0777
     - file_mode=0666
     - vers=3.0
     - noserverino
     - mfsymlinks
+    - actimeo=30
   # Optional CIFS share authentication (`nodeStageSecretRef`).
   # Leave all fields empty for guest/anonymous intranet shares.
   credentials:
@@ -190,8 +192,14 @@ scraper:
 metrics:
   prometheusScrape: true
 
-# Kubernetes liveness and readiness probe tuning
+# Kubernetes startup, liveness, and readiness probe tuning
 probes:
+  startup:
+    enabled: true
+    initialDelaySeconds: 5
+    periodSeconds: 5
+    timeoutSeconds: 5
+    failureThreshold: 30
   liveness:
     initialDelaySeconds: 10
     periodSeconds: 30

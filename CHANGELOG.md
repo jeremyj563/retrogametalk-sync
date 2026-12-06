@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.53.1] - 2026-12-05
+
+- Fixed Kubernetes liveness probe kills (`Exit Code 137` / `connection refused` on `/healthz`) on startup when mounting large pre-existing ROM libraries over SMB/CIFS shares:
+  - **Non-Blocking Async Disk Catalog Reconciliation (`orchestrator.ts`)**: Moved startup disk catalog reconciliation out of the synchronous `ScraperOrchestrator` constructor into an asynchronous background task (`reconcileDiskCatalogAsync`) so Express binds port `3000` and serves `/healthz` and `/readyz` immediately, yields cleanly to the event loop, handles `SIGTERM` instantaneously, cuts SMB directory syscalls via single-pass `fs.promises.readdir`, preserves original RGT download URLs when migrating an existing catalog from `/run/repo` to `/mnt/roms`, and waits for reconciliation before auto-resuming paused queues.
+  - **Kubernetes Startup Probe & SMB Mount Defaults (`statefulset.yaml`, `values.yaml`, `examples/smb-overrides.yaml`, `docs/deploy/kubernetes-helm.md`)**: Added a default `startupProbe` (`GET /healthz`, up to 150s cold-start grace) to the StatefulSet, added `actimeo=30` to default CIFS `mountOptions` for faster NAS attribute caching, and documented `vers=2.1` for older SMB2-only NAS devices.
+
 ## [1.53.0] - 2026-12-05
 
 - Added the official Kubernetes **`csi-driver-smb` (`v1.20.4`)** Helm chart as an optional subchart alongside static CIFS/SMB volume templates for storing mirrored ROMs and ISOs on an intranet NAS share:
