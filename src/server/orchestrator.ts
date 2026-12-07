@@ -6218,6 +6218,7 @@ export class ScraperOrchestrator extends EventEmitter {
           continue;
         }
         this.canceledItemReasons.delete(id);
+        this.canceledItemReasons.delete(id);
         this.pendingDownloadQueueSet.add(id);
         this.priorityDownloadQueueIds.push(id);
         this.priorityDownloadQueueSet.add(id);
@@ -6348,6 +6349,7 @@ export class ScraperOrchestrator extends EventEmitter {
         skippedInFlightIds.push(entry.itemId);
         continue;
       }
+      this.canceledItemReasons.delete(entry.itemId);
       this.canceledItemReasons.delete(entry.itemId);
       if (this.pendingRetryQueueKeySet.has(key)) {
         // Still ensure DB queued status is synced in case a partial release needed rollup refresh
@@ -6790,6 +6792,9 @@ export class ScraperOrchestrator extends EventEmitter {
     this.activeRun = run;
     this.abortController = new AbortController();
     this.activeSyncItem = null;
+    for (const t of targets) {
+      this.canceledItemReasons.delete(t.id);
+    }
     for (const t of targets) {
       this.canceledItemReasons.delete(t.id);
     }
