@@ -4,6 +4,13 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.60.0] - 2026-12-06
+
+- Redesigned the **Sync** overview hero card to make overall run progress and aggregated download speed immediately scannable at a glance without competing duplicate progress bars:
+  - **Dominant Overall Run / Queue Progress Bar (`OverviewPanel.tsx`, `syncStatusPhase.ts`)**: Promoted overall run/queue progress (`Overall queue progress · 71 of 3,569 games · 2.0%`) to the single prominent `h-2.5` progress gauge at the top of the Sync card, formatting sub-10% multi-thousand-game queues to 1 decimal place (`2.0%`), smoothly blending live byte transfer progress on single-item (`1 of 1`) runs, and displaying clear console/page or indeterminate states during discovery and stopping phases.
+  - **Hero Aggregated Download Speed Readout (`OverviewPanel.tsx`)**: Elevated combined download throughput (e.g., `987 KB/s` or `14.2 MB/s`) to a bold tabular display readout in the top-right corner of the Sync header with a quiet subtitle (`Total speed · 2 active · 6 chunks`) and calm non-shifting `Connecting…` / `Scanning…` / `Dry Run` states.
+  - **Subordinated Release Deck & Bar-Free Recessed Details Table (`ParallelReleaseDeck.tsx`, `OverviewPanel.tsx`)**: Slimmed active deck card tracks to `h-1`, replaced the redundant middle `"Combined progress"` bar below the deck with a clean one-line `Active batch` summary + `Details` toggle, and transformed the expandable **Details** drawer into a compact, recessed, bar-free tabular worker breakdown (`System / File`, `Workers`, `Progress`, `Speed`, `%`) while preserving one-click card focus and Game Detail Drawer inspection.
+
 ## [1.59.0] - 2026-12-06
 
 - Added **Rich Error Diagnostics Banner (`Copy Diagnostics`)**, **Verbose Server Event-Loop & API Debug Tracing**, and eliminated remaining synchronous SMB `/mnt/roms` calls in download/artwork/retry hot paths:

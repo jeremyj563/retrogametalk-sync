@@ -5,7 +5,9 @@ import type { ActiveSyncItemSummary, ActiveTransferState, SyncRunRecord } from '
 import {
   HERO_DETAIL_LOADING_DELAY_MS,
   computeHeroCoverFrameWidthPx,
+  deriveOverallSyncProgress,
   deriveSyncReleaseIdentityKey,
+  formatOverallSyncPct,
   getHeroSwapDurationMs,
   parseSyncStatusHeader,
   resolveActiveSyncTargetCover,
@@ -611,6 +613,163 @@ test('preserves structured runProgress counter during active transfers, parallel
   });
   assert.equal(mismatchedSystem.progressLabel, null);
 });
+
+test('formatOverallSyncPct formats sub-10% with 1 decimal, tiny ratios as <0.1%, and 10%+ as whole percentages', () => {
+  assert.equal(formatOverallSyncPct(0), '0%');
+  assert.equal(formatOverallSyncPct(0.04), '<0.1%');
+  assert.equal(formatOverallSyncPct((71 / 3569) * 100), '2.0%');
+  assert.equal(formatOverallSyncPct(9.94), '9.9%');
+  assert.equal(formatOverallSyncPct(10), '10%');
+  assert.equal(formatOverallSyncPct(42.4), '42%');
+  assert.equal(formatOverallSyncPct(99.8, false), '99%');
+  assert.equal(formatOverallSyncPct(100, true), '100%');
+});
+
+test('deriveOverallSyncProgress returns null when idle and derives large queue, system, single-item, and scan progress accurately', () => {
+  const idleHeader = parseSyncStatusHeader({
+    currentPhase: 'Idle',
+    activeRun: null,
+    activeTransfer: null,
+    parallelTransferCount: 0,
+  });
+  assert.equal(
+    deriveOverallSyncProgress({
+      activeRun: null,
+      parsedHeader: idleHeader,
+    }),
+    null,
+  );
+
+  // Large download queue: 71 of 3,569 games -> 2.0%
+  const queueRun = makeRun({ id: 150, triggerType: 'download', mode: 'full' });
+  const psxTransfer = makeTransfer({
+    itemId: 900,
+    itemTitle: 'Bust-A-Move 2: Arcade Edition',
+    systemName: 'psx-iso',
+  });
+  const queueHeader = parseSyncStatusHeader({
+    currentPhase: 'Downloading psx-iso / Bust-A-Move 2.7z',
+    activeRun: queueRun,
+    activeTransfer: psxTransfer,
+    parallelTransferCount: 2,
+    runProgress: { processed: 71, total: 3569, scope: 'queue', systemName: null },
+  });
+  const queueOverall = deriveOverallSyncProgress({
+    activeRun: queueRun,
+    runProgress: { processed: 71, total: 3569, scope: 'queue', systemName: null },
+    effectiveProgressLabel: queueHeader.progressLabel,
+    parsedHeader: queueHeader,
+    combinedTransfer: { pct: 81, bytesReceived: 466_000_000, totalBytes: 573_000_000 },
+  });
+  assert.ok(queueOverall);
+  assert.equal(queueOverall.scope, 'queue');
+  assert.equal(queueOverall.label, 'Overall queue progress');
+  assert.equal(queueOverall.countLabel, '71 of 3,569 games');
+  assert.equal(queueOverall.displayPct, '2.0%');
+  assert.equal(queueOverall.indeterminate, false);
+
+  // Single-item queue blends live byte progress instead of jumping 0% -> 100%
+  const singleOverall = deriveOverallSyncProgress({
+    activeRun: queueRun,
+    runProgress: { processed: 1, total: 1, scope: 'queue', systemName: null },
+    effectiveProgressLabel: '1/1',
+    parsedHeader: queueHeader,
+    combinedTransfer: { pct: 64, bytesReceived: 64_000_000, totalBytes: 100_000_000 },
+  });
+  assert.ok(singleOverall);
+  assert.equal(singleOverall.scope, 'single');
+  assert.equal(singleOverall.countLabel, '1 of 1 game');
+  assert.equal(singleOverall.displayPct, '64%');
+  assert.equal(singleOverall.indeterminate, false);
+
+  // Held post-transfer single-item run holds steady at 100%
+  const singleHeld = deriveOverallSyncProgress({
+    activeRun: queueRun,
+    runProgress: { processed: 1, total: 1, scope: 'queue', systemName: null },
+    effectiveProgressLabel: '1/1',
+    parsedHeader: queueHeader,
+    combinedTransfer: null,
+    heldTransferActive: true,
+  });
+  assert.ok(singleHeld);
+  assert.equal(singleHeld.displayPct, '100%');
+  assert.equal(singleHeld.pct, 100);
+
+  // System-scoped run progress formats console label cleanly
+  const fullRun = makeRun({ id: 151, triggerType: 'manual', mode: 'full' });
+  const sysHeader = parseSyncStatusHeader({
+    currentPhase: 'Downloading nds-roms / Dragon Quest IX.7z',
+    activeRun: fullRun,
+    activeTransfer: makeTransfer({ systemName: 'nds-roms' }),
+    parallelTransferCount: 1,
+    runProgress: { processed: 24, total: 100, scope: 'system', systemName: 'nds-roms' },
+  });
+  const sysOverall = deriveOverallSyncProgress({
+    activeRun: fullRun,
+    runProgress: { processed: 24, total: 100, scope: 'system', systemName: 'nds-roms' },
+    effectiveProgressLabel: sysHeader.progressLabel,
+    parsedHeader: sysHeader,
+  });
+  assert.ok(sysOverall);
+  assert.equal(sysOverall.scope, 'system');
+  assert.equal(sysOverall.label, 'Overall nds-roms progress');
+  assert.equal(sysOverall.countLabel, '24 of 100 games');
+  assert.equal(sysOverall.displayPct, '24%');
+
+  // Console/WP pagination fallback blends sub-page progress smoothly
+  const scanHeader = parseSyncStatusHeader({
+    currentPhase: 'Full Sync (2/4): snes-roms · WP page 2/4',
+    activeRun: fullRun,
+    activeTransfer: null,
+    parallelTransferCount: 0,
+  });
+  const scanOverall = deriveOverallSyncProgress({
+    activeRun: fullRun,
+    runProgress: null,
+    effectiveProgressLabel: scanHeader.progressLabel,
+    parsedHeader: scanHeader,
+  });
+  assert.ok(scanOverall);
+  assert.equal(scanOverall.scope, 'scan');
+  assert.equal(scanOverall.label, 'Indexing consoles');
+  assert.equal(scanOverall.countLabel, 'System 2 of 4 · Page 2/4');
+  assert.equal(scanOverall.displayPct, '38%');
+  assert.equal(scanOverall.indeterminate, false);
+
+  // Discovery without totals yet and stopping state return indeterminate models
+  const initHeader = parseSyncStatusHeader({
+    currentPhase: 'Authenticating with retrogametalk.com',
+    activeRun: fullRun,
+    activeTransfer: null,
+    parallelTransferCount: 0,
+  });
+  const authOverall = deriveOverallSyncProgress({
+    activeRun: fullRun,
+    runProgress: null,
+    effectiveProgressLabel: null,
+    parsedHeader: initHeader,
+  });
+  assert.ok(authOverall);
+  assert.equal(authOverall.indeterminate, true);
+  assert.equal(authOverall.label, 'Authenticating session…');
+
+  const stopHeader = parseSyncStatusHeader({
+    currentPhase: 'Stopping run #151...',
+    activeRun: fullRun,
+    activeTransfer: null,
+    parallelTransferCount: 0,
+  });
+  const stopOverall = deriveOverallSyncProgress({
+    activeRun: fullRun,
+    runProgress: null,
+    effectiveProgressLabel: null,
+    parsedHeader: stopHeader,
+  });
+  assert.ok(stopOverall);
+  assert.equal(stopOverall.scope, 'stopping');
+  assert.equal(stopOverall.indeterminate, true);
+});
+
 
 
 

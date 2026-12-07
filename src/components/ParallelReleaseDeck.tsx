@@ -230,7 +230,7 @@ export function ParallelReleaseDeck({
       <div className="flex items-center justify-between gap-3 text-[11px] font-mono text-crt-muted min-w-0">
         <div className="flex items-center gap-2 min-w-0">
           <span className="text-crt-text/90 font-medium whitespace-nowrap shrink-0 tabular-nums">
-            {cards.length} releases downloading
+            Downloading now ({cards.length})
           </span>
           <span aria-hidden="true" className="hidden lg:inline text-crt-border-strong">
             ·
@@ -457,7 +457,7 @@ export function ParallelReleaseDeck({
                       aria-valuemin={0}
                       aria-valuemax={100}
                       aria-valuenow={card.pct ?? undefined}
-                      className="h-1.5 w-full bg-crt-bg border border-crt-border rounded-sm overflow-hidden"
+                      className="h-1 w-full bg-crt-bg border border-crt-border/80 rounded-sm overflow-hidden"
                     >
                       {card.pct !== null ? (
                         <div
@@ -470,7 +470,7 @@ export function ParallelReleaseDeck({
                             } as CSSProperties
                           }
                           className={`h-full crt-deck-progress-fill ${
-                            isDryRun ? 'bg-crt-amber' : 'bg-crt-phosphor'
+                            isDryRun ? 'bg-crt-amber/85' : 'bg-crt-phosphor/85'
                           } crt-progress-beam ${
                             waveParams.active ? 'crt-progress-beam-wave' : ''
                           } transition-[width,opacity] duration-150 ease-out motion-reduce:transition-none`}
@@ -629,7 +629,7 @@ export function ParallelReleaseDeck({
                       </span>
                     )}
                   </div>
-                  <div className="h-1.5 w-full bg-crt-bg border border-crt-border rounded-sm overflow-hidden">
+                  <div className="h-1 w-full bg-crt-bg border border-crt-border/80 rounded-sm overflow-hidden">
                     {focusedCard.pct !== null ? (
                       <div
                         style={
@@ -637,10 +637,12 @@ export function ParallelReleaseDeck({
                             '--crt-progress-pct': `${Math.max(3, Math.min(100, focusedCard.pct))}%`,
                           } as CSSProperties
                         }
-                        className="h-full crt-deck-progress-fill bg-crt-phosphor transition-[width] duration-150"
+                        className={`h-full crt-deck-progress-fill ${
+                          isDryRun ? 'bg-crt-amber/85' : 'bg-crt-phosphor/85'
+                        } transition-[width] duration-150`}
                       />
                     ) : (
-                      <div className="h-full bg-crt-phosphor/75 crt-progress-indeterminate" />
+                      <div className="h-full bg-crt-phosphor/70 crt-progress-indeterminate" />
                     )}
                   </div>
                 </div>

@@ -624,4 +624,296 @@ export function deriveSyncReleaseIdentityKey(
  */
 export const HERO_DETAIL_LOADING_DELAY_MS = 250;
 
+export type OverallSyncProgressScope = 'queue' | 'system' | 'single' | 'scan' | 'stopping';
+
+export interface OverallSyncProgressModel {
+  scope: OverallSyncProgressScope;
+  label: string;
+  countLabel: string | null;
+  processed: number | null;
+  total: number | null;
+  pct: number | null;
+  displayPct: string | null;
+  indeterminate: boolean;
+  ariaLabel: string;
+}
+
+export function formatOverallSyncPct(pct: number, isComplete = false): string {
+  if (!Number.isFinite(pct) || pct <= 0) return '0%';
+  if (isComplete || pct >= 100) return '100%';
+  if (pct < 0.1) return '<0.1%';
+  if (pct < 10) return `${pct.toFixed(1)}%`;
+  return `${Math.min(99, Math.round(pct))}%`;
+}
+
+export function deriveOverallSyncProgress(params: {
+  activeRun: SyncRunRecord | null;
+  runProgress?: ActiveRunProgress | null;
+  effectiveProgressLabel?: string | null;
+  parsedHeader: ParsedSyncStatusHeader;
+  combinedTransfer?: {
+    pct: number;
+    bytesReceived: number;
+    totalBytes: number;
+  } | null;
+  heldTransferActive?: boolean;
+}): OverallSyncProgressModel | null {
+  const {
+    activeRun,
+    runProgress,
+    effectiveProgressLabel,
+    parsedHeader,
+    combinedTransfer,
+    heldTransferActive,
+  } = params;
+
+  if (!activeRun) return null;
+
+  if (parsedHeader.actionPrefix === 'Stopping') {
+    return {
+      scope: 'stopping',
+      label: 'Stopping sync…',
+      countLabel: null,
+      processed: null,
+      total: null,
+      pct: null,
+      displayPct: null,
+      indeterminate: true,
+      ariaLabel: 'Stopping sync',
+    };
+  }
+
+  const isQueueRun =
+    activeRun.triggerType === 'download' || activeRun.triggerType === 'retry';
+
+  const buildCountModel = (
+    rawProcessed: number,
+    rawTotal: number,
+    rawScope: 'queue' | 'system',
+    systemName: string | null,
+  ): OverallSyncProgressModel => {
+    const total = Math.max(1, Math.floor(rawTotal));
+    const processed = Math.max(0, Math.min(Math.floor(rawProcessed), total));
+    const unit = total === 1 ? 'game' : 'games';
+    const countLabel = `${processed.toLocaleString('en-US')} of ${total.toLocaleString('en-US')} ${unit}`;
+
+    const label =
+      rawScope === 'queue' || isQueueRun
+        ? 'Overall queue progress'
+        : systemName
+          ? `Overall ${systemName} progress`
+          : 'Overall sync progress';
+
+    // Single-item runs (e.g. downloading or retrying 1 game) blend live transfer byte progress
+    // so the main bar smoothly advances 0% -> 100% instead of sitting at 0% or jumping to 100%.
+    if (total === 1) {
+      if (heldTransferActive) {
+        const displayPct = '100%';
+        return {
+          scope: 'single',
+          label,
+          countLabel,
+          processed,
+          total,
+          pct: 100,
+          displayPct,
+          indeterminate: false,
+          ariaLabel: `${label}: ${countLabel} (${displayPct})`,
+        };
+      }
+      if (combinedTransfer) {
+        if (combinedTransfer.totalBytes > 0) {
+          const livePct = Math.max(
+            0,
+            Math.min(100, (combinedTransfer.bytesReceived / combinedTransfer.totalBytes) * 100),
+          );
+          const isDone = livePct >= 100;
+          const displayPct = formatOverallSyncPct(livePct, isDone);
+          return {
+            scope: 'single',
+            label,
+            countLabel,
+            processed,
+            total,
+            pct: livePct,
+            displayPct,
+            indeterminate: false,
+            ariaLabel: `${label}: ${countLabel} (${displayPct})`,
+          };
+        }
+        return {
+          scope: 'single',
+          label,
+          countLabel,
+          processed,
+          total,
+          pct: null,
+          displayPct: null,
+          indeterminate: true,
+          ariaLabel: `${label}: ${countLabel}`,
+        };
+      }
+      const rawPct = (processed / total) * 100;
+      const isDone = processed >= total;
+      const displayPct = formatOverallSyncPct(rawPct, isDone);
+      return {
+        scope: 'single',
+        label,
+        countLabel,
+        processed,
+        total,
+        pct: rawPct,
+        displayPct,
+        indeterminate: false,
+        ariaLabel: `${label}: ${countLabel} (${displayPct})`,
+      };
+    }
+
+    const rawPct = Math.max(0, Math.min(100, (processed / total) * 100));
+    const isDone = processed >= total;
+    const displayPct = formatOverallSyncPct(rawPct, isDone);
+    const scope: OverallSyncProgressScope = rawScope === 'queue' || isQueueRun ? 'queue' : 'system';
+    return {
+      scope,
+      label,
+      countLabel,
+      processed,
+      total,
+      pct: rawPct,
+      displayPct,
+      indeterminate: false,
+      ariaLabel: `${label}: ${countLabel} (${displayPct})`,
+    };
+  };
+
+  // 1. Prefer structured server runProgress whenever total > 0
+  if (runProgress && Number.isFinite(runProgress.total) && runProgress.total > 0) {
+    return buildCountModel(
+      runProgress.processed,
+      runProgress.total,
+      runProgress.scope,
+      runProgress.systemName ?? parsedHeader.systemName,
+    );
+  }
+
+  // 2. Fallback to parsed progress label (e.g., "71/3569", "System 2/36 · WP 3/12", "WP 2/5")
+  const labelText = (effectiveProgressLabel || '').trim();
+  if (labelText) {
+    const sysWpMatch = labelText.match(
+      /^System\s+(\d+)\/(\d+)(?:\s*·\s*WP\s+(\d+)\/(\d+))?$/i,
+    );
+    if (sysWpMatch) {
+      const sysProcessed = Number(sysWpMatch[1]);
+      const sysTotal = Number(sysWpMatch[2]);
+      const wpProcessed = sysWpMatch[3] ? Number(sysWpMatch[3]) : null;
+      const wpTotal = sysWpMatch[4] ? Number(sysWpMatch[4]) : null;
+      if (Number.isFinite(sysTotal) && sysTotal > 0) {
+        const clampedSys = Math.max(0, Math.min(sysProcessed, sysTotal));
+        let pct: number;
+        let isDone = false;
+        if (wpProcessed !== null && wpTotal !== null && wpTotal > 0) {
+          const wpFrac = Math.max(0, Math.min(1, wpProcessed / wpTotal));
+          pct = Math.max(0, Math.min(100, (((Math.max(1, clampedSys) - 1) + wpFrac) / sysTotal) * 100));
+          isDone = clampedSys >= sysTotal && wpProcessed >= wpTotal;
+        } else {
+          pct = Math.max(0, Math.min(100, (clampedSys / sysTotal) * 100));
+          isDone = clampedSys >= sysTotal;
+        }
+        const isDelta = parsedHeader.actionPrefix === 'Checking';
+        const label = isDelta ? 'Checking consoles for updates' : 'Indexing consoles';
+        const countLabel =
+          wpProcessed !== null && wpTotal !== null && wpTotal > 0
+            ? `System ${clampedSys.toLocaleString('en-US')} of ${sysTotal.toLocaleString('en-US')} · Page ${wpProcessed}/${wpTotal}`
+            : `System ${clampedSys.toLocaleString('en-US')} of ${sysTotal.toLocaleString('en-US')}`;
+        const displayPct = formatOverallSyncPct(pct, isDone);
+        return {
+          scope: 'scan',
+          label,
+          countLabel,
+          processed: clampedSys,
+          total: sysTotal,
+          pct,
+          displayPct,
+          indeterminate: false,
+          ariaLabel: `${label}: ${countLabel} (${displayPct})`,
+        };
+      }
+    }
+
+    const wpOnlyMatch = labelText.match(/^WP\s+(\d+)\/(\d+)$/i);
+    if (wpOnlyMatch) {
+      const wpProcessed = Number(wpOnlyMatch[1]);
+      const wpTotal = Number(wpOnlyMatch[2]);
+      if (Number.isFinite(wpTotal) && wpTotal > 0) {
+        const clampedWp = Math.max(0, Math.min(wpProcessed, wpTotal));
+        const pct = Math.max(0, Math.min(100, (clampedWp / wpTotal) * 100));
+        const isDone = clampedWp >= wpTotal;
+        const isDelta = parsedHeader.actionPrefix === 'Checking';
+        const label = isDelta
+          ? parsedHeader.systemName
+            ? `Checking ${parsedHeader.systemName} catalog`
+            : 'Checking catalog'
+          : parsedHeader.systemName
+            ? `Indexing ${parsedHeader.systemName} catalog`
+            : 'Indexing catalog';
+        const countLabel = `Page ${clampedWp.toLocaleString('en-US')} of ${wpTotal.toLocaleString('en-US')}`;
+        const displayPct = formatOverallSyncPct(pct, isDone);
+        return {
+          scope: 'scan',
+          label,
+          countLabel,
+          processed: clampedWp,
+          total: wpTotal,
+          pct,
+          displayPct,
+          indeterminate: false,
+          ariaLabel: `${label}: ${countLabel} (${displayPct})`,
+        };
+      }
+    }
+
+    const ratioMatch = labelText.match(/^(\d+)\/(\d+)$/);
+    if (ratioMatch) {
+      const processed = Number(ratioMatch[1]);
+      const total = Number(ratioMatch[2]);
+      if (Number.isFinite(total) && total > 0) {
+        return buildCountModel(
+          processed,
+          total,
+          isQueueRun ? 'queue' : 'system',
+          parsedHeader.systemName,
+        );
+      }
+    }
+  }
+
+  // 3. Indeterminate discovery / handshake / preparing phase
+  let indeterminateLabel = isQueueRun ? 'Preparing download queue…' : 'Preparing sync…';
+  if (parsedHeader.actionPrefix === 'Authenticating') {
+    indeterminateLabel = 'Authenticating session…';
+  } else if (parsedHeader.actionPrefix === 'Initializing') {
+    indeterminateLabel = 'Initializing run…';
+  } else if (parsedHeader.actionPrefix === 'Checking') {
+    indeterminateLabel = 'Checking catalog for updates…';
+  } else if (
+    parsedHeader.actionPrefix === 'Enumerating' ||
+    parsedHeader.actionPrefix === 'Scanning'
+  ) {
+    indeterminateLabel = 'Scanning catalog…';
+  }
+
+  return {
+    scope: 'scan',
+    label: indeterminateLabel,
+    countLabel: null,
+    processed: null,
+    total: null,
+    pct: null,
+    displayPct: null,
+    indeterminate: true,
+    ariaLabel: indeterminateLabel,
+  };
+}
+
+
 

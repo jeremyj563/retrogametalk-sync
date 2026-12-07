@@ -70,6 +70,7 @@ import {
   type ActiveSyncTargetCover,
   HERO_DETAIL_LOADING_DELAY_MS,
   computeHeroCoverFrameWidthPx,
+  deriveOverallSyncProgress,
   deriveSyncReleaseIdentityKey,
   getHeroSwapDurationMs,
   parseSyncStatusHeader,
@@ -1559,15 +1560,141 @@ export function OverviewPanel({
       slowLoadingDetailId === activeSyncTargetCover.itemId,
   );
 
+  const overallSyncProgress = useMemo(
+    () =>
+      deriveOverallSyncProgress({
+        activeRun: status.activeRun,
+        runProgress: status.runProgress ?? null,
+        effectiveProgressLabel: effectiveSystemProgress,
+        parsedHeader: parsedSyncHeader,
+        combinedTransfer: combinedTransfer
+          ? {
+              pct: combinedTransfer.pct ?? 0,
+              bytesReceived: combinedTransfer.bytesReceived,
+              totalBytes: combinedTransfer.totalBytes ?? 0,
+            }
+          : null,
+        heldTransferActive: Boolean(heldTransferForActiveRun),
+      }),
+    [
+      status.activeRun,
+      status.runProgress,
+      effectiveSystemProgress,
+      parsedSyncHeader,
+      combinedTransfer,
+      heldTransferForActiveRun,
+    ],
+  );
+
+  const detailsToggleButton = (
+    <button
+      type="button"
+      onClick={() => setTransferDetailsOpen((prev) => !prev)}
+      aria-expanded={transferDetailsOpen}
+      aria-controls="sync-transfer-details-drawer"
+      className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded-sm border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+        transferDetailsOpen
+          ? isDryRunActive
+            ? 'bg-crt-elevated border-crt-amber/60 text-crt-amber'
+            : 'bg-crt-elevated border-crt-border-strong text-crt-phosphor'
+          : 'bg-crt-bg/80 border-crt-border text-crt-muted hover:text-crt-text hover:border-crt-border-strong'
+      }`}
+    >
+      <span>Details</span>
+      {transferDetailsOpen ? (
+        <ChevronUp className="h-3 w-3 shrink-0" />
+      ) : (
+        <ChevronDown className="h-3 w-3 shrink-0" />
+      )}
+    </button>
+  );
+
+  // Compact 1-line summary below ParallelReleaseDeck — avoids a competing second full-width progress bar
+  const activeBatchSummaryRow = combinedTransfer ? (
+    <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs font-mono min-w-0">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-crt-muted tabular-nums min-w-0">
+        <span className="inline-flex items-center gap-1.5 text-crt-text/80 font-medium whitespace-nowrap">
+          <Download
+            className={`h-3.5 w-3.5 shrink-0 ${
+              isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor/85'
+            }`}
+          />
+          <span>Active batch:</span>
+        </span>
+        <span
+          className={
+            !(combinedTransfer.bytesReceived > 0 || combinedTransfer.totalBytes) &&
+            combinedTransfer.statusLabel &&
+            combinedTransfer.statusLabel !== 'Connecting…'
+              ? 'text-crt-amber cursor-help'
+              : combinedTransfer.statusDetail
+                ? 'cursor-help text-crt-text/90'
+                : 'text-crt-text/90'
+          }
+          title={
+            !(combinedTransfer.bytesReceived > 0 || combinedTransfer.totalBytes)
+              ? combinedTransfer.statusDetail || undefined
+              : undefined
+          }
+        >
+          {combinedTransfer.bytesReceived > 0 || combinedTransfer.totalBytes
+            ? `${formatBytes(combinedTransfer.bytesReceived)}${
+                combinedTransfer.totalBytes ? ` / ${formatBytes(combinedTransfer.totalBytes)}` : ''
+              }`
+            : combinedTransfer.statusLabel || 'Connecting…'}
+        </span>
+        {combinedTransfer.pct !== null && (
+          <span
+            className={`font-semibold ${
+              isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor/90'
+            }`}
+          >
+            ({combinedTransfer.pct}%)
+          </span>
+        )}
+        <span aria-hidden="true" className="hidden sm:inline text-crt-border-strong">
+          ·
+        </span>
+        <span className="hidden sm:inline whitespace-nowrap">
+          {combinedTransfer.workerCount}{' '}
+          {combinedTransfer.workerCount === 1 ? 'worker' : 'workers'}
+          {combinedTransfer.totalChunks > 1 ? ` · ${combinedTransfer.totalChunks} chunks` : ''}
+        </span>
+      </div>
+
+      {detailsToggleButton}
+    </div>
+  ) : heldTransferForActiveRun ? (
+    <div className="flex items-center justify-between gap-3 text-xs font-mono min-w-0">
+      <div className="flex items-center gap-1.5 text-crt-muted min-w-0">
+        <CheckCircle2 className="h-3.5 w-3.5 text-crt-phosphor/80 shrink-0" />
+        <span className="truncate text-crt-text/85">
+          {isLiveSyncRun ? 'Saved — queuing next…' : 'Sync transfer complete'}
+        </span>
+        {heldTransferForActiveRun.bytes > 0 && (
+          <span className="hidden sm:inline tabular-nums whitespace-nowrap text-crt-muted">
+            · {formatBytes(heldTransferForActiveRun.bytes)}
+          </span>
+        )}
+      </div>
+      {detailsToggleButton}
+    </div>
+  ) : null;
+
+  // Subordinate single-release transfer indicator (slim h-1 track under active cover showcase)
   const transferProgressBarBlock = combinedTransfer ? (
-    <div className="space-y-2">
+    <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-3 h-5 text-xs font-mono min-w-0">
         <div className="flex items-center gap-1.5 text-crt-muted min-w-0">
-          <Download className="h-3.5 w-3.5 text-crt-phosphor shrink-0" />
+          <Download
+            className={`h-3.5 w-3.5 shrink-0 ${
+              isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor/85'
+            }`}
+          />
           <span className="text-crt-text/85 font-medium truncate">
             {hasMultipleParallelTransfers
-              ? `Combined progress (${combinedTransfer.workerCount} active)`
-              : 'Transfer progress'}
+              ? `Current release (${combinedTransfer.workerCount} files)`
+              : 'Current file'}
           </span>
         </div>
 
@@ -1594,54 +1721,31 @@ export function OverviewPanel({
                 }`
               : combinedTransfer.statusLabel || 'Connecting…'}
           </span>
-          {combinedTransfer.bytesPerSec > 0 && (
-            <>
-              <span aria-hidden="true" className="hidden sm:inline text-crt-border-strong">
-                ·
-              </span>
-              <span className="hidden sm:inline">
-                {formatBytes(combinedTransfer.bytesPerSec)}/s
-              </span>
-            </>
-          )}
           {combinedTransfer.pct !== null && (
             <>
               <span aria-hidden="true" className="text-crt-border-strong">
                 ·
               </span>
-              <span className="text-crt-phosphor font-semibold inline-block min-w-[3.5ch] text-right">
+              <span
+                className={`font-semibold inline-block min-w-[3.5ch] text-right ${
+                  isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor/90'
+                }`}
+              >
                 {combinedTransfer.pct}%
               </span>
             </>
           )}
-          <button
-            type="button"
-            onClick={() => setTransferDetailsOpen((prev) => !prev)}
-            aria-expanded={transferDetailsOpen}
-            aria-controls="sync-transfer-details-drawer"
-            className={`ml-0.5 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded-sm border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              transferDetailsOpen
-                ? 'bg-crt-elevated border-crt-border-strong text-crt-phosphor'
-                : 'bg-crt-bg/80 border-crt-border text-crt-muted hover:text-crt-text hover:border-crt-border-strong'
-            }`}
-          >
-            <span>Details</span>
-            {transferDetailsOpen ? (
-              <ChevronUp className="h-3 w-3 shrink-0" />
-            ) : (
-              <ChevronDown className="h-3 w-3 shrink-0" />
-            )}
-          </button>
+          <span className="ml-0.5">{detailsToggleButton}</span>
         </div>
       </div>
 
       <div
         role="progressbar"
-        aria-label={`Combined download progress for ${displayedSyncSubject}`}
+        aria-label={`Current release download progress for ${displayedSyncSubject}`}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={combinedTransfer.pct ?? undefined}
-        className="h-1.5 w-full bg-crt-bg border border-crt-border rounded-sm overflow-hidden"
+        className="h-1 w-full bg-crt-bg border border-crt-border/80 rounded-sm overflow-hidden"
       >
         {combinedTransfer.pct !== null ? (
           <div
@@ -1653,14 +1757,20 @@ export function OverviewPanel({
                   } as CSSProperties)
                 : undefined
             }
-            className={`h-full bg-crt-phosphor crt-progress-beam ${
+            className={`h-full ${
+              isDryRunActive ? 'bg-crt-amber/85' : 'bg-crt-phosphor/85'
+            } crt-progress-beam ${
               combinedWaveParams.active ? 'crt-progress-beam-wave' : ''
             } transition-[width,opacity] duration-150 ease-out motion-reduce:transition-none ${
               PROGRESS_WIDTH_CLASSES[Math.max(3, Math.min(100, combinedTransfer.pct))]
             }`}
           />
         ) : unknownSizeGraceElapsed ? (
-          <div className="h-full bg-crt-phosphor crt-progress-indeterminate" />
+          <div
+            className={`h-full ${
+              isDryRunActive ? 'bg-crt-amber/80' : 'bg-crt-phosphor/80'
+            } crt-progress-indeterminate`}
+          />
         ) : (
           <div
             key={`handshake-${status.activeRun?.id ?? 'active'}`}
@@ -1671,7 +1781,9 @@ export function OverviewPanel({
                   } as CSSProperties)
                 : undefined
             }
-            className={`h-full bg-crt-phosphor/75 crt-progress-beam ${
+            className={`h-full ${
+              isDryRunActive ? 'bg-crt-amber/70' : 'bg-crt-phosphor/70'
+            } crt-progress-beam ${
               combinedWaveParams.active ? 'crt-progress-beam-wave' : ''
             } transition-opacity duration-150 motion-reduce:transition-none ${PROGRESS_WIDTH_CLASSES[4]}`}
           />
@@ -1679,7 +1791,7 @@ export function OverviewPanel({
       </div>
     </div>
   ) : heldTransferForActiveRun ? (
-    <div className="space-y-2">
+    <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-3 h-5 text-xs font-mono min-w-0">
         <div className="flex items-center gap-1.5 text-crt-text/90 min-w-0">
           <CheckCircle2 className="h-3.5 w-3.5 text-crt-phosphor/80 shrink-0" />
@@ -1699,24 +1811,7 @@ export function OverviewPanel({
           <span className="text-crt-phosphor/80 font-semibold inline-block min-w-[3.5ch] text-right">
             100%
           </span>
-          <button
-            type="button"
-            onClick={() => setTransferDetailsOpen((prev) => !prev)}
-            aria-expanded={transferDetailsOpen}
-            aria-controls="sync-transfer-details-drawer"
-            className={`ml-0.5 inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded-sm border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              transferDetailsOpen
-                ? 'bg-crt-elevated border-crt-border-strong text-crt-phosphor'
-                : 'bg-crt-bg/80 border-crt-border text-crt-muted hover:text-crt-text hover:border-crt-border-strong'
-            }`}
-          >
-            <span>Details</span>
-            {transferDetailsOpen ? (
-              <ChevronUp className="h-3 w-3 shrink-0" />
-            ) : (
-              <ChevronDown className="h-3 w-3 shrink-0" />
-            )}
-          </button>
+          <span className="ml-0.5">{detailsToggleButton}</span>
         </div>
       </div>
 
@@ -1726,7 +1821,7 @@ export function OverviewPanel({
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={100}
-        className="h-1.5 w-full bg-crt-bg border border-crt-border rounded-sm overflow-hidden"
+        className="h-1 w-full bg-crt-bg border border-crt-border/80 rounded-sm overflow-hidden"
       >
         <div
           key={heldTransferForActiveRun.fileKey}
@@ -1737,7 +1832,7 @@ export function OverviewPanel({
       </div>
     </div>
   ) : (
-    <div className="space-y-2">
+    <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-3 h-5 text-xs font-mono min-w-0">
         <div className="flex items-center gap-1.5 text-crt-muted min-w-0">
           <Activity className="h-3.5 w-3.5 text-crt-phosphor/80 shrink-0" />
@@ -1761,7 +1856,7 @@ export function OverviewPanel({
         aria-label="Preparing repository transfer"
         aria-valuemin={0}
         aria-valuemax={100}
-        className="h-1.5 w-full bg-crt-bg border border-crt-border rounded-sm overflow-hidden"
+        className="h-1 w-full bg-crt-bg border border-crt-border/80 rounded-sm overflow-hidden"
       >
         {isLiveSyncRun ? (
           <div className="h-full bg-crt-phosphor/65 crt-progress-indeterminate" />
@@ -1971,108 +2066,240 @@ export function OverviewPanel({
             </div>
 
             <div className="relative z-10 min-w-0">
-              {/* Tier 1: Clean Unboxed Telemetry Eyebrow (Zero-Pill Metadata) */}
-              <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs font-mono min-w-0">
-                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 min-w-0">
-                  <span
-                    className={`inline-flex items-center gap-1.5 font-medium whitespace-nowrap shrink-0 ${
-                      status.activeRun
-                        ? `${isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor'} crt-phase-sync-active`
-                        : 'text-crt-muted'
-                    }`}
-                  >
-                    <LivingNavIcon section="monitor" className="h-3.5 w-3.5 shrink-0" />
-                    <span>
-                      {status.activeRun
-                        ? `${isDryRunActive ? 'Dry Run Active' : 'Sync Active'} · Run #${status.activeRun.id}`
-                        : 'Standby'}
-                    </span>
-                  </span>
+              {/* Tier 1: Command Header, Hero Aggregated Speed Readout & Dominant Overall Progress Bar */}
+              {status.activeRun ? (
+                <div className="space-y-3.5 min-w-0">
+                  <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-x-4 gap-y-2 min-w-0">
+                    {/* Left: Run Identity & Secondary Elapsed / Disk Telemetry */}
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs font-mono min-w-0">
+                        <span
+                          className={`inline-flex items-center gap-1.5 font-medium whitespace-nowrap shrink-0 ${
+                            isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor'
+                          } crt-phase-sync-active`}
+                        >
+                          <LivingNavIcon section="monitor" className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            {`${isDryRunActive ? 'Dry Run Active' : 'Sync Active'} · Run #${status.activeRun.id}`}
+                          </span>
+                        </span>
 
-                  {parsedSyncHeader.syncType && (
-                    <>
-                      <span aria-hidden="true" className="text-crt-border-strong select-none">
-                        ·
-                      </span>
-                      <span className="text-crt-muted font-medium whitespace-nowrap shrink-0">
-                        {parsedSyncHeader.syncType}
-                      </span>
-                    </>
-                  )}
+                        {parsedSyncHeader.syncType && (
+                          <>
+                            <span aria-hidden="true" className="text-crt-border-strong select-none">
+                              ·
+                            </span>
+                            <span className="text-crt-muted font-medium whitespace-nowrap shrink-0">
+                              {parsedSyncHeader.syncType}
+                            </span>
+                          </>
+                        )}
 
-                  {parsedSyncHeader.systemName && (
-                    <>
-                      <span aria-hidden="true" className="text-crt-border-strong select-none">
-                        ·
-                      </span>
-                      <span className="text-crt-text font-semibold truncate">
-                        {parsedSyncHeader.systemName}
-                      </span>
-                    </>
-                  )}
+                        {parsedSyncHeader.systemName && (
+                          <>
+                            <span aria-hidden="true" className="text-crt-border-strong select-none">
+                              ·
+                            </span>
+                            <span className="text-crt-text font-semibold truncate">
+                              {parsedSyncHeader.systemName}
+                            </span>
+                          </>
+                        )}
 
-                  {effectiveSystemProgress && (
-                    <>
-                      <span aria-hidden="true" className="text-crt-border-strong select-none">
-                        ·
-                      </span>
-                      <span
-                        className={`font-medium tabular-nums whitespace-nowrap shrink-0 ${
-                          isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor'
+                        {effectiveSystemProgress && !overallSyncProgress?.countLabel && (
+                          <>
+                            <span aria-hidden="true" className="text-crt-border-strong select-none">
+                              ·
+                            </span>
+                            <span
+                              className={`font-medium tabular-nums whitespace-nowrap shrink-0 ${
+                                isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor'
+                              }`}
+                            >
+                              {effectiveSystemProgress}
+                            </span>
+                          </>
+                        )}
+                      </div>
+
+                      <div className="text-xs font-mono text-crt-muted tabular-nums truncate">
+                        {formatRunDuration(status.activeRun.startedAt, null)} elapsed
+                        {status.activeRun.downloadedCount > 0
+                          ? ` · ${status.activeRun.downloadedCount.toLocaleString('en-US')} downloaded`
+                          : ''}
+                        {queueDiskProjection.hasEstimate && (
+                          <>
+                            {' · '}
+                            <span
+                              title={`Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)}${
+                                queueDiskProjection.queuedUnsizedItems > 0
+                                  ? ` (${queueDiskProjection.queuedSizedItems}/${queueDiskProjection.queuedItems} sized)`
+                                  : ''
+                              } · Projected archive: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}${
+                                queueDiskProjection.projectedFreeBytes !== null
+                                  ? queueDiskProjection.projectedFreeBytes < 0
+                                    ? ` · Exceeds free space by ~${formatBytes(Math.abs(queueDiskProjection.projectedFreeBytes))}`
+                                    : ` · Projected free: ~${formatBytes(queueDiskProjection.projectedFreeBytes)}`
+                                  : ''
+                              }`}
+                              className={
+                                queueDiskProjection.severity === 'exceeds'
+                                  ? 'text-crt-crimson font-semibold'
+                                  : queueDiskProjection.severity === 'tight'
+                                    ? 'text-crt-amber'
+                                    : 'text-crt-muted'
+                              }
+                            >
+                              ~{formatBytes(queueDiskProjection.queuedRemainingBytes)} left
+                              {queueDiskProjection.shortfallBytes > 0
+                                ? ` (short ~${formatBytes(queueDiskProjection.shortfallBytes)})`
+                                : ''}
+                            </span>
+                          </>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Right: Hero Aggregated Download Speed Readout */}
+                    <div className="shrink-0 flex sm:flex-col items-baseline sm:items-end justify-between sm:justify-start gap-2 sm:gap-1 sm:text-right">
+                      <div
+                        className={`font-display leading-none font-bold tracking-tight tabular-nums min-w-[9ch] sm:text-right whitespace-nowrap ${
+                          combinedTransfer && combinedTransfer.bytesPerSec > 0
+                            ? `text-2xl sm:text-[28px] ${
+                                isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor'
+                              }`
+                            : combinedTransfer &&
+                                combinedTransfer.statusLabel &&
+                                combinedTransfer.statusLabel !== 'Connecting…'
+                              ? 'text-lg sm:text-xl text-crt-amber'
+                              : isDryRunActive
+                                ? 'text-lg sm:text-xl text-crt-amber'
+                                : heldTransferForActiveRun
+                                  ? 'text-lg sm:text-xl text-crt-phosphor/85'
+                                  : 'text-lg sm:text-xl text-crt-muted'
                         }`}
+                        title={
+                          combinedTransfer &&
+                          combinedTransfer.bytesPerSec === 0 &&
+                          combinedTransfer.statusDetail
+                            ? combinedTransfer.statusDetail
+                            : undefined
+                        }
                       >
-                        {effectiveSystemProgress}
-                      </span>
-                    </>
+                        {combinedTransfer && combinedTransfer.bytesPerSec > 0
+                          ? `${formatBytes(combinedTransfer.bytesPerSec)}/s`
+                          : combinedTransfer
+                            ? combinedTransfer.statusLabel || 'Connecting…'
+                            : heldTransferForActiveRun
+                              ? 'Saved'
+                              : isDryRunActive
+                                ? 'Dry Run'
+                                : parsedSyncHeader.actionPrefix === 'Stopping'
+                                  ? 'Stopping…'
+                                  : 'Scanning…'}
+                      </div>
+                      <div className="text-[11px] font-mono text-crt-muted tabular-nums whitespace-nowrap">
+                        {combinedTransfer
+                          ? `Total speed · ${combinedTransfer.workerCount} active${
+                              combinedTransfer.totalChunks > 1
+                                ? ` · ${combinedTransfer.totalChunks} chunks`
+                                : ''
+                            }`
+                          : heldTransferForActiveRun
+                            ? 'Queuing next release'
+                            : isDryRunActive
+                              ? 'Preview only · no downloads'
+                              : parsedSyncHeader.actionPrefix === 'Stopping'
+                                ? 'Finishing active step'
+                                : 'Discovering catalog'}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Dominant Primary Overall Progress Bar */}
+                  {overallSyncProgress && (
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 min-w-0">
+                        <span className="text-xs font-mono font-medium text-crt-text/90 truncate">
+                          {overallSyncProgress.label}
+                        </span>
+                        <div className="flex items-baseline gap-2.5 tabular-nums whitespace-nowrap shrink-0">
+                          {overallSyncProgress.countLabel && (
+                            <span className="text-xs font-mono text-crt-muted">
+                              {overallSyncProgress.countLabel}
+                            </span>
+                          )}
+                          {overallSyncProgress.displayPct && (
+                            <span
+                              className={`text-sm font-mono font-bold inline-block min-w-[4.5ch] text-right ${
+                                isDryRunActive ? 'text-crt-amber' : 'text-crt-phosphor'
+                              }`}
+                            >
+                              {overallSyncProgress.displayPct}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      <div
+                        role="progressbar"
+                        aria-label={overallSyncProgress.ariaLabel}
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={
+                          overallSyncProgress.pct !== null
+                            ? Math.round(overallSyncProgress.pct)
+                            : undefined
+                        }
+                        className="h-2.5 w-full bg-crt-bg border border-crt-border-strong/80 rounded-sm overflow-hidden"
+                      >
+                        {!overallSyncProgress.indeterminate && overallSyncProgress.pct !== null ? (
+                          <div
+                            key={`overall-${status.activeRun.id}`}
+                            style={
+                              combinedWaveParams.active
+                                ? ({
+                                    '--crt-wave-duration': `${combinedWaveParams.progressWaveDurationSec}s`,
+                                  } as CSSProperties)
+                                : undefined
+                            }
+                            className={`h-full ${
+                              isDryRunActive ? 'bg-crt-amber' : 'bg-crt-phosphor'
+                            } crt-progress-beam ${
+                              combinedWaveParams.active ? 'crt-progress-beam-wave' : ''
+                            } transition-[width,opacity] duration-150 ease-out motion-reduce:transition-none ${
+                              PROGRESS_WIDTH_CLASSES[
+                                overallSyncProgress.pct <= 0
+                                  ? 0
+                                  : Math.max(2, Math.min(100, Math.round(overallSyncProgress.pct)))
+                              ]
+                            }`}
+                          />
+                        ) : (
+                          <div
+                            className={`h-full ${
+                              isDryRunActive ? 'bg-crt-amber/85' : 'bg-crt-phosphor/85'
+                            } crt-progress-indeterminate`}
+                          />
+                        )}
+                      </div>
+                    </div>
                   )}
                 </div>
-
-                {status.activeRun ? (
-                  <span className="text-crt-muted tabular-nums truncate">
-                    {formatRunDuration(status.activeRun.startedAt, null)} elapsed
-                    {status.activeRun.downloadedCount > 0
-                      ? ` · ${status.activeRun.downloadedCount} downloaded`
-                      : ''}
-                    {queueDiskProjection.hasEstimate && (
-                      <>
-                        {' · '}
-                        <span
-                          title={`Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)}${
-                            queueDiskProjection.queuedUnsizedItems > 0
-                              ? ` (${queueDiskProjection.queuedSizedItems}/${queueDiskProjection.queuedItems} sized)`
-                              : ''
-                          } · Projected archive: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}${
-                            queueDiskProjection.projectedFreeBytes !== null
-                              ? queueDiskProjection.projectedFreeBytes < 0
-                                ? ` · Exceeds free space by ~${formatBytes(Math.abs(queueDiskProjection.projectedFreeBytes))}`
-                                : ` · Projected free: ~${formatBytes(queueDiskProjection.projectedFreeBytes)}`
-                              : ''
-                          }`}
-                          className={
-                            queueDiskProjection.severity === 'exceeds'
-                              ? 'text-crt-crimson font-semibold'
-                              : queueDiskProjection.severity === 'tight'
-                                ? 'text-crt-amber'
-                                : 'text-crt-muted'
-                          }
-                        >
-                          ~{formatBytes(queueDiskProjection.queuedRemainingBytes)} left
-                          {queueDiskProjection.shortfallBytes > 0
-                            ? ` (short ~${formatBytes(queueDiskProjection.shortfallBytes)})`
-                            : ''}
-                        </span>
-                      </>
-                    )}
+              ) : (
+                <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs font-mono min-w-0">
+                  <span className="inline-flex items-center gap-1.5 font-medium whitespace-nowrap shrink-0 text-crt-muted">
+                    <LivingNavIcon section="monitor" className="h-3.5 w-3.5 shrink-0" />
+                    <span>Standby</span>
                   </span>
-                ) : (
                   <EphemeralInlineNotice
                     message={!editingCutoff ? cutoffSavedNotice : null}
                     tone="phosphor"
                     autoDismissMs={3500}
                     onDismiss={() => setCutoffSavedNotice(null)}
                   />
-                )}
-              </div>
+                </div>
+              )}
 
               {/* Tier 2: Parallel Release Deck (2+ distinct releases) or Single-Release Hero Showcase */}
               {showParallelReleaseDeck ? (
@@ -2087,14 +2314,14 @@ export function OverviewPanel({
                     onFocusCard={setFocusedDeckReleaseKey}
                     onInspectItem={openSyncItemDetail}
                   />
-                  {isTransferBayOpen && transferProgressBarBlock && (
+                  {isTransferBayOpen && activeBatchSummaryRow && (
                     <div className="mt-3 pt-2.5 border-t border-crt-border/60">
-                      {transferProgressBarBlock}
+                      {activeBatchSummaryRow}
                     </div>
                   )}
                 </>
               ) : activeSyncTargetCover ? (
-                <div className="mt-3 pt-3.5 border-t border-crt-border/70 flex items-stretch gap-4 min-w-0">
+                <div className="mt-3.5 pt-3.5 border-t border-crt-border/70 flex items-stretch gap-4 min-w-0">
                   <SyncTargetCoverThumbnail
                     target={activeSyncTargetCover}
                     isDryRun={isDryRunActive}
@@ -2196,7 +2423,7 @@ export function OverviewPanel({
                 <>
                   <h1
                     title={status.currentPhase}
-                    className="mt-2.5 pt-2.5 border-t border-crt-border/70 min-w-0"
+                    className="mt-3 pt-3 border-t border-crt-border/70 min-w-0"
                   >
                     <span className="flex flex-wrap items-baseline gap-x-2.5 gap-y-1 min-w-0">
                       {parsedSyncHeader.actionPrefix && (
@@ -2247,7 +2474,7 @@ export function OverviewPanel({
                     }`}
                   >
                     <div className="crt-accordion-inner">
-                      <div className="pt-3.5 mt-3 border-t border-crt-border/70">
+                      <div className="pt-3 mt-3 border-t border-crt-border/70">
                         {transferProgressBarBlock}
                       </div>
                     </div>
@@ -2255,7 +2482,7 @@ export function OverviewPanel({
                 </>
               )}
 
-              {/* Full-Width Collapsible Transfer Details Drawer (starts collapsed every visit) */}
+              {/* Tier 3: Compact Recessed, Bar-Free Transfer Breakdown Table (starts collapsed every visit) */}
               {isTransferBayOpen && (combinedTransfer || heldTransferForActiveRun) && (
                 <div
                   id="sync-transfer-details-drawer"
@@ -2267,240 +2494,218 @@ export function OverviewPanel({
                   }`}
                 >
                   <div className="crt-accordion-inner">
-                    <div className="pt-3 mt-3.5 border-t border-crt-border/70 space-y-2.5">
-                        {combinedTransfer ? (
-                          <>
-                            {hasMultipleParallelTransfers && (
-                              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono text-crt-muted tabular-nums">
-                                <span>
-                                  {combinedTransfer.workerCount} parallel workers
-                                  {combinedTransfer.totalChunks > 1
-                                    ? ` · ${combinedTransfer.totalChunks} chunks total`
-                                    : ''}
-                                </span>
-                                {combinedTransfer.bytesPerSec > 0 && (
-                                  <span className="text-crt-phosphor/90">
-                                    {formatBytes(combinedTransfer.bytesPerSec)}/s combined
-                                  </span>
-                                )}
-                              </div>
-                            )}
+                    <div className="mt-2.5 rounded-sm border border-crt-border/70 bg-crt-bg/55 px-3 py-2">
+                      {combinedTransfer ? (
+                        <table className="w-full border-collapse text-xs font-mono">
+                          <thead>
+                            <tr className="border-b border-crt-border/60 text-[10px] uppercase tracking-wider text-crt-muted/80">
+                              <th scope="col" className="py-1 pr-3 text-left font-medium">
+                                System / File
+                              </th>
+                              <th
+                                scope="col"
+                                className="hidden md:table-cell py-1 px-2 text-right font-medium whitespace-nowrap"
+                              >
+                                Workers
+                              </th>
+                              <th
+                                scope="col"
+                                className="py-1 px-2 text-right font-medium whitespace-nowrap"
+                              >
+                                Progress
+                              </th>
+                              <th
+                                scope="col"
+                                className="hidden sm:table-cell py-1 px-2 text-right font-medium whitespace-nowrap"
+                              >
+                                Speed
+                              </th>
+                              <th
+                                scope="col"
+                                className="py-1 pl-2 text-right font-medium whitespace-nowrap"
+                              >
+                                %
+                              </th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-crt-border/40">
+                            {parallelTransfers.map((item, idx) => {
+                              const itemKey =
+                                item.workerKey ??
+                                `${item.itemId ?? 'item'}:${item.fileId ?? item.filename}:${idx}`;
+                              const rowReleaseKey = deriveTransferReleaseKey(item);
+                              const isFocusedDeckRow =
+                                showParallelReleaseDeck && rowReleaseKey === effectiveFocusedDeckKey;
+                              const canInteractRow = Boolean(
+                                showParallelReleaseDeck || (item.itemId && item.itemId > 0),
+                              );
+                              const itemPct =
+                                item.totalBytes && item.totalBytes > 0
+                                  ? Math.min(
+                                      100,
+                                      Math.round((item.bytesReceived / item.totalBytes) * 100),
+                                    )
+                                  : null;
+                              const workersParts: string[] = [];
+                              if (item.activeWorkers && item.activeWorkers > 0) {
+                                workersParts.push(`${item.activeWorkers}w`);
+                              }
+                              if (item.activeChunks && item.activeChunks > 1) {
+                                workersParts.push(`${item.activeChunks}ch`);
+                              }
+                              const workersSummary = workersParts.join(' · ') || '1w';
 
-                            <div className="space-y-2.5">
-                              {parallelTransfers.map((item, idx) => {
-                                const itemKey =
-                                  item.workerKey ??
-                                  `${item.itemId ?? 'item'}:${item.fileId ?? item.filename}:${idx}`;
-                                const rowReleaseKey = deriveTransferReleaseKey(item);
-                                const isFocusedDeckRow =
-                                  showParallelReleaseDeck && rowReleaseKey === effectiveFocusedDeckKey;
-                                const canInteractRow = Boolean(
-                                  showParallelReleaseDeck || (item.itemId && item.itemId > 0),
-                                );
-                                const itemPct =
-                                  item.totalBytes && item.totalBytes > 0
-                                    ? Math.min(
-                                        100,
-                                        Math.round((item.bytesReceived / item.totalBytes) * 100),
-                                      )
-                                    : null;
-                                return (
-                                  <div key={itemKey} className="space-y-1.5">
-                                    <div className="flex items-center justify-between gap-3 h-5 text-xs font-mono min-w-0">
-                                      <div className="flex items-center gap-2 min-w-0">
-                                        <span
-                                          aria-hidden="true"
-                                          className={`h-1.5 w-1.5 rounded-full shrink-0 ${
-                                            isFocusedDeckRow
-                                              ? isDryRunActive
+                              return (
+                                <tr
+                                  key={itemKey}
+                                  className="transition-colors hover:bg-crt-elevated/40"
+                                >
+                                  <td className="py-1.5 pr-3 max-w-0 w-full">
+                                    <div className="flex items-center gap-2 min-w-0">
+                                      <span
+                                        aria-hidden="true"
+                                        className={`h-1.5 w-1.5 rounded-full shrink-0 ${
+                                          isFocusedDeckRow
+                                            ? isDryRunActive
+                                              ? 'bg-crt-amber'
+                                              : 'bg-crt-phosphor'
+                                            : showParallelReleaseDeck
+                                              ? 'bg-crt-muted/50'
+                                              : isDryRunActive
                                                 ? 'bg-crt-amber'
                                                 : 'bg-crt-phosphor'
-                                              : showParallelReleaseDeck
-                                                ? 'bg-crt-muted/70'
-                                                : 'bg-crt-phosphor'
-                                          }`}
-                                        />
-                                        {canInteractRow ? (
-                                          <button
-                                            type="button"
-                                            onClick={() => {
-                                              if (showParallelReleaseDeck && !isFocusedDeckRow) {
-                                                setFocusedDeckReleaseKey(rowReleaseKey);
-                                              } else if (item.itemId && item.itemId > 0) {
-                                                openSyncItemDetail(item.itemId);
-                                              }
-                                            }}
-                                            title={
-                                              showParallelReleaseDeck && !isFocusedDeckRow
-                                                ? `Bring "${item.itemTitle || item.filename}" to front`
-                                                : item.itemId && item.itemId > 0
-                                                  ? `Inspect "${item.itemTitle || item.filename}" details`
-                                                  : `${item.systemName} / ${item.filename}`
+                                        }`}
+                                      />
+                                      {canInteractRow ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            if (showParallelReleaseDeck && !isFocusedDeckRow) {
+                                              setFocusedDeckReleaseKey(rowReleaseKey);
+                                            } else if (item.itemId && item.itemId > 0) {
+                                              openSyncItemDetail(item.itemId);
                                             }
-                                            className="truncate min-w-0 text-left hover:text-crt-phosphor focus-visible:outline-none focus-visible:underline cursor-pointer transition-colors"
-                                          >
-                                            <span className="text-crt-muted">{item.systemName} /</span>{' '}
-                                            <span
-                                              className={`font-medium ${
-                                                isFocusedDeckRow
-                                                  ? isDryRunActive
-                                                    ? 'text-crt-amber'
-                                                    : 'text-crt-phosphor'
-                                                  : 'text-crt-text'
-                                              }`}
-                                            >
-                                              {item.filename}
-                                            </span>
-                                          </button>
-                                        ) : (
-                                          <span
-                                            title={`${item.systemName} / ${item.filename}`}
-                                            className="truncate min-w-0"
-                                          >
-                                            <span className="text-crt-muted">{item.systemName} /</span>{' '}
-                                            <span className="text-crt-text font-medium">
-                                              {item.filename}
-                                            </span>
-                                          </span>
-                                        )}
-                                        {item.activeWorkers && item.activeWorkers > 1 && (
-                                          <span className="text-crt-muted whitespace-nowrap shrink-0 tabular-nums hidden md:inline">
-                                            · {item.activeWorkers} workers
-                                          </span>
-                                        )}
-                                        {item.activeChunks && item.activeChunks > 1 && (
-                                          <span className="text-crt-muted whitespace-nowrap shrink-0 tabular-nums hidden sm:inline">
-                                            · {item.activeChunks} chunks
-                                          </span>
-                                        )}
-                                        {item.totalFiles && item.totalFiles > 1 && item.fileIndex && (
-                                          <span className="text-crt-muted whitespace-nowrap shrink-0 tabular-nums hidden sm:inline">
-                                            · File {item.fileIndex}/{item.totalFiles}
-                                          </span>
-                                        )}
-                                        {item.resumed && (
-                                          <span className="text-crt-phosphor/90 whitespace-nowrap shrink-0 hidden md:inline">
-                                            · Resumed
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="flex items-center gap-2.5 text-crt-muted tabular-nums whitespace-nowrap shrink-0">
-                                        <span
-                                          className={
-                                            !(item.bytesReceived > 0 || item.totalBytes) &&
-                                            item.statusLabel &&
-                                            item.statusLabel !== 'Connecting…'
-                                              ? 'text-crt-amber cursor-help'
-                                              : !(item.bytesReceived > 0 || item.totalBytes) && item.statusDetail
-                                                ? 'cursor-help'
-                                                : undefined
-                                          }
+                                          }}
                                           title={
-                                            !(item.bytesReceived > 0 || item.totalBytes)
-                                              ? item.statusDetail || undefined
-                                              : undefined
+                                            showParallelReleaseDeck && !isFocusedDeckRow
+                                              ? `Bring "${item.itemTitle || item.filename}" to front`
+                                              : item.itemId && item.itemId > 0
+                                                ? `Inspect "${item.itemTitle || item.filename}" details`
+                                                : `${item.systemName} / ${item.filename}`
                                           }
+                                          className="truncate min-w-0 text-left hover:text-crt-phosphor focus-visible:outline-none focus-visible:underline cursor-pointer transition-colors"
                                         >
-                                          {item.bytesReceived > 0 || item.totalBytes
-                                            ? `${formatBytes(item.bytesReceived)}${
-                                                item.totalBytes ? ` / ${formatBytes(item.totalBytes)}` : ''
-                                              }`
-                                            : item.statusLabel || 'Connecting…'}
+                                          <span className="text-crt-muted">{item.systemName} /</span>{' '}
+                                          <span
+                                            className={`font-medium ${
+                                              isFocusedDeckRow
+                                                ? isDryRunActive
+                                                  ? 'text-crt-amber'
+                                                  : 'text-crt-phosphor'
+                                                : 'text-crt-text'
+                                            }`}
+                                          >
+                                            {item.filename}
+                                          </span>
+                                        </button>
+                                      ) : (
+                                        <span
+                                          title={`${item.systemName} / ${item.filename}`}
+                                          className="truncate min-w-0"
+                                        >
+                                          <span className="text-crt-muted">{item.systemName} /</span>{' '}
+                                          <span className="text-crt-text font-medium">
+                                            {item.filename}
+                                          </span>
                                         </span>
-                                        {item.bytesPerSec > 0 && (
-                                          <span className="hidden sm:inline">
-                                            {formatBytes(item.bytesPerSec)}/s
-                                          </span>
-                                        )}
-                                        {itemPct !== null && (
-                                          <span className="text-crt-phosphor font-semibold inline-block min-w-[3.5ch] text-right">
-                                            {itemPct}%
-                                          </span>
-                                        )}
-                                      </div>
+                                      )}
+                                      {item.totalFiles && item.totalFiles > 1 && item.fileIndex && (
+                                        <span className="text-[11px] text-crt-muted whitespace-nowrap shrink-0 tabular-nums hidden lg:inline">
+                                          · {item.fileIndex}/{item.totalFiles}
+                                        </span>
+                                      )}
+                                      {item.resumed && (
+                                        <span className="text-[11px] text-crt-phosphor/85 whitespace-nowrap shrink-0 hidden lg:inline">
+                                          · Resumed
+                                        </span>
+                                      )}
                                     </div>
-
-                                    {hasMultipleParallelTransfers && (() => {
-                                      const workerWaveParams = computeSyncSpeedWaveParams(
-                                        item.bytesPerSec,
-                                        uiMotion,
-                                        syncSpeedWave,
-                                      );
-                                      const workerWaveStyle = workerWaveParams.active
-                                        ? ({
-                                            '--crt-wave-duration': `${workerWaveParams.progressWaveDurationSec}s`,
-                                          } as CSSProperties)
-                                        : undefined;
-                                      return (
-                                        <div
-                                          role="progressbar"
-                                          aria-label={`Active download progress for ${item.filename}`}
-                                          aria-valuemin={0}
-                                          aria-valuemax={100}
-                                          aria-valuenow={itemPct ?? undefined}
-                                          className="h-1.5 w-full bg-crt-bg border border-crt-border rounded-sm overflow-hidden"
-                                        >
-                                          {itemPct !== null ? (
-                                            <div
-                                              style={workerWaveStyle}
-                                              className={`h-full bg-crt-phosphor crt-progress-beam ${
-                                                workerWaveParams.active
-                                                  ? 'crt-progress-beam-wave'
-                                                  : ''
-                                              } transition-[width,opacity] duration-150 ease-out motion-reduce:transition-none ${
-                                                PROGRESS_WIDTH_CLASSES[
-                                                  Math.max(3, Math.min(100, itemPct))
-                                                ]
-                                              }`}
-                                            />
-                                          ) : unknownSizeGraceElapsed || item.bytesReceived > 0 ? (
-                                            <div className="h-full bg-crt-phosphor crt-progress-indeterminate" />
-                                          ) : (
-                                            <div
-                                              style={workerWaveStyle}
-                                              className={`h-full bg-crt-phosphor/75 crt-progress-beam ${
-                                                workerWaveParams.active
-                                                  ? 'crt-progress-beam-wave'
-                                                  : ''
-                                              } transition-opacity duration-150 motion-reduce:transition-none ${PROGRESS_WIDTH_CLASSES[4]}`}
-                                            />
-                                          )}
-                                        </div>
-                                      );
-                                    })()}
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          </>
-                        ) : heldTransferForActiveRun ? (
-                          <div className="flex items-center justify-between gap-3 h-5 text-xs font-mono min-w-0 text-crt-muted">
-                            <span
-                              title={`${heldTransferForActiveRun.systemName} / ${heldTransferForActiveRun.filename}`}
-                              className="truncate min-w-0"
-                            >
-                              Last file: {heldTransferForActiveRun.systemName} /{' '}
-                              <span className="text-crt-text/90">
-                                {heldTransferForActiveRun.filename}
-                              </span>
-                              {heldTransferForActiveRun.totalFiles &&
-                              heldTransferForActiveRun.totalFiles > 1 &&
-                              heldTransferForActiveRun.fileIndex
-                                ? ` · File ${heldTransferForActiveRun.fileIndex}/${heldTransferForActiveRun.totalFiles}`
-                                : ''}
+                                  </td>
+                                  <td className="hidden md:table-cell py-1.5 px-2 text-right text-crt-muted tabular-nums whitespace-nowrap">
+                                    {workersSummary}
+                                  </td>
+                                  <td className="py-1.5 px-2 text-right text-crt-muted tabular-nums whitespace-nowrap">
+                                    <span
+                                      className={
+                                        !(item.bytesReceived > 0 || item.totalBytes) &&
+                                        item.statusLabel &&
+                                        item.statusLabel !== 'Connecting…'
+                                          ? 'text-crt-amber cursor-help'
+                                          : !(item.bytesReceived > 0 || item.totalBytes) &&
+                                              item.statusDetail
+                                            ? 'cursor-help'
+                                            : undefined
+                                      }
+                                      title={
+                                        !(item.bytesReceived > 0 || item.totalBytes)
+                                          ? item.statusDetail || undefined
+                                          : undefined
+                                      }
+                                    >
+                                      {item.bytesReceived > 0 || item.totalBytes
+                                        ? `${formatBytes(item.bytesReceived)}${
+                                            item.totalBytes ? ` / ${formatBytes(item.totalBytes)}` : ''
+                                          }`
+                                        : item.statusLabel || 'Connecting…'}
+                                    </span>
+                                  </td>
+                                  <td className="hidden sm:table-cell py-1.5 px-2 text-right text-crt-muted tabular-nums whitespace-nowrap">
+                                    {item.bytesPerSec > 0 ? `${formatBytes(item.bytesPerSec)}/s` : '—'}
+                                  </td>
+                                  <td
+                                    className={`py-1.5 pl-2 text-right font-semibold tabular-nums whitespace-nowrap ${
+                                      itemPct !== null
+                                        ? isDryRunActive
+                                          ? 'text-crt-amber'
+                                          : 'text-crt-phosphor'
+                                        : 'text-crt-muted'
+                                    }`}
+                                  >
+                                    {itemPct !== null ? `${itemPct}%` : '—'}
+                                  </td>
+                                </tr>
+                              );
+                            })}
+                          </tbody>
+                        </table>
+                      ) : heldTransferForActiveRun ? (
+                        <div className="flex items-center justify-between gap-3 py-1 text-xs font-mono min-w-0 text-crt-muted">
+                          <span
+                            title={`${heldTransferForActiveRun.systemName} / ${heldTransferForActiveRun.filename}`}
+                            className="truncate min-w-0"
+                          >
+                            Last file: {heldTransferForActiveRun.systemName} /{' '}
+                            <span className="text-crt-text/90">
+                              {heldTransferForActiveRun.filename}
                             </span>
-                            <span className="tabular-nums whitespace-nowrap shrink-0">
-                              {heldTransferForActiveRun.bytes > 0
-                                ? `${formatBytes(heldTransferForActiveRun.bytes)} · `
-                                : ''}
-                              100%
-                            </span>
-                          </div>
-                        ) : null}
-                      </div>
+                            {heldTransferForActiveRun.totalFiles &&
+                            heldTransferForActiveRun.totalFiles > 1 &&
+                            heldTransferForActiveRun.fileIndex
+                              ? ` · File ${heldTransferForActiveRun.fileIndex}/${heldTransferForActiveRun.totalFiles}`
+                              : ''}
+                          </span>
+                          <span className="tabular-nums whitespace-nowrap shrink-0">
+                            {heldTransferForActiveRun.bytes > 0
+                              ? `${formatBytes(heldTransferForActiveRun.bytes)} · `
+                              : ''}
+                            100%
+                          </span>
+                        </div>
+                      ) : null}
                     </div>
                   </div>
-                )}
+                </div>
+              )}
             </div>
 
         {/* Zone 3: 4-Column Operational Summary Strip */}
