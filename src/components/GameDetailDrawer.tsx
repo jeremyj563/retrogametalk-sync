@@ -49,6 +49,7 @@ import type {
   ActiveTransferState,
   ArchiveBrowseListing,
   ArchiveInspectResult,
+  CancelDownloadResult,
   EvictLocalFilesResult,
   PlayableExportTarget,
   RepositoryItemRecord,
@@ -377,6 +378,14 @@ export function GameDetailDrawer({
   if (evictMessage) {
     lastEvictToneRef.current = evictMessage.kind === 'error' ? 'crimson' : 'phosphor';
   }
+  const [confirmCancelDownload, setConfirmCancelDownload] = useState(false);
+  const [cancelDownloadIgnoreInSync, setCancelDownloadIgnoreInSync] = useState(false);
+  const [cancelingDownload, setCancelingDownload] = useState(false);
+  const [cancelDownloadMessage, setCancelDownloadMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
+  const lastCancelDownloadToneRef = useRef<'phosphor' | 'crimson'>('phosphor');
+  if (cancelDownloadMessage) {
+    lastCancelDownloadToneRef.current = cancelDownloadMessage.kind === 'error' ? 'crimson' : 'phosphor';
+  }
   const [confirmUninstall, setConfirmUninstall] = useState(false);
   const [uninstallingLocal, setUninstallingLocal] = useState(false);
   const [uninstallMessage, setUninstallMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
@@ -672,6 +681,9 @@ export function GameDetailDrawer({
     setConfirmEvict(false);
     setEvictIgnoreInSync(false);
     setEvictMessage(null);
+    setConfirmCancelDownload(false);
+    setCancelDownloadIgnoreInSync(false);
+    setCancelDownloadMessage(null);
     setConfirmUninstall(false);
     setUninstallMessage(null);
     setMoreMenuOpen(false);
@@ -1211,6 +1223,48 @@ export function GameDetailDrawer({
       await onDeleteItem(item.id);
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const handleConfirmCancelDownload = async () => {
+    if (!activeItem || cancelingDownload) return;
+    setCancelingDownload(true);
+    setCancelDownloadMessage(null);
+    try {
+      const res = await fetch(`/api/items/${item.id}/cancel-download`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'rgt-sync',
+        },
+        body: JSON.stringify({
+          ignoreInSync: cancelDownloadIgnoreInSync,
+        }),
+      });
+      const parsed = await readJsonSafely<CancelDownloadResult & { error?: string }>(res);
+      if (!parsed.ok || !parsed.data?.item) {
+        throw new Error(parsed.data?.error || parsed.errorMessage || `HTTP ${res.status}`);
+      }
+      const result = parsed.data;
+      onItemUpdated(result.item);
+      setConfirmCancelDownload(false);
+      setCancelDownloadIgnoreInSync(false);
+      const ignoreNote = result.ignoredInSync ? ' · marked Ignore in Auto-Sync' : '';
+      const partialNote =
+        result.removedPartialFiles > 0
+          ? ` and discarded ${result.removedPartialFiles} partial file${result.removedPartialFiles === 1 ? '' : 's'}`
+          : '';
+      const summary = result.wasActive
+        ? `Canceled active download${partialNote}${ignoreNote}.`
+        : `Removed from download queue${partialNote}${ignoreNote}.`;
+      setCancelDownloadMessage({ kind: 'ok', text: summary });
+    } catch (err) {
+      setCancelDownloadMessage({
+        kind: 'error',
+        text: `Could not cancel download: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setCancelingDownload(false);
     }
   };
 
@@ -2941,9 +2995,20 @@ export function GameDetailDrawer({
             : classifyMultiDeviceUpdateState(item);
           const updateComparison = formatInstalledUpdateComparison(updateInfo);
           const canInstallToDevice = Boolean(onUpgradeOnDevice || onExpressInstallToDevice || onExportToSdCard);
+          const isActivelyDownloading =
+            itemTransfer.active ||
+            item.status === 'downloading' ||
+            item.files.some((f) => f.status === 'downloading');
+          const isQueuedForDownload =
+            item.status === 'queued' || item.files.some((f) => f.status === 'queued');
+          const canCancelDownload = isActivelyDownloading || isQueuedForDownload;
+          const cancelDownloadButtonLabel = isActivelyDownloading
+            ? 'Cancel Download'
+            : 'Remove from Queue';
           const footerPlan = resolveGameDetailFooterPlan({
             hasDownloadedFile: Boolean(primaryDownloadFile),
             canQueueRelease,
+            canCancelDownload,
             status: item.status,
             hasFailedFiles,
             mountedDeviceName,
@@ -3022,6 +3087,97 @@ export function GameDetailDrawer({
                 onDismiss={() => setEvictMessage(null)}
                 className="shrink-0"
               />
+
+              <EphemeralNotice
+                message={!confirmCancelDownload ? cancelDownloadMessage?.text ?? null : null}
+                tone={lastCancelDownloadToneRef.current}
+                variant="strip"
+                autoDismissMs={cancelDownloadMessage?.kind === 'ok' ? 4500 : null}
+                dismissStyle="icon"
+                dismissAriaLabel="Dismiss download cancellation status"
+                onDismiss={() => setCancelDownloadMessage(null)}
+                className="shrink-0"
+              />
+
+              {confirmCancelDownload && canCancelDownload && (() => {
+                const alreadyIgnored = item.syncOverride === 'ignore';
+                const confirmCtaLabel = cancelingDownload
+                  ? isActivelyDownloading
+                    ? 'Canceling…'
+                    : 'Removing…'
+                  : cancelDownloadIgnoreInSync
+                    ? isActivelyDownloading
+                      ? 'Cancel & Ignore'
+                      : 'Remove & Ignore'
+                    : isActivelyDownloading
+                      ? 'Cancel Download'
+                      : 'Remove from Queue';
+                return (
+                  <div className="px-6 py-3 border-t border-crt-crimson/45 bg-crt-crimson/10 space-y-2.5 text-xs font-mono shrink-0">
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div className="space-y-1 min-w-0 flex-1">
+                        <p className="font-semibold text-crt-text">
+                          {isActivelyDownloading
+                            ? 'Cancel active download?'
+                            : 'Remove from download queue?'}
+                        </p>
+                        <p className="text-[11px] text-crt-muted leading-relaxed">
+                          {isActivelyDownloading
+                            ? 'Stops this transfer immediately and discards incomplete partial files. Catalog metadata stays intact.'
+                            : 'Removes this release from the download queue and resets its status. Catalog metadata stays intact.'}
+                        </p>
+                        {!alreadyIgnored && (
+                          <label className="inline-flex items-center gap-2 pt-0.5 text-[11px] text-crt-text/90 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={cancelDownloadIgnoreInSync}
+                              disabled={cancelingDownload}
+                              onChange={(e) => setCancelDownloadIgnoreInSync(e.target.checked)}
+                              className="h-3.5 w-3.5 accent-crt-crimson cursor-pointer"
+                            />
+                            <span>Also ignore in future Auto-Syncs (skip automatic re-downloads)</span>
+                          </label>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          disabled={cancelingDownload}
+                          onClick={() => void handleConfirmCancelDownload()}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold bg-crt-crimson text-crt-bg hover:brightness-110 rounded transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                        >
+                          {cancelingDownload ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <XCircle className="h-3.5 w-3.5" />
+                          )}
+                          {confirmCtaLabel}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={cancelingDownload}
+                          onClick={() => {
+                            setConfirmCancelDownload(false);
+                            setCancelDownloadIgnoreInSync(false);
+                          }}
+                          className="px-2.5 py-1.5 text-xs border border-crt-border text-crt-muted hover:text-crt-text rounded transition-colors cursor-pointer"
+                        >
+                          {isActivelyDownloading ? 'Keep Downloading' : 'Keep Queued'}
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {confirmDelete && canCancelDownload && (
+                <div className="px-6 py-2.5 border-t border-crt-crimson/45 bg-crt-crimson/10 flex items-center gap-2 text-[11px] font-mono text-crt-text shrink-0">
+                  <AlertCircle className="h-3.5 w-3.5 text-crt-crimson shrink-0" />
+                  <span>
+                    This release is currently {isActivelyDownloading ? 'downloading' : 'queued'}. Confirming delete will immediately abort the transfer and remove partial files, mirrored archives, and this catalog entry.
+                  </span>
+                </div>
+              )}
 
               {confirmEvict && (() => {
                 const downloadedFilesBytes = item.files
@@ -3296,6 +3452,64 @@ export function GameDetailDrawer({
                       : item.status === 'queued'
                         ? 'Resume Download'
                         : 'Download Release'}
+                  </button>
+                )}
+
+                {footerPlan.primaryAction === 'cancel_download' && (
+                  <button
+                    type="button"
+                    disabled={cancelingDownload}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setConfirmDelete(false);
+                      setConfirmEvict(false);
+                      setConfirmUninstall(false);
+                      setConfirmCancelDownload(true);
+                    }}
+                    title={
+                      isActivelyDownloading
+                        ? 'Stop this active download immediately and discard partial files'
+                        : 'Remove this release from the download queue'
+                    }
+                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border border-crt-crimson/60 bg-crt-crimson/12 text-crt-crimson hover:bg-crt-crimson/20 rounded transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    {cancelingDownload ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <XCircle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    {cancelingDownload
+                      ? isActivelyDownloading
+                        ? 'Canceling…'
+                        : 'Removing…'
+                      : cancelDownloadButtonLabel}
+                  </button>
+                )}
+
+                {footerPlan.secondaryAction === 'cancel_download' && (
+                  <button
+                    type="button"
+                    disabled={cancelingDownload}
+                    onClick={() => {
+                      setMoreMenuOpen(false);
+                      setConfirmDelete(false);
+                      setConfirmEvict(false);
+                      setConfirmUninstall(false);
+                      setConfirmCancelDownload(true);
+                    }}
+                    title={
+                      isActivelyDownloading
+                        ? 'Stop this active download immediately and discard partial files'
+                        : 'Remove this release from the download queue'
+                    }
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium border border-crt-crimson/55 bg-crt-crimson/10 text-crt-crimson hover:bg-crt-crimson/20 rounded transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                  >
+                    {cancelingDownload ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <XCircle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    {cancelDownloadButtonLabel}
                   </button>
                 )}
 
@@ -3608,6 +3822,35 @@ export function GameDetailDrawer({
 
                           return (
                             <div className="py-0.5">
+                              {footerPlan.showCancelDownloadInMore && (
+                                <>
+                                  <button
+                                    type="button"
+                                    role="menuitem"
+                                    disabled={cancelingDownload}
+                                    onClick={() => {
+                                      setMoreMenuOpen(false);
+                                      setConfirmDelete(false);
+                                      setConfirmEvict(false);
+                                      setConfirmUninstall(false);
+                                      setConfirmCancelDownload(true);
+                                    }}
+                                    title={
+                                      isActivelyDownloading
+                                        ? 'Stop this active download, discard partial files, and optionally ignore in Auto-Sync'
+                                        : 'Remove this release from the download queue and optionally ignore in Auto-Sync'
+                                    }
+                                    className="w-full px-3 py-2 text-left flex items-center gap-2.5 text-crt-crimson hover:bg-crt-crimson/10 transition-colors disabled:opacity-50 cursor-pointer"
+                                  >
+                                    <XCircle className="h-3.5 w-3.5 shrink-0" />
+                                    <span className="truncate">{cancelDownloadButtonLabel}</span>
+                                  </button>
+                                  <div
+                                    role="separator"
+                                    className="my-0.5 border-t border-crt-border/70"
+                                  />
+                                </>
+                              )}
                               {hasLocalFiles && (
                                 <>
                                   <button
@@ -3617,6 +3860,7 @@ export function GameDetailDrawer({
                                     onClick={() => {
                                       setMoreMenuOpen(false);
                                       setConfirmDelete(false);
+                                      setConfirmCancelDownload(false);
                                       setConfirmUninstall(false);
                                       setConfirmEvict(true);
                                     }}
@@ -3642,6 +3886,7 @@ export function GameDetailDrawer({
                                 onClick={() => {
                                   setMoreMenuOpen(false);
                                   setConfirmEvict(false);
+                                  setConfirmCancelDownload(false);
                                   setConfirmUninstall(false);
                                   setConfirmDelete(true);
                                 }}

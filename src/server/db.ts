@@ -2288,6 +2288,92 @@ export function clearPausedQueuedReleases(): { clearedCount: number } {
   return tx();
 }
 
+export function releaseExistsInCatalog(releaseId: number): boolean {
+  if (!Number.isInteger(releaseId) || releaseId <= 0) return false;
+  const row = getDb()
+    .prepare('SELECT 1 AS ok FROM catalog_releases WHERE id = ?')
+    .get(releaseId) as { ok: number } | undefined;
+  return Boolean(row?.ok);
+}
+
+/**
+ * Resets downloading/queued state for specific catalog releases back to `available`
+ * (or `partial` / `downloaded` via rollup if sibling files in a multi-file release are
+ * already on disk), clearing stale error text and optionally marking `sync_override = 'ignore'`.
+ */
+export function cancelCatalogItemsDownloadState(
+  ids: number[],
+  options?: { ignoreInSync?: boolean },
+): { canceledIds: number[]; ignoredCount: number; items: RepositoryItemRecord[] } {
+  const validIds = Array.from(
+    new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
+  );
+  if (validIds.length === 0) {
+    return { canceledIds: [], ignoredCount: 0, items: [] };
+  }
+
+  const ignoreInSync = options?.ignoreInSync === true;
+  const conn = getDb();
+  const tx = conn.transaction(() => {
+    const placeholders = validIds.map(() => '?').join(', ');
+    const existingRows = conn
+      .prepare(`SELECT id, sync_override FROM catalog_releases WHERE id IN (${placeholders})`)
+      .all(...validIds) as Array<{ id: number; sync_override: string | null }>;
+    if (existingRows.length === 0) {
+      return { canceledIds: [] as number[], ignoredCount: 0, items: [] as RepositoryItemRecord[] };
+    }
+    const existingIds = existingRows.map((r) => Number(r.id));
+    const existingPlaceholders = existingIds.map(() => '?').join(', ');
+
+    conn
+      .prepare(
+        `UPDATE catalog_release_files
+         SET status = 'available', error_message = NULL
+         WHERE release_id IN (${existingPlaceholders})
+           AND status IN ('downloading', 'queued')`,
+      )
+      .run(...existingIds);
+
+    conn
+      .prepare(
+        `UPDATE catalog_releases
+         SET status = 'available', error_message = NULL
+         WHERE id IN (${existingPlaceholders})
+           AND status IN ('downloading', 'queued')`,
+      )
+      .run(...existingIds);
+
+    let ignoredCount = 0;
+    if (ignoreInSync) {
+      conn
+        .prepare(
+          `UPDATE catalog_releases
+           SET sync_override = 'ignore'
+           WHERE id IN (${existingPlaceholders})`,
+        )
+        .run(...existingIds);
+      ignoredCount = existingIds.length;
+    }
+
+    const updatedItems: RepositoryItemRecord[] = [];
+    for (const id of existingIds) {
+      recomputeReleaseRollup(id);
+      const full = getRepositoryItemById(id);
+      if (full) {
+        updatedItems.push(full);
+      }
+    }
+
+    return {
+      canceledIds: existingIds,
+      ignoredCount,
+      items: updatedItems,
+    };
+  });
+
+  return tx();
+}
+
 export function markCatalogReleaseFailed(
   releaseId: number,
   errorMessage: string,

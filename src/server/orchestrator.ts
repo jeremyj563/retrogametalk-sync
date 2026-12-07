@@ -8,6 +8,7 @@ import {
   acquireDistributedLock,
   appendActivityLog,
   batchUpdateReleaseRatings,
+  cancelCatalogItemsDownloadState,
   clearActivityLogs,
   clearPausedQueuedReleases,
   clearSyncRuns,
@@ -49,6 +50,7 @@ import {
   recomputeReleaseRollup,
   recordSuccessfulLogin,
   releaseDistributedLock,
+  releaseExistsInCatalog,
   saveDiscoveredSystems,
   saveQueueRecoveryState,
   setWatermark,
@@ -177,6 +179,7 @@ import type {
   ArchiveInspectResult,
   ArchiveTextPreviewResult,
   AuthTestResult,
+  CancelDownloadResult,
   CatalogIndexerStatus,
   ConfigUpdateInput,
   DryRunConsoleBreakdown,
@@ -669,6 +672,9 @@ export class ScraperOrchestrator extends EventEmitter {
   private pendingRetryQueueEntries: Array<{ itemId: number; fileId?: number }> = [];
   private pendingRetryQueueKeySet = new Set<string>();
   private inFlightRetryItemIds = new Set<number>();
+  private itemAbortControllers = new Map<number, Set<AbortController>>();
+  private itemTransferPromises = new Map<number, Set<Promise<unknown>>>();
+  private canceledItemReasons = new Map<number, 'canceled' | 'deleted'>();
   private queueAutoResumeTimer: NodeJS.Timeout | null = null;
   private queueAutoResumeStabilityTimer: NodeJS.Timeout | null = null;
   private queueAutoResumeStatus: QueueAutoResumeStatus = { ...IDLE_QUEUE_AUTO_RESUME_STATUS };
@@ -2117,10 +2123,330 @@ export class ScraperOrchestrator extends EventEmitter {
     };
   }
 
-  async deleteCatalogItems(ids: number[]): Promise<{ deletedCount: number; filesRemoved: number }> {
+  private createItemScopedSignal(
+    itemId: number,
+    parentSignal: AbortSignal,
+  ): { signal: AbortSignal; controller: AbortController; cleanup: () => void } {
+    const controller = new AbortController();
+    let set = this.itemAbortControllers.get(itemId);
+    if (!set) {
+      set = new Set<AbortController>();
+      this.itemAbortControllers.set(itemId, set);
+    }
+    set.add(controller);
+
+    const onParentAbort = () => {
+      if (!controller.signal.aborted) {
+        controller.abort(parentSignal.reason);
+      }
+    };
+
+    if (parentSignal.aborted || this.canceledItemReasons.has(itemId)) {
+      controller.abort(
+        parentSignal.aborted
+          ? parentSignal.reason
+          : new Error(
+              this.canceledItemReasons.get(itemId) === 'deleted'
+                ? 'Release deleted by user'
+                : 'Download canceled by user',
+            ),
+      );
+    } else {
+      parentSignal.addEventListener('abort', onParentAbort, { once: true });
+    }
+
+    const cleanup = () => {
+      parentSignal.removeEventListener('abort', onParentAbort);
+      const currentSet = this.itemAbortControllers.get(itemId);
+      if (currentSet) {
+        currentSet.delete(controller);
+        if (currentSet.size === 0) {
+          this.itemAbortControllers.delete(itemId);
+        }
+      }
+    };
+
+    return { signal: controller.signal, controller, cleanup };
+  }
+
+  private trackItemTransferPromise<T>(itemId: number, promise: Promise<T>): Promise<T> {
+    let set = this.itemTransferPromises.get(itemId);
+    if (!set) {
+      set = new Set<Promise<unknown>>();
+      this.itemTransferPromises.set(itemId, set);
+    }
+    set.add(promise);
+    const tracked = promise.finally(() => {
+      const currentSet = this.itemTransferPromises.get(itemId);
+      if (currentSet) {
+        currentSet.delete(promise);
+        if (currentSet.size === 0) {
+          this.itemTransferPromises.delete(itemId);
+          // Once all in-flight work for this item has unwound, release the temporary cancel marker
+          // (deleted items are also caught permanently by releaseExistsInCatalog).
+          if (this.canceledItemReasons.get(itemId) === 'canceled') {
+            this.canceledItemReasons.delete(itemId);
+          }
+        }
+      }
+    });
+    return tracked;
+  }
+
+  private getItemCancelReason(itemId: number): 'canceled' | 'deleted' | null {
+    const explicit = this.canceledItemReasons.get(itemId);
+    if (explicit) return explicit;
+    if (!releaseExistsInCatalog(itemId)) return 'deleted';
+    return null;
+  }
+
+  private removeItemFromPendingQueues(itemId: number): boolean {
+    let removedFromDownloadQueue = false;
+    let removedFromRetryQueue = false;
+
+    if (this.priorityDownloadQueueSet.delete(itemId)) {
+      this.priorityDownloadQueueIds = this.priorityDownloadQueueIds.filter((id) => id !== itemId);
+      removedFromDownloadQueue = true;
+    }
+    if (this.pendingDownloadQueueSet.delete(itemId)) {
+      this.pendingDownloadQueueIds = this.pendingDownloadQueueIds.filter((id) => id !== itemId);
+      removedFromDownloadQueue = true;
+    }
+    this.ruleFilteredDownloadIds.delete(itemId);
+
+    const beforeRetryLen = this.pendingRetryQueueEntries.length;
+    if (beforeRetryLen > 0) {
+      this.pendingRetryQueueEntries = this.pendingRetryQueueEntries.filter((entry) => {
+        if (entry.itemId !== itemId) return true;
+        this.pendingRetryQueueKeySet.delete(`${entry.itemId}:${entry.fileId ?? 'all'}`);
+        return false;
+      });
+      if (this.pendingRetryQueueEntries.length < beforeRetryLen) {
+        removedFromRetryQueue = true;
+      }
+    }
+
+    if (removedFromDownloadQueue && this.activeDownloadQueueTotal > 0) {
+      const floor = Math.max(0, this.activeRunProgress?.processed ?? 0);
+      this.activeDownloadQueueTotal = Math.max(floor, this.activeDownloadQueueTotal - 1);
+      if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
+        this.setRunProgress(
+          this.activeRunProgress.processed,
+          this.activeDownloadQueueTotal,
+          'queue',
+          null,
+        );
+      }
+    }
+
+    return removedFromDownloadQueue || removedFromRetryQueue;
+  }
+
+  private async abortAndDrainItemTransfers(
+    itemId: number,
+    reason: 'canceled' | 'deleted',
+    waitTimeoutMs = 2500,
+  ): Promise<{ wasActive: boolean; activeLocalPaths: string[] }> {
+    this.canceledItemReasons.set(itemId, reason);
+
+    const activeLocalPaths: string[] = [];
+    const removedWorkerKeys: string[] = [];
+    for (const [workerKey, transfer] of this.activeTransfers.entries()) {
+      if (transfer.itemId === itemId) {
+        if (transfer.localPath) {
+          activeLocalPaths.push(transfer.localPath);
+        }
+        removedWorkerKeys.push(workerKey);
+      }
+    }
+
+    const controllers = Array.from(this.itemAbortControllers.get(itemId) || []);
+    const promises = Array.from(this.itemTransferPromises.get(itemId) || []);
+    const wasActive =
+      removedWorkerKeys.length > 0 ||
+      controllers.length > 0 ||
+      promises.length > 0 ||
+      this.inFlightDownloadIds.has(itemId) ||
+      this.inFlightRetryItemIds.has(itemId);
+
+    if (removedWorkerKeys.length > 0) {
+      for (const workerKey of removedWorkerKeys) {
+        this.activeTransfers.delete(workerKey);
+      }
+      const removedSet = new Set(removedWorkerKeys);
+      this.activeTransferOrder = this.activeTransferOrder.filter((k) => !removedSet.has(k));
+      this.syncActiveTransferSnapshot(true);
+      if (this.activeSyncItem?.itemId === itemId) {
+        const primary = this.activeTransfer;
+        if (primary && primary.itemId && primary.itemId > 0) {
+          this.activeSyncItem = {
+            itemId: primary.itemId,
+            title: (primary.itemTitle || primary.filename).trim(),
+            systemName: primary.systemName,
+            hasCover: Boolean(primary.hasCover),
+          };
+        } else {
+          this.activeSyncItem = null;
+        }
+      }
+      this.emitStatus();
+    } else if (this.activeSyncItem?.itemId === itemId) {
+      this.activeSyncItem = null;
+      this.emitStatus();
+    }
+
+    const abortError = new Error(
+      reason === 'deleted' ? 'Release deleted by user' : 'Download canceled by user',
+    );
+    for (const ctrl of controllers) {
+      if (!ctrl.signal.aborted) {
+        try {
+          ctrl.abort(abortError);
+        } catch {
+          // Ignore already-aborted controllers
+        }
+      }
+    }
+
+    if (promises.length > 0) {
+      let timer: NodeJS.Timeout | null = null;
+      await Promise.race([
+        Promise.allSettled(promises),
+        new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, waitTimeoutMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer) clearTimeout(timer);
+    }
+
+    return { wasActive, activeLocalPaths };
+  }
+
+  private async removePartialSidecarsInsideRoot(
+    rawPaths: Iterable<string>,
+    root: string,
+  ): Promise<number> {
+    const seen = new Set<string>();
+    let removedPartialFiles = 0;
+    for (const raw of rawPaths) {
+      if (!raw) continue;
+      const target = path.resolve(raw);
+      if (seen.has(target)) continue;
+      seen.add(target);
+      if (!target.startsWith(root + path.sep)) continue;
+
+      const partPath = `${target}.part`;
+      try {
+        await fs.promises.lstat(partPath);
+        await fs.promises.rm(partPath, { force: true });
+        removedPartialFiles += 1;
+      } catch {
+        // .part not present
+      }
+      for (const sidecar of [`${target}.part.meta.json`, `${target}.part.meta.json.tmp`]) {
+        await fs.promises.rm(sidecar, { force: true }).catch(() => undefined);
+      }
+    }
+    return removedPartialFiles;
+  }
+
+  async cancelCatalogItemDownload(
+    itemId: number,
+    options?: { ignoreInSync?: boolean },
+  ): Promise<CancelDownloadResult> {
+    if (!Number.isInteger(itemId) || itemId <= 0) {
+      throw new Error('Invalid catalog item ID');
+    }
+    const existing = getRepositoryItemById(itemId);
+    if (!existing) {
+      const err = new Error(`Catalog item #${itemId} not found`) as Error & { statusCode?: number };
+      err.statusCode = 404;
+      throw err;
+    }
+
     const cfg = getInternalConfig();
     const root = path.resolve(cfg.downloadDir);
-    const removedItems = deleteRepositoryItemsByIds(ids);
+    const ignoreInSync = options?.ignoreInSync === true;
+
+    const removedFromQueue = this.removeItemFromPendingQueues(itemId);
+    const wasQueued =
+      removedFromQueue ||
+      existing.status === 'queued' ||
+      existing.files.some((f) => f.status === 'queued');
+
+    const { wasActive, activeLocalPaths } = await this.abortAndDrainItemTransfers(
+      itemId,
+      'canceled',
+    );
+
+    const candidatePaths = new Set<string>(activeLocalPaths);
+    for (const f of existing.files) {
+      if (f.localPath) candidatePaths.add(f.localPath);
+    }
+    if (existing.localPath) {
+      candidatePaths.add(existing.localPath);
+    }
+    const removedPartialFiles = await this.removePartialSidecarsInsideRoot(candidatePaths, root);
+
+    const dbRes = cancelCatalogItemsDownloadState([itemId], { ignoreInSync });
+    const updatedItem = dbRes.items[0] || getRepositoryItemById(itemId) || existing;
+
+    if ((this.itemTransferPromises.get(itemId)?.size ?? 0) === 0) {
+      this.canceledItemReasons.delete(itemId);
+    }
+
+    const actionVerb = wasActive ? 'Canceled active download' : wasQueued ? 'Removed from download queue' : 'Reset download state';
+    const notes: string[] = [];
+    if (removedPartialFiles > 0) {
+      notes.push(`${removedPartialFiles} partial file(s) discarded`);
+    }
+    if (ignoreInSync) {
+      notes.push('marked Ignore in Auto-Sync');
+    }
+    this.log(
+      'info',
+      `${actionVerb} for "${updatedItem.title}"${notes.length > 0 ? ` (${notes.join(' · ')})` : ''}`,
+      updatedItem.remoteUrl,
+      this.activeRun?.id ?? null,
+    );
+    this.emitCatalogUpdated('download_canceled', itemId);
+    this.emitStatus();
+
+    return {
+      item: updatedItem,
+      wasActive,
+      wasQueued,
+      removedPartialFiles,
+      ignoredInSync: ignoreInSync,
+    };
+  }
+
+  async deleteCatalogItems(ids: number[]): Promise<{ deletedCount: number; filesRemoved: number }> {
+    const validIds = Array.from(
+      new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
+    );
+    if (validIds.length === 0) {
+      return { deletedCount: 0, filesRemoved: 0 };
+    }
+
+    const cfg = getInternalConfig();
+    const root = path.resolve(cfg.downloadDir);
+
+    // Immediately abort any active or queued downloads for items being deleted and wait briefly
+    // for open HTTP streams and .part file handles to close cleanly so no orphan files survive.
+    const activePathsById = new Map<number, string[]>();
+    await Promise.all(
+      validIds.map(async (id) => {
+        this.removeItemFromPendingQueues(id);
+        const { activeLocalPaths } = await this.abortAndDrainItemTransfers(id, 'deleted');
+        if (activeLocalPaths.length > 0) {
+          activePathsById.set(id, activeLocalPaths);
+        }
+      }),
+    );
+
+    const removedItems = deleteRepositoryItemsByIds(validIds);
     let filesRemoved = 0;
 
     const WORKER_COUNT = Math.min(8, Math.max(1, removedItems.length));
@@ -2129,9 +2455,16 @@ export class ScraperOrchestrator extends EventEmitter {
       while (idx < removedItems.length) {
         const item = removedItems[idx++];
         if (!item) break;
+        const pathsToDelete = new Set<string>();
         for (const file of item.files) {
-          if (!file.localPath) continue;
-          const target = path.resolve(file.localPath);
+          if (file.localPath) pathsToDelete.add(file.localPath);
+        }
+        for (const activePath of activePathsById.get(item.id) || []) {
+          if (activePath) pathsToDelete.add(activePath);
+        }
+
+        for (const rawPath of pathsToDelete) {
+          const target = path.resolve(rawPath);
           if (target.startsWith(root + path.sep)) {
             try {
               await fs.promises.lstat(target);
@@ -2200,6 +2533,12 @@ export class ScraperOrchestrator extends EventEmitter {
     };
 
     await Promise.all(Array.from({ length: WORKER_COUNT }, () => runWorker()));
+
+    for (const id of validIds) {
+      if ((this.itemTransferPromises.get(id)?.size ?? 0) === 0) {
+        this.canceledItemReasons.delete(id);
+      }
+    }
 
     if (removedItems.length > 0) {
       this.log(
@@ -4850,6 +5189,7 @@ export class ScraperOrchestrator extends EventEmitter {
       const newlyAddedIds: number[] = [];
       for (const id of marked.queuedIds) {
         if (!this.pendingDownloadQueueSet.has(id) && !this.inFlightDownloadIds.has(id)) {
+          this.canceledItemReasons.delete(id);
           this.pendingDownloadQueueSet.add(id);
           this.pendingDownloadQueueIds.push(id);
           if (isRuleScopedQueue) {
@@ -4919,6 +5259,9 @@ export class ScraperOrchestrator extends EventEmitter {
     }
 
     const run = createSyncRun('download', 'incremental', false);
+    for (const id of marked.queuedIds) {
+      this.canceledItemReasons.delete(id);
+    }
     this.priorityDownloadQueueIds = [];
     this.priorityDownloadQueueSet.clear();
     this.pendingDownloadQueueIds = [...marked.queuedIds];
@@ -5034,14 +5377,14 @@ export class ScraperOrchestrator extends EventEmitter {
           () => getInternalConfig().maxConcurrency,
           signal,
           async (itemId) => {
-          if (signal.aborted) return;
+          if (signal.aborted || this.getItemCancelReason(itemId) !== null) return;
           this.inFlightDownloadIds.add(itemId);
           this.priorityDownloadQueueSet.delete(itemId);
           this.pendingDownloadQueueSet.delete(itemId);
           const applyReleaseTypeFilter = this.ruleFilteredDownloadIds.has(itemId);
           try {
             const item = getRepositoryItemById(itemId);
-            if (!item) return;
+            if (!item || this.getItemCancelReason(itemId) !== null) return;
 
             const filesToDownload = [];
             for (const f of item.files) {
@@ -5090,7 +5433,7 @@ export class ScraperOrchestrator extends EventEmitter {
               failed += outcome.failed;
               bytes += outcome.bytes;
             } catch (itemErr) {
-              if (signal.aborted) return;
+              if (signal.aborted || this.getItemCancelReason(item.id) !== null) return;
               const errMsg = itemErr instanceof Error ? itemErr.message : String(itemErr);
               if (/Cloudflare|Authentication|Re-authentication/i.test(errMsg)) {
                 throw itemErr;
@@ -5421,381 +5764,418 @@ export class ScraperOrchestrator extends EventEmitter {
     isDryRun = false,
     applyReleaseTypeFilter = false,
   ): Promise<{ downloaded: number; skipped: number; failed: number; bytes: number; wouldRecover: number }> {
-    let downloaded = 0;
-    let skipped = 0;
-    let failed = 0;
-    let bytes = 0;
-    let wouldRecover = 0;
+    const runPromise = (async () => {
+      const itemScope = this.createItemScopedSignal(item.id, signal);
+      const itemSignal = itemScope.signal;
+      let downloaded = 0;
+      let skipped = 0;
+      let failed = 0;
+      let bytes = 0;
+      let wouldRecover = 0;
 
-    const pageUrl = item.remoteUrl.split('#')[0];
-    let freshDownloads: DiscoveredRelease[] = [];
-
-    if (pageUrl.startsWith('http')) {
-      const pageData = await this.client.fetchPageHtml(pageUrl, cfg, signal, runLogger);
-      if (pageData.status >= 400) {
-        throw new Error(`HTTP ${pageData.status} fetching release page ${pageData.finalUrl}`);
-      }
-      const wpPostIdHint = item.wpPostId ?? this.client.extractWpPostIdHint(pageData.html);
-      const wpData = await this.client.fetchReleaseWpMetadata(
-        pageData.finalUrl,
-        wpPostIdHint,
-        cfg,
-        signal,
-        runLogger,
-      );
-      const dynamic = await this.client.extractDynamicReleaseDownloads(
-        pageData.html,
-        pageData.finalUrl,
-        cfg,
-        signal,
-        runLogger,
-      );
-      const linked = this.client.extractLinksFromHtml(pageData.html, pageData.finalUrl, cfg).downloads;
-      const deduped = new Map<string, DiscoveredRelease>();
-      for (const candidate of [...dynamic, ...linked]) {
-        const key = candidate.filename.toLowerCase();
-        const existing = deduped.get(key);
-        if (!existing) {
-          deduped.set(key, candidate);
-        } else if (
-          candidate.downloadUrl &&
-          candidate.downloadUrl !== existing.downloadUrl &&
-          !(existing.alternateDownloadUrls || []).includes(candidate.downloadUrl)
-        ) {
-          existing.alternateDownloadUrls = [
-            ...(existing.alternateDownloadUrls || []),
-            candidate.downloadUrl,
-          ];
+      try {
+        if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) {
+          return { downloaded, skipped, failed, bytes, wouldRecover };
         }
-      }
-      freshDownloads = Array.from(deduped.values());
 
-      if (!isDryRun) {
-        const allRoleInputs = freshDownloads.length > 0 ? freshDownloads : item.files;
-        const allRoleFilenames = allRoleInputs.map((f) => f.filename);
-        const fileRoles = allRoleInputs.map((f) =>
-          classifyFileRole(f.filename, f.displayLabel || f.filename, {
-            genres: wpData?.genres ?? item.genres,
-            languages: wpData?.languages ?? item.languages,
-            sources: wpData?.sources ?? item.sources,
-            title: wpData?.title ?? item.title,
-            systemName: item.systemName,
-            siblingFilenames: allRoleFilenames,
-          }),
-        );
+        const pageUrl = item.remoteUrl.split('#')[0];
+        let freshDownloads: DiscoveredRelease[] = [];
 
-        try {
-          const freshMeta = this.client.extractReleaseMetadata(
+        if (pageUrl.startsWith('http')) {
+          const pageData = await this.client.fetchPageHtml(pageUrl, cfg, itemSignal, runLogger);
+          if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) {
+            return { downloaded, skipped, failed, bytes, wouldRecover };
+          }
+          if (pageData.status >= 400) {
+            throw new Error(`HTTP ${pageData.status} fetching release page ${pageData.finalUrl}`);
+          }
+          const wpPostIdHint = item.wpPostId ?? this.client.extractWpPostIdHint(pageData.html);
+          const wpData = await this.client.fetchReleaseWpMetadata(
+            pageData.finalUrl,
+            wpPostIdHint,
+            cfg,
+            itemSignal,
+            runLogger,
+          );
+          if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) {
+            return { downloaded, skipped, failed, bytes, wouldRecover };
+          }
+          const dynamic = await this.client.extractDynamicReleaseDownloads(
             pageData.html,
             pageData.finalUrl,
-            wpData,
-            fileRoles,
+            cfg,
+            itemSignal,
+            runLogger,
           );
-          const releaseDir =
-            this.resolveReleaseDir(item, root) ||
-            path.dirname(resolveMirroredPaths(cfg.baseUrl, pageData.finalUrl, root, 'probe.zip').localPath);
-          if (releaseDir) {
-            const mirrored = await this.client.mirrorReleaseAssets(
-              freshMeta,
-              releaseDir,
-              cfg,
-              signal,
-              runLogger,
-            );
-            updateCatalogReleaseMetadata(
-              item.id,
-              mirrored.metadata,
-              mirrored.coverAbsPath,
-              mirrored.screenshotAbsPaths,
-            );
+          if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) {
+            return { downloaded, skipped, failed, bytes, wouldRecover };
           }
-        } catch (assetErr) {
-          if (signal.aborted) throw assetErr;
-          runLogger(
-            'warn',
-            `Metadata/artwork refresh skipped during retry for ${item.title}`,
-            assetErr instanceof Error ? assetErr.message : String(assetErr),
-          );
-        }
-      }
-    }
-
-    // Release was interrupted mid-metadata before any child file rows were created, OR was queued
-    // via Sync Rules with additional policy-eligible sibling files to fetch: seed & download discovered archives.
-    if (filesToRetry.length === 0) {
-      if (freshDownloads.length === 0) {
-        throw new Error(`No downloadable archive files found on release page ${pageUrl}`);
-      }
-
-      let targetDownloads = freshDownloads;
-      if (applyReleaseTypeFilter) {
-        const liveAllowedTypes = normalizeAllowedReleaseTypes(getInternalConfig().allowedReleaseTypes);
-        if (liveAllowedTypes.length > 0) {
-          const latestItem = getRepositoryItemById(item.id) || item;
-          const siblingFilenames = Array.from(
-            new Set([
-              ...freshDownloads.map((d) => (d.filename || '').trim()).filter(Boolean),
-              ...latestItem.files.map((f) => (f.filename || '').trim()).filter(Boolean),
-            ]),
-          );
-          const roleCtx = {
-            genres: latestItem.genres,
-            languages: latestItem.languages,
-            sources: latestItem.sources,
-            title: latestItem.title,
-            systemName: latestItem.systemName,
-            siblingFilenames,
-          };
-          const freshRoles = freshDownloads.map((d) =>
-            classifyFileRole(d.filename, d.displayLabel || d.filename, roleCtx),
-          );
-          const baseMetaTags = deriveReleaseTags(
-            {
-              genres: latestItem.genres,
-              languages: latestItem.languages,
-              sources: latestItem.sources,
-              systemName: latestItem.systemName,
-            },
-            freshRoles,
-          );
-          targetDownloads = freshDownloads.filter((rel, idx) => {
-            const fileTypeKeys = classifyFileRoleToTypeKeys(
-              freshRoles[idx],
-              baseMetaTags,
-              latestItem.systemName,
-            );
-            const match = evaluateReleaseTypeMatch(fileTypeKeys, liveAllowedTypes);
-            if (!match.allowed) {
-              runLogger(
-                'info',
-                `[Type Filter] Skipped ${rel.filename}`,
-                `Detected type: ${match.detectedLabels.join(', ') || freshRoles[idx]} (excluded by policy)`,
-              );
-              return false;
+          const linked = this.client.extractLinksFromHtml(pageData.html, pageData.finalUrl, cfg).downloads;
+          const deduped = new Map<string, DiscoveredRelease>();
+          for (const candidate of [...dynamic, ...linked]) {
+            const key = candidate.filename.toLowerCase();
+            const existing = deduped.get(key);
+            if (!existing) {
+              deduped.set(key, candidate);
+            } else if (
+              candidate.downloadUrl &&
+              candidate.downloadUrl !== existing.downloadUrl &&
+              !(existing.alternateDownloadUrls || []).includes(candidate.downloadUrl)
+            ) {
+              existing.alternateDownloadUrls = [
+                ...(existing.alternateDownloadUrls || []),
+                candidate.downloadUrl,
+              ];
             }
-            return true;
-          });
-          if (targetDownloads.length === 0) {
-            if (!isDryRun) {
+          }
+          freshDownloads = Array.from(deduped.values());
+
+          if (!isDryRun && !itemSignal.aborted && this.getItemCancelReason(item.id) === null) {
+            const allRoleInputs = freshDownloads.length > 0 ? freshDownloads : item.files;
+            const allRoleFilenames = allRoleInputs.map((f) => f.filename);
+            const fileRoles = allRoleInputs.map((f) =>
+              classifyFileRole(f.filename, f.displayLabel || f.filename, {
+                genres: wpData?.genres ?? item.genres,
+                languages: wpData?.languages ?? item.languages,
+                sources: wpData?.sources ?? item.sources,
+                title: wpData?.title ?? item.title,
+                systemName: item.systemName,
+                siblingFilenames: allRoleFilenames,
+              }),
+            );
+
+            try {
+              const freshMeta = this.client.extractReleaseMetadata(
+                pageData.html,
+                pageData.finalUrl,
+                wpData,
+                fileRoles,
+              );
+              const releaseDir =
+                this.resolveReleaseDir(item, root) ||
+                path.dirname(resolveMirroredPaths(cfg.baseUrl, pageData.finalUrl, root, 'probe.zip').localPath);
+              if (releaseDir && this.getItemCancelReason(item.id) === null) {
+                const mirrored = await this.client.mirrorReleaseAssets(
+                  freshMeta,
+                  releaseDir,
+                  cfg,
+                  itemSignal,
+                  runLogger,
+                );
+                if (!itemSignal.aborted && this.getItemCancelReason(item.id) === null) {
+                  updateCatalogReleaseMetadata(
+                    item.id,
+                    mirrored.metadata,
+                    mirrored.coverAbsPath,
+                    mirrored.screenshotAbsPaths,
+                  );
+                }
+              }
+            } catch (assetErr) {
+              if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) {
+                return { downloaded, skipped, failed, bytes, wouldRecover };
+              }
+              runLogger(
+                'warn',
+                `Metadata/artwork refresh skipped during retry for ${item.title}`,
+                assetErr instanceof Error ? assetErr.message : String(assetErr),
+              );
+            }
+          }
+        }
+
+        if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) {
+          return { downloaded, skipped, failed, bytes, wouldRecover };
+        }
+
+        // Release was interrupted mid-metadata before any child file rows were created, OR was queued
+        // via Sync Rules with additional policy-eligible sibling files to fetch: seed & download discovered archives.
+        if (filesToRetry.length === 0) {
+          if (freshDownloads.length === 0) {
+            throw new Error(`No downloadable archive files found on release page ${pageUrl}`);
+          }
+
+          let targetDownloads = freshDownloads;
+          if (applyReleaseTypeFilter) {
+            const liveAllowedTypes = normalizeAllowedReleaseTypes(getInternalConfig().allowedReleaseTypes);
+            if (liveAllowedTypes.length > 0) {
+              const latestItem = getRepositoryItemById(item.id) || item;
+              const siblingFilenames = Array.from(
+                new Set([
+                  ...freshDownloads.map((d) => (d.filename || '').trim()).filter(Boolean),
+                  ...latestItem.files.map((f) => (f.filename || '').trim()).filter(Boolean),
+                ]),
+              );
+              const roleCtx = {
+                genres: latestItem.genres,
+                languages: latestItem.languages,
+                sources: latestItem.sources,
+                title: latestItem.title,
+                systemName: latestItem.systemName,
+                siblingFilenames,
+              };
+              const freshRoles = freshDownloads.map((d) =>
+                classifyFileRole(d.filename, d.displayLabel || d.filename, roleCtx),
+              );
+              const baseMetaTags = deriveReleaseTags(
+                {
+                  genres: latestItem.genres,
+                  languages: latestItem.languages,
+                  sources: latestItem.sources,
+                  systemName: latestItem.systemName,
+                },
+                freshRoles,
+              );
+              targetDownloads = freshDownloads.filter((rel, idx) => {
+                const fileTypeKeys = classifyFileRoleToTypeKeys(
+                  freshRoles[idx],
+                  baseMetaTags,
+                  latestItem.systemName,
+                );
+                const match = evaluateReleaseTypeMatch(fileTypeKeys, liveAllowedTypes);
+                if (!match.allowed) {
+                  runLogger(
+                    'info',
+                    `[Type Filter] Skipped ${rel.filename}`,
+                    `Detected type: ${match.detectedLabels.join(', ') || freshRoles[idx]} (excluded by policy)`,
+                  );
+                  return false;
+                }
+                return true;
+              });
+              if (targetDownloads.length === 0) {
+                if (!isDryRun && this.getItemCancelReason(item.id) === null) {
+                  persistDiscoveredReleaseDownloadHints(
+                    pageUrl,
+                    freshDownloads.map((d) => ({ filename: d.filename, fileSize: null })),
+                    { replace: true },
+                  );
+                  if (!itemSignal.aborted) {
+                    markCatalogReleaseRemoteChecked(item.id);
+                  }
+                  recomputeReleaseRollup(item.id);
+                  if (!itemSignal.aborted) {
+                    this.emitCatalogUpdated('release_verified', item.id);
+                  }
+                }
+                return { downloaded, skipped, failed, bytes, wouldRecover };
+              }
+            }
+          }
+
+          await runWithConcurrency(
+            targetDownloads,
+            () => getInternalConfig().maxConcurrency,
+            itemSignal,
+            async (release) => {
+            if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) return;
+            if (isDryRun) {
+              const mirrored = resolveMirroredPaths(cfg.baseUrl, release.pageUrl || pageUrl, cfg.downloadDir, release.filename);
+              const remotePath = release.remotePath || mirrored.remotePath;
+              const expectedLocal = path.resolve(cfg.downloadDir, remotePath);
+              const existingStat = await fs.promises.stat(expectedLocal).catch(() => null);
+              const alreadyExists = Boolean(existingStat && existingStat.size > 0);
+              if (alreadyExists) {
+                skipped += 1;
+              } else {
+                wouldRecover += 1;
+                runLogger(
+                  'info',
+                  `[Dry Run · Retry] Verified fresh download link for ${remotePath}`,
+                  release.downloadUrl,
+                );
+              }
+              return;
+            }
+            const outcome = await this.downloadReleaseFile(
+              item.id,
+              release,
+              cfg,
+              runId,
+              itemSignal,
+              runLogger,
+              getRepositoryItemById(item.id) || item,
+            );
+            if (outcome.downloaded) downloaded += 1;
+            if (outcome.skipped) skipped += 1;
+            if (outcome.failed) failed += 1;
+            bytes += outcome.bytes;
+          }, this.subscribeRuntimeConfig);
+          if (!isDryRun && this.getItemCancelReason(item.id) === null) {
+            if (freshDownloads.length > 0) {
               persistDiscoveredReleaseDownloadHints(
                 pageUrl,
                 freshDownloads.map((d) => ({ filename: d.filename, fileSize: null })),
                 { replace: true },
               );
-              if (!signal.aborted) {
-                markCatalogReleaseRemoteChecked(item.id);
-              }
-              recomputeReleaseRollup(item.id);
-              if (!signal.aborted) {
-                this.emitCatalogUpdated('release_verified', item.id);
-              }
             }
-            return { downloaded, skipped, failed, bytes, wouldRecover };
+            if (!itemSignal.aborted && failed === 0) {
+              markCatalogReleaseRemoteChecked(item.id);
+            }
+            recomputeReleaseRollup(item.id);
+            if (!itemSignal.aborted && failed === 0 && downloaded === 0) {
+              this.emitCatalogUpdated('release_verified', item.id);
+            }
           }
+          return { downloaded, skipped, failed, bytes, wouldRecover };
         }
-      }
 
-      await runWithConcurrency(
-        targetDownloads,
-        () => getInternalConfig().maxConcurrency,
-        signal,
-        async (release) => {
-        if (signal.aborted) return;
-        if (isDryRun) {
-          const mirrored = resolveMirroredPaths(cfg.baseUrl, release.pageUrl || pageUrl, cfg.downloadDir, release.filename);
-          const remotePath = release.remotePath || mirrored.remotePath;
-          const expectedLocal = path.resolve(cfg.downloadDir, remotePath);
-          const existingStat = await fs.promises.stat(expectedLocal).catch(() => null);
-          const alreadyExists = Boolean(existingStat && existingStat.size > 0);
-          if (alreadyExists) {
-            skipped += 1;
-          } else {
-            wouldRecover += 1;
+        const matchFreshDownload = (targetFile: ReleaseFileRecord): DiscoveredRelease | undefined => {
+          if (freshDownloads.length === 0) return undefined;
+          const lowerFilename = targetFile.filename.toLowerCase();
+          const lowerLabel = (targetFile.displayLabel || '').toLowerCase();
+
+          const direct =
+            freshDownloads.find((f) => f.filename === targetFile.filename) ||
+            freshDownloads.find((f) => f.filename.toLowerCase() === lowerFilename) ||
+            freshDownloads.find((f) => f.remoteUrl === targetFile.remoteUrl) ||
+            (lowerLabel ? freshDownloads.find((f) => (f.displayLabel || '').toLowerCase() === lowerLabel) : undefined);
+          if (direct) return direct;
+
+          if (freshDownloads.length === 1 && item.files.length <= 1) {
+            return freshDownloads[0];
+          }
+
+          if (filesToRetry.length === 1) {
+            const alreadyOkFilenames = new Set(
+              item.files
+                .filter((f) => f.id !== targetFile.id && (f.status === 'downloaded' || f.status === 'skipped'))
+                .map((f) => f.filename.toLowerCase()),
+            );
+            const unmatched = freshDownloads.filter((fd) => !alreadyOkFilenames.has(fd.filename.toLowerCase()));
+            if (unmatched.length === 1) {
+              return unmatched[0];
+            }
+          }
+
+          return undefined;
+        };
+
+        await runWithConcurrency(
+          filesToRetry,
+          () => getInternalConfig().maxConcurrency,
+          itemSignal,
+          async (targetFile, fileIdx) => {
+          if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) return;
+          const matched = matchFreshDownload(targetFile);
+
+          // If no fresh download link was extracted and stored downloadUrl is just the page URL itself, fail explicitly
+          const storedUrlClean = (targetFile.downloadUrl || '').split('#')[0];
+          const targetStat = targetFile.localPath
+            ? await fs.promises.stat(targetFile.localPath).catch(() => null)
+            : null;
+          const targetAlreadyOnDisk = Boolean(targetStat && targetStat.size > 0);
+          if (!matched) {
             runLogger(
-              'info',
-              `[Dry Run · Retry] Verified fresh download link for ${remotePath}`,
-              release.downloadUrl,
+              'debug',
+              `[Retry] No exact fresh link match for "${targetFile.filename}" on ${pageUrl}`,
+              `freshCandidates=${freshDownloads.length} [${freshDownloads.map((d) => d.filename).slice(0, 6).join(', ')}], onDisk=${targetAlreadyOnDisk}`,
             );
           }
-          return;
-        }
-        const outcome = await this.downloadReleaseFile(
-          item.id,
-          release,
-          cfg,
-          runId,
-          signal,
-          runLogger,
-          getRepositoryItemById(item.id) || item,
-        );
-        if (outcome.downloaded) downloaded += 1;
-        if (outcome.skipped) skipped += 1;
-        if (outcome.failed) failed += 1;
-        bytes += outcome.bytes;
-      }, this.subscribeRuntimeConfig);
-      if (!isDryRun) {
-        if (freshDownloads.length > 0) {
-          persistDiscoveredReleaseDownloadHints(
+          if (!matched && !targetAlreadyOnDisk && (!storedUrlClean.startsWith('http') || storedUrlClean === pageUrl)) {
+            if (isDryRun) {
+              runLogger(
+                'warn',
+                `[Dry Run · Retry] Could not resolve fresh download link for ${targetFile.filename}`,
+                pageUrl,
+              );
+              failed += 1;
+              return;
+            }
+            if (this.getItemCancelReason(item.id) !== null) return;
+            upsertReleaseFile({
+              releaseId: item.id,
+              targetFileId: targetFile.id,
+              remoteUrl: targetFile.remoteUrl,
+              downloadUrl: targetFile.downloadUrl,
+              remotePath: targetFile.remotePath,
+              localPath: targetFile.localPath,
+              filename: targetFile.filename,
+              displayLabel: targetFile.displayLabel,
+              fileRole: targetFile.fileRole,
+              status: 'failed',
+              errorMessage: `Could not resolve a fresh download link from ${pageUrl}`,
+              lastRunId: runId,
+            });
+            runLogger('error', `Could not resolve fresh download link for ${targetFile.filename}`, pageUrl);
+            this.emitCatalogUpdated('file_failed', item.id);
+            failed += 1;
+            return;
+          }
+
+          const release: DiscoveredRelease = matched || {
+            remoteUrl: targetFile.remoteUrl,
             pageUrl,
-            freshDownloads.map((d) => ({ filename: d.filename, fileSize: null })),
-            { replace: true },
+            downloadUrl: targetFile.downloadUrl,
+            remotePath: targetFile.remotePath,
+            filename: targetFile.filename,
+            displayLabel: targetFile.displayLabel,
+            systemName: item.systemName,
+            releaseType: targetFile.fileRole,
+            title: item.title,
+            publishedAt: item.publishedAt,
+          };
+
+          if (isDryRun) {
+            if (targetAlreadyOnDisk) {
+              skipped += 1;
+            } else {
+              wouldRecover += 1;
+              runLogger(
+                'info',
+                `[Dry Run · Retry] Verified fresh download link for ${release.remotePath || release.filename}`,
+                release.downloadUrl,
+              );
+            }
+            return;
+          }
+
+          const latestRetryItem = getRepositoryItemById(item.id) || item;
+          const retryFoundIdx = latestRetryItem.files.findIndex((f) => f.id === targetFile.id);
+          const retryItemTotal = Math.max(latestRetryItem.files.length, filesToRetry.length, 1);
+          const outcome = await this.downloadReleaseFile(
+            item.id,
+            release,
+            cfg,
+            runId,
+            itemSignal,
+            runLogger,
+            latestRetryItem,
+            targetFile.id,
+            {
+              index: retryFoundIdx >= 0 ? retryFoundIdx + 1 : fileIdx + 1,
+              total: retryItemTotal,
+            },
           );
-        }
-        if (!signal.aborted && failed === 0) {
+          if (outcome.downloaded) downloaded += 1;
+          if (outcome.skipped) skipped += 1;
+          if (outcome.failed) failed += 1;
+          bytes += outcome.bytes;
+        }, this.subscribeRuntimeConfig);
+
+        if (!isDryRun && !itemSignal.aborted && failed === 0 && this.getItemCancelReason(item.id) === null) {
+          if (freshDownloads.length > 0) {
+            persistDiscoveredReleaseDownloadHints(
+              pageUrl,
+              freshDownloads.map((d) => ({ filename: d.filename, fileSize: null })),
+              { replace: true },
+            );
+          }
           markCatalogReleaseRemoteChecked(item.id);
         }
-        recomputeReleaseRollup(item.id);
-        if (!signal.aborted && failed === 0 && downloaded === 0) {
-          this.emitCatalogUpdated('release_verified', item.id);
+
+        return { downloaded, skipped, failed, bytes, wouldRecover };
+      } catch (err) {
+        if (this.getItemCancelReason(item.id) !== null && !signal.aborted) {
+          return { downloaded, skipped, failed, bytes, wouldRecover };
         }
+        throw err;
+      } finally {
+        itemScope.cleanup();
       }
-      return { downloaded, skipped, failed, bytes, wouldRecover };
-    }
+    })();
 
-    const matchFreshDownload = (targetFile: ReleaseFileRecord): DiscoveredRelease | undefined => {
-      if (freshDownloads.length === 0) return undefined;
-      const lowerFilename = targetFile.filename.toLowerCase();
-      const lowerLabel = (targetFile.displayLabel || '').toLowerCase();
-
-      const direct =
-        freshDownloads.find((f) => f.filename === targetFile.filename) ||
-        freshDownloads.find((f) => f.filename.toLowerCase() === lowerFilename) ||
-        freshDownloads.find((f) => f.remoteUrl === targetFile.remoteUrl) ||
-        (lowerLabel ? freshDownloads.find((f) => (f.displayLabel || '').toLowerCase() === lowerLabel) : undefined);
-      if (direct) return direct;
-
-      if (freshDownloads.length === 1 && item.files.length <= 1) {
-        return freshDownloads[0];
-      }
-
-      if (filesToRetry.length === 1) {
-        const alreadyOkFilenames = new Set(
-          item.files
-            .filter((f) => f.id !== targetFile.id && (f.status === 'downloaded' || f.status === 'skipped'))
-            .map((f) => f.filename.toLowerCase()),
-        );
-        const unmatched = freshDownloads.filter((fd) => !alreadyOkFilenames.has(fd.filename.toLowerCase()));
-        if (unmatched.length === 1) {
-          return unmatched[0];
-        }
-      }
-
-      return undefined;
-    };
-
-    await runWithConcurrency(
-      filesToRetry,
-      () => getInternalConfig().maxConcurrency,
-      signal,
-      async (targetFile, fileIdx) => {
-      if (signal.aborted) return;
-      const matched = matchFreshDownload(targetFile);
-
-      // If no fresh download link was extracted and stored downloadUrl is just the page URL itself, fail explicitly
-      const storedUrlClean = (targetFile.downloadUrl || '').split('#')[0];
-      const targetStat = targetFile.localPath
-        ? await fs.promises.stat(targetFile.localPath).catch(() => null)
-        : null;
-      const targetAlreadyOnDisk = Boolean(targetStat && targetStat.size > 0);
-      if (!matched) {
-        runLogger(
-          'debug',
-          `[Retry] No exact fresh link match for "${targetFile.filename}" on ${pageUrl}`,
-          `freshCandidates=${freshDownloads.length} [${freshDownloads.map((d) => d.filename).slice(0, 6).join(', ')}], onDisk=${targetAlreadyOnDisk}`,
-        );
-      }
-      if (!matched && !targetAlreadyOnDisk && (!storedUrlClean.startsWith('http') || storedUrlClean === pageUrl)) {
-        if (isDryRun) {
-          runLogger(
-            'warn',
-            `[Dry Run · Retry] Could not resolve fresh download link for ${targetFile.filename}`,
-            pageUrl,
-          );
-          failed += 1;
-          return;
-        }
-        upsertReleaseFile({
-          releaseId: item.id,
-          targetFileId: targetFile.id,
-          remoteUrl: targetFile.remoteUrl,
-          downloadUrl: targetFile.downloadUrl,
-          remotePath: targetFile.remotePath,
-          localPath: targetFile.localPath,
-          filename: targetFile.filename,
-          displayLabel: targetFile.displayLabel,
-          fileRole: targetFile.fileRole,
-          status: 'failed',
-          errorMessage: `Could not resolve a fresh download link from ${pageUrl}`,
-          lastRunId: runId,
-        });
-        runLogger('error', `Could not resolve fresh download link for ${targetFile.filename}`, pageUrl);
-        this.emitCatalogUpdated('file_failed', item.id);
-        failed += 1;
-        return;
-      }
-
-      const release: DiscoveredRelease = matched || {
-        remoteUrl: targetFile.remoteUrl,
-        pageUrl,
-        downloadUrl: targetFile.downloadUrl,
-        remotePath: targetFile.remotePath,
-        filename: targetFile.filename,
-        displayLabel: targetFile.displayLabel,
-        systemName: item.systemName,
-        releaseType: targetFile.fileRole,
-        title: item.title,
-        publishedAt: item.publishedAt,
-      };
-
-      if (isDryRun) {
-        if (targetAlreadyOnDisk) {
-          skipped += 1;
-        } else {
-          wouldRecover += 1;
-          runLogger(
-            'info',
-            `[Dry Run · Retry] Verified fresh download link for ${release.remotePath || release.filename}`,
-            release.downloadUrl,
-          );
-        }
-        return;
-      }
-
-      const latestRetryItem = getRepositoryItemById(item.id) || item;
-      const retryFoundIdx = latestRetryItem.files.findIndex((f) => f.id === targetFile.id);
-      const retryItemTotal = Math.max(latestRetryItem.files.length, filesToRetry.length, 1);
-      const outcome = await this.downloadReleaseFile(
-        item.id,
-        release,
-        cfg,
-        runId,
-        signal,
-        runLogger,
-        latestRetryItem,
-        targetFile.id,
-        {
-          index: retryFoundIdx >= 0 ? retryFoundIdx + 1 : fileIdx + 1,
-          total: retryItemTotal,
-        },
-      );
-      if (outcome.downloaded) downloaded += 1;
-      if (outcome.skipped) skipped += 1;
-      if (outcome.failed) failed += 1;
-      bytes += outcome.bytes;
-    }, this.subscribeRuntimeConfig);
-
-    if (!isDryRun && !signal.aborted && failed === 0) {
-      if (freshDownloads.length > 0) {
-        persistDiscoveredReleaseDownloadHints(
-          pageUrl,
-          freshDownloads.map((d) => ({ filename: d.filename, fileSize: null })),
-          { replace: true },
-        );
-      }
-      markCatalogReleaseRemoteChecked(item.id);
-    }
-
-    return { downloaded, skipped, failed, bytes, wouldRecover };
+    return this.trackItemTransferPromise(item.id, runPromise);
   }
 
   private appendEntriesToActiveDownloadQueueForRetry(
@@ -5837,6 +6217,7 @@ export class ScraperOrchestrator extends EventEmitter {
           promotedIds.push(id);
           continue;
         }
+        this.canceledItemReasons.delete(id);
         this.pendingDownloadQueueSet.add(id);
         this.priorityDownloadQueueIds.push(id);
         this.priorityDownloadQueueSet.add(id);
@@ -5879,6 +6260,7 @@ export class ScraperOrchestrator extends EventEmitter {
       for (const id of marked.queuedIds) {
         touchedCatalogStatus = true;
         if (!this.pendingDownloadQueueSet.has(id) && !this.inFlightDownloadIds.has(id)) {
+          this.canceledItemReasons.delete(id);
           this.pendingDownloadQueueSet.add(id);
           this.priorityDownloadQueueIds.push(id);
           this.priorityDownloadQueueSet.add(id);
@@ -5966,6 +6348,7 @@ export class ScraperOrchestrator extends EventEmitter {
         skippedInFlightIds.push(entry.itemId);
         continue;
       }
+      this.canceledItemReasons.delete(entry.itemId);
       if (this.pendingRetryQueueKeySet.has(key)) {
         // Still ensure DB queued status is synced in case a partial release needed rollup refresh
         if (entry.fileId !== undefined) {
@@ -6103,6 +6486,7 @@ export class ScraperOrchestrator extends EventEmitter {
     this.pendingRetryQueueEntries = [];
     this.pendingRetryQueueKeySet.clear();
     this.inFlightRetryItemIds.clear();
+    this.canceledItemReasons.delete(item.id);
     if (!isDryRun) {
       this.inFlightRetryItemIds.add(item.id);
       this.setRunProgress(0, 1, 'queue', null);
@@ -6223,7 +6607,7 @@ export class ScraperOrchestrator extends EventEmitter {
                   failed += extraOutcome.failed;
                   bytes += extraOutcome.bytes;
                 } catch (extraErr) {
-                  if (signal.aborted) return;
+                  if (signal.aborted || this.getItemCancelReason(queuedItem.id) !== null) return;
                   const errMsg = extraErr instanceof Error ? extraErr.message : String(extraErr);
                   if (/Cloudflare|Authentication|Re-authentication/i.test(errMsg)) {
                     throw extraErr;
@@ -6264,7 +6648,8 @@ export class ScraperOrchestrator extends EventEmitter {
         }
 
         const resolvedAny = downloaded > 0 || wouldRecover > 0 || skipped > 0;
-        if (!signal.aborted && !resolvedAny) {
+        const primaryCanceled = this.getItemCancelReason(item.id) !== null;
+        if (!signal.aborted && !resolvedAny && !primaryCanceled && failed > 0) {
           const latestItem = getRepositoryItemById(item.id);
           const detailErr = !isDryRun ? latestItem?.errorMessage : null;
           throw new Error(detailErr || `${isDryRun ? 'Dry-run retry' : 'Retry'} failed for all ${Math.max(1, failed)} file(s)`);
@@ -6405,6 +6790,9 @@ export class ScraperOrchestrator extends EventEmitter {
     this.activeRun = run;
     this.abortController = new AbortController();
     this.activeSyncItem = null;
+    for (const t of targets) {
+      this.canceledItemReasons.delete(t.id);
+    }
     this.pendingRetryQueueEntries = targets.map((t) => ({ itemId: t.id }));
     this.pendingRetryQueueKeySet = new Set(targets.map((t) => `${t.id}:all`));
     this.inFlightRetryItemIds.clear();
@@ -6527,7 +6915,7 @@ export class ScraperOrchestrator extends EventEmitter {
                   failed += outcome.failed;
                   bytes += outcome.bytes;
                 } catch (itemErr) {
-                  if (signal.aborted) return;
+                  if (signal.aborted || this.getItemCancelReason(item.id) !== null) return;
                   const errMsg = itemErr instanceof Error ? itemErr.message : String(itemErr);
                   if (/Cloudflare|Authentication|Re-authentication/i.test(errMsg)) {
                     throw itemErr;
@@ -7271,7 +7659,7 @@ export class ScraperOrchestrator extends EventEmitter {
           },
           signal,
           async (rel, fileIdx) => {
-          if (signal.aborted) return;
+          if (signal.aborted || this.getItemCancelReason(parent.id) !== null) return;
 
           // Gracefully enforce live Sync Rule updates right before starting each next file
           // (in-flight transfers finish cleanly; newly excluded remaining files are skipped immediately)
@@ -7345,7 +7733,7 @@ export class ScraperOrchestrator extends EventEmitter {
           persistCounters();
         }, this.subscribeRuntimeConfig);
 
-        if (!signal.aborted && pageFailedCount === 0) {
+        if (!signal.aborted && pageFailedCount === 0 && this.getItemCancelReason(parent.id) === null) {
           if (uniqueReleases.length > 0) {
             persistDiscoveredReleaseDownloadHints(
               canonicalPageUrl,
@@ -9102,123 +9490,173 @@ export class ScraperOrchestrator extends EventEmitter {
     targetFileId?: number,
     fileSequence?: { index: number; total: number },
   ): Promise<{ downloaded: boolean; skipped: boolean; failed: boolean; bytes: number }> {
-    const mirrored = resolveMirroredPaths(
-      cfg.baseUrl,
-      release.pageUrl || release.remoteUrl,
-      cfg.downloadDir,
-      release.filename,
-    );
-    const remotePath = release.remotePath || mirrored.remotePath;
-    const expectedLocalPath = path.resolve(cfg.downloadDir, remotePath);
-    const displayLabel = release.displayLabel || release.filename;
-    const siblingFilenames = Array.from(
-      new Set([
-        release.filename,
-        ...(parentContext?.files || []).map((f) => f.filename),
-        ...(parentContext?.metadata?.downloadHints || []).map((h) => h.filename),
-      ]),
-    );
-    const fileRole = classifyFileRole(release.filename, displayLabel, {
-      genres: parentContext?.genres,
-      languages: parentContext?.languages,
-      sources: parentContext?.sources,
-      title: parentContext?.title || release.title,
-      systemName: parentContext?.systemName || release.systemName,
-      siblingFilenames,
-    });
+    const runPromise = (async () => {
+      const itemScope = this.createItemScopedSignal(releaseId, signal);
+      const itemSignal = itemScope.signal;
+      const root = path.resolve(cfg.downloadDir);
 
-    // Runtime storage-availability + disk-space guardrail BEFORE starting download or marking file active
-    const liveDiskCfg = getInternalConfig();
-    const matchedKnownFile =
-      targetFileId !== undefined
-        ? parentContext?.files?.find((f) => f.id === targetFileId)
-        : parentContext?.files?.find(
-            (f) => f.filename.toLowerCase() === release.filename.toLowerCase(),
+      try {
+        if (itemSignal.aborted || this.getItemCancelReason(releaseId) !== null) {
+          return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+        }
+
+        const mirrored = resolveMirroredPaths(
+          cfg.baseUrl,
+          release.pageUrl || release.remoteUrl,
+          cfg.downloadDir,
+          release.filename,
+        );
+        const remotePath = release.remotePath || mirrored.remotePath;
+        const expectedLocalPath = path.resolve(cfg.downloadDir, remotePath);
+        const displayLabel = release.displayLabel || release.filename;
+        const siblingFilenames = Array.from(
+          new Set([
+            release.filename,
+            ...(parentContext?.files || []).map((f) => f.filename),
+            ...(parentContext?.metadata?.downloadHints || []).map((h) => h.filename),
+          ]),
+        );
+        const fileRole = classifyFileRole(release.filename, displayLabel, {
+          genres: parentContext?.genres,
+          languages: parentContext?.languages,
+          sources: parentContext?.sources,
+          title: parentContext?.title || release.title,
+          systemName: parentContext?.systemName || release.systemName,
+          siblingFilenames,
+        });
+
+        // Runtime storage-availability + disk-space guardrail BEFORE starting download or marking file active
+        const liveDiskCfg = getInternalConfig();
+        const matchedKnownFile =
+          targetFileId !== undefined
+            ? parentContext?.files?.find((f) => f.id === targetFileId)
+            : parentContext?.files?.find(
+                (f) => f.filename.toLowerCase() === release.filename.toLowerCase(),
+              );
+        const knownFileBytes =
+          matchedKnownFile && matchedKnownFile.fileSizeBytes > 0
+            ? matchedKnownFile.fileSizeBytes
+            : 0;
+        try {
+          const preflightDiskEval = await this.checkRuntimeStorageAndDiskGuardrailAsync(
+            liveDiskCfg.downloadDir,
+            liveDiskCfg.minFreeDiskGb,
+            knownFileBytes,
           );
-    const knownFileBytes =
-      matchedKnownFile && matchedKnownFile.fileSizeBytes > 0
-        ? matchedKnownFile.fileSizeBytes
-        : 0;
-    try {
-      const preflightDiskEval = await this.checkRuntimeStorageAndDiskGuardrailAsync(
-        liveDiskCfg.downloadDir,
-        liveDiskCfg.minFreeDiskGb,
-        knownFileBytes,
-      );
-      if (preflightDiskEval.exceedsUsable) {
-        this.triggerLowDiskHalt(runId, preflightDiskEval, release.filename, runLogger);
-        return { downloaded: false, skipped: false, failed: false, bytes: 0 };
-      }
-    } catch (preflightErr) {
-      if (preflightErr instanceof StorageUnavailableGuardrailError) {
-        this.triggerStorageOfflineHalt(runId, preflightErr, release.filename, runLogger);
-        return { downloaded: false, skipped: false, failed: false, bytes: 0 };
-      }
-      throw preflightErr;
-    }
+          if (preflightDiskEval.exceedsUsable) {
+            this.triggerLowDiskHalt(runId, preflightDiskEval, release.filename, runLogger);
+            return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+          }
+        } catch (preflightErr) {
+          if (preflightErr instanceof StorageUnavailableGuardrailError) {
+            this.triggerStorageOfflineHalt(runId, preflightErr, release.filename, runLogger);
+            return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+          }
+          throw preflightErr;
+        }
 
-    const initial = upsertReleaseFile({
-      releaseId,
-      targetFileId,
-      remoteUrl: release.remoteUrl,
-      downloadUrl: release.downloadUrl,
-      remotePath,
-      localPath: expectedLocalPath,
-      filename: release.filename,
-      displayLabel,
-      fileRole,
-      status: 'downloading',
-      lastRunId: runId,
-    });
+        if (itemSignal.aborted || this.getItemCancelReason(releaseId) !== null) {
+          return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+        }
 
-    const completedInItem = initial.release.files.filter(
-      (f) => f.id !== initial.file.id && (f.status === 'downloaded' || f.status === 'skipped'),
-    ).length;
-    const totalInItem = Math.max(fileSequence?.total ?? 0, initial.release.files.length, 1);
+        const initial = upsertReleaseFile({
+          releaseId,
+          targetFileId,
+          remoteUrl: release.remoteUrl,
+          downloadUrl: release.downloadUrl,
+          remotePath,
+          localPath: expectedLocalPath,
+          filename: release.filename,
+          displayLabel,
+          fileRole,
+          status: 'downloading',
+          lastRunId: runId,
+        });
 
-    const resolvedItemTitle = (
-      parentContext?.title ||
-      initial.release.title ||
-      release.title ||
-      release.filename
-    ).trim();
+        const completedInItem = initial.release.files.filter(
+          (f) => f.id !== initial.file.id && (f.status === 'downloaded' || f.status === 'skipped'),
+        ).length;
+        const totalInItem = Math.max(fileSequence?.total ?? 0, initial.release.files.length, 1);
 
-    const resolvedHasCover = Boolean(
-      parentContext?.coverLocalPath ||
-        parentContext?.metadata?.coverUrl ||
-        initial.release.coverLocalPath ||
-        initial.release.metadata?.coverUrl,
-    );
+        const resolvedItemTitle = (
+          parentContext?.title ||
+          initial.release.title ||
+          release.title ||
+          release.filename
+        ).trim();
 
-    const workerKey = `${releaseId}:${initial.file.id}`;
-    const transferEntry: ActiveTransferState = {
-      workerKey,
-      itemId: releaseId,
-      itemTitle: resolvedItemTitle,
-      hasCover: resolvedHasCover,
-      fileId: initial.file.id,
-      fileIndex: fileSequence?.index ?? null,
-      totalFiles: totalInItem,
-      completedFiles: completedInItem,
-      filename: release.filename,
-      systemName: release.systemName,
-      remoteUrl: release.remoteUrl,
-      localPath: initial.file.localPath,
-      bytesReceived: 0,
-      totalBytes: null,
-      bytesPerSec: 0,
-      activeChunks: 1,
-      activeWorkers: this.activeTransfers.size + 1,
-      resumed: false,
-    };
+        const resolvedHasCover = Boolean(
+          parentContext?.coverLocalPath ||
+            parentContext?.metadata?.coverUrl ||
+            initial.release.coverLocalPath ||
+            initial.release.metadata?.coverUrl,
+        );
 
-    const unregisterWorker = () => {
-      this.activeTransfers.delete(workerKey);
-      this.activeTransferOrder = this.activeTransferOrder.filter((k) => k !== workerKey);
-      this.syncActiveTransferSnapshot(true);
-      const remaining = this.getOrderedActiveTransfers();
-      if (remaining.length > 0 && this.activeTransfer) {
-        const primary = this.activeTransfer;
+        const workerKey = `${releaseId}:${initial.file.id}`;
+        const transferEntry: ActiveTransferState = {
+          workerKey,
+          itemId: releaseId,
+          itemTitle: resolvedItemTitle,
+          hasCover: resolvedHasCover,
+          fileId: initial.file.id,
+          fileIndex: fileSequence?.index ?? null,
+          totalFiles: totalInItem,
+          completedFiles: completedInItem,
+          filename: release.filename,
+          systemName: release.systemName,
+          remoteUrl: release.remoteUrl,
+          localPath: initial.file.localPath,
+          bytesReceived: 0,
+          totalBytes: null,
+          bytesPerSec: 0,
+          activeChunks: 1,
+          activeWorkers: this.activeTransfers.size + 1,
+          resumed: false,
+        };
+
+        const unregisterWorker = () => {
+          this.activeTransfers.delete(workerKey);
+          this.activeTransferOrder = this.activeTransferOrder.filter((k) => k !== workerKey);
+          this.syncActiveTransferSnapshot(true);
+          const remaining = this.getOrderedActiveTransfers();
+          if (remaining.length > 0 && this.activeTransfer) {
+            const primary = this.activeTransfer;
+            if (primary.itemId && primary.itemId > 0) {
+              this.activeSyncItem = {
+                itemId: primary.itemId,
+                title: (primary.itemTitle || primary.filename).trim(),
+                systemName: primary.systemName,
+                hasCover: Boolean(primary.hasCover),
+              };
+            }
+            this.currentPhase =
+              remaining.length > 1
+                ? `Downloading ${remaining.length} files in parallel (primary: ${primary.systemName} / ${primary.filename})`
+                : `Downloading ${primary.systemName} / ${primary.filename}`;
+            this.emitStatus();
+          } else if (this.activeRun && !signal.aborted) {
+            if (this.getItemCancelReason(releaseId) !== null) {
+              if (this.activeSyncItem?.itemId === releaseId) {
+                this.activeSyncItem = null;
+              }
+              this.emitStatus();
+              return;
+            }
+            this.activeSyncItem = {
+              itemId: releaseId,
+              title: resolvedItemTitle,
+              systemName: transferEntry.systemName,
+              hasCover: resolvedHasCover,
+            };
+            this.currentPhase = `Syncing · ${transferEntry.systemName}: ${resolvedItemTitle}`;
+            this.emitStatus();
+          }
+        };
+
+        this.activeTransfers.set(workerKey, transferEntry);
+        this.activeTransferOrder.push(workerKey);
+        this.syncActiveTransferSnapshot(false);
+        const primary = this.activeTransfer ?? transferEntry;
         if (primary.itemId && primary.itemId > 0) {
           this.activeSyncItem = {
             itemId: primary.itemId,
@@ -9228,343 +9666,358 @@ export class ScraperOrchestrator extends EventEmitter {
           };
         }
         this.currentPhase =
-          remaining.length > 1
-            ? `Downloading ${remaining.length} files in parallel (primary: ${primary.systemName} / ${primary.filename})`
+          this.activeTransfers.size > 1
+            ? `Downloading ${this.activeTransfers.size} files in parallel (primary: ${primary.systemName} / ${primary.filename})`
             : `Downloading ${primary.systemName} / ${primary.filename}`;
+        this.emitCatalogUpdated('file_downloading', releaseId);
         this.emitStatus();
-      } else if (this.activeRun && !signal.aborted) {
-        this.activeSyncItem = {
-          itemId: releaseId,
-          title: resolvedItemTitle,
-          systemName: transferEntry.systemName,
-          hasCover: resolvedHasCover,
-        };
-        this.currentPhase = `Syncing · ${transferEntry.systemName}: ${resolvedItemTitle}`;
-        this.emitStatus();
-      }
-    };
 
-    this.activeTransfers.set(workerKey, transferEntry);
-    this.activeTransferOrder.push(workerKey);
-    this.syncActiveTransferSnapshot(false);
-    const primary = this.activeTransfer ?? transferEntry;
-    if (primary.itemId && primary.itemId > 0) {
-      this.activeSyncItem = {
-        itemId: primary.itemId,
-        title: (primary.itemTitle || primary.filename).trim(),
-        systemName: primary.systemName,
-        hasCover: Boolean(primary.hasCover),
-      };
-    }
-    this.currentPhase =
-      this.activeTransfers.size > 1
-        ? `Downloading ${this.activeTransfers.size} files in parallel (primary: ${primary.systemName} / ${primary.filename})`
-        : `Downloading ${primary.systemName} / ${primary.filename}`;
-    this.emitCatalogUpdated('file_downloading', releaseId);
-    this.emitStatus();
-
-    const preDownloadRateHits = this.rateLimiter.getTelemetry().rateLimitHits;
-    let sawThrottleLog = false;
-    let sawResume = false;
-    const downloadLogger: LoggerFn = (level, message, detail) => {
-      if (level === 'throttle') {
-        sawThrottleLog = true;
-      }
-      runLogger(level, message, detail);
-    };
-
-    try {
-      let activeRelease: DiscoveredRelease = { ...release, remotePath };
-      const fallbackMirrorHosts = listKnownDownloadMirrorHosts(cfg.baseUrl, release.systemName);
-      let res: Awaited<ReturnType<RetroGameTalkClient['downloadFileAtomic']>>;
-      try {
-        res = await this.client.downloadFileAtomic(
-          activeRelease,
-          cfg,
-          signal,
-          (progress) => {
-            if (progress.resumed) sawResume = true;
-            this.handleTransferProgress(workerKey, progress);
-          },
-          downloadLogger,
-          { fallbackMirrorHosts },
-        );
-      } catch (firstErr) {
-        if (
-          firstErr instanceof DiskSpaceGuardrailError ||
-          firstErr instanceof StorageUnavailableGuardrailError
-        ) {
-          throw firstErr;
-        }
-        const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
-        const pageUrl = (release.pageUrl || '').split('#')[0];
-        const isCloudflareErr = /cloudflare/i.test(firstMsg);
-        const isRateLimitErr = /\b(?:429|503)\b|rate limit/i.test(firstMsg);
-        const isDnsErr = isDnsResolutionError(firstErr);
-        const isAuthOrExpiredErr =
-          !isCloudflareErr &&
-          !isRateLimitErr &&
-          !isDnsErr &&
-          /401|403|unauthorized|forbidden|authentication|login|nonce may have expired|expected archive binary/i.test(
-            firstMsg,
-          );
-        const canRefreshLink =
-          !signal.aborted &&
-          !isCloudflareErr &&
-          pageUrl.startsWith('http') &&
-          (isAuthOrExpiredErr ||
-            isDnsErr ||
-            /timed ?out|timedout|body|decode|econnreset|socket/i.test(firstMsg));
-        runLogger(
-          'debug',
-          `[Download] First attempt failed for "${release.filename}"`,
-          `canRefreshLink=${canRefreshLink}, isAuthOrExpired=${isAuthOrExpiredErr}, isDns=${isDnsErr}, error=${formatErrorDetails(firstErr)}`,
-        );
-        if (!canRefreshLink) {
-          throw firstErr;
-        }
-
-        let didReauthenticate = false;
-        if (isAuthOrExpiredErr && cfg.username && cfg.password) {
-          runLogger('warn', `Session or download token expired for ${release.filename}; re-authenticating`);
-          const authRes = await this.client.login(cfg, signal, runLogger);
-          if (authRes.authenticated) {
-            const ts = recordSuccessfulLogin();
-            this.client.setPersistedLastAuthenticatedAt(ts);
-            didReauthenticate = true;
+        const preDownloadRateHits = this.rateLimiter.getTelemetry().rateLimitHits;
+        let sawThrottleLog = false;
+        let sawResume = false;
+        const downloadLogger: LoggerFn = (level, message, detail) => {
+          if (level === 'throttle') {
+            sawThrottleLog = true;
           }
-        }
-
-        // Re-fetch release page to mint a fresh nonce & signed download key, then retry once
-        const pageData = await this.client.fetchPageHtml(pageUrl, cfg, signal, runLogger);
-        if (pageData.status >= 400) {
-          runLogger('debug', `[Download] Link refresh aborted for "${release.filename}" (page HTTP ${pageData.status})`, pageUrl);
-          throw firstErr;
-        }
-        const dynamic = await this.client.extractDynamicReleaseDownloads(
-          pageData.html,
-          pageData.finalUrl,
-          cfg,
-          signal,
-          runLogger,
-        );
-        const linked = this.client.extractLinksFromHtml(pageData.html, pageData.finalUrl, cfg).downloads;
-        const freshCandidates = [...dynamic, ...linked];
-        const sameFileCandidates = freshCandidates.filter(
-          (f) =>
-            f.filename.toLowerCase() === release.filename.toLowerCase() ||
-            f.remoteUrl === release.remoteUrl,
-        );
-        const getHostLower = (u: string): string => {
-          try {
-            return new URL(u).hostname.toLowerCase();
-          } catch {
-            return '';
-          }
+          runLogger(level, message, detail);
         };
-        const failedHostLower = getHostLower(activeRelease.downloadUrl);
-        const matchedFresh =
-          sameFileCandidates.find((f) =>
-            isDnsErr
-              ? getHostLower(f.downloadUrl) !== failedHostLower
-              : f.downloadUrl !== activeRelease.downloadUrl,
-          ) ||
-          sameFileCandidates[0] ||
-          (freshCandidates.length === 1 ? freshCandidates[0] : undefined);
 
-        const freshAlternates = sameFileCandidates
-          .map((f) => f.downloadUrl)
-          .filter((u) => {
-            if (!u || u === matchedFresh?.downloadUrl || u === activeRelease.downloadUrl) return false;
-            if (isDnsErr && getHostLower(u) === failedHostLower) return false;
-            return true;
-          });
-
-        const hasMeaningfulUpdate = Boolean(
-          matchedFresh &&
-            (didReauthenticate ||
-              freshAlternates.length > 0 ||
-              (isDnsErr
-                ? getHostLower(matchedFresh.downloadUrl) !== failedHostLower
-                : matchedFresh.downloadUrl !== activeRelease.downloadUrl)),
-        );
-
-        if (!matchedFresh || !hasMeaningfulUpdate) {
-          runLogger(
-            'debug',
-            `[Download] Link refresh found no updated URL for "${release.filename}"`,
-            `candidates=${freshCandidates.length}, matched=${Boolean(matchedFresh)}, isDns=${isDnsErr}, failedHost=${failedHostLower}, didReauth=${didReauthenticate}`,
-          );
-          throw firstErr;
-        }
-
-        runLogger(
-          'warn',
-          `Refreshing download key and retrying ${release.filename}`,
-          firstMsg,
-        );
-        activeRelease = {
-          ...matchedFresh,
-          alternateDownloadUrls: freshAlternates.length > 0 ? freshAlternates : matchedFresh.alternateDownloadUrls,
-          remotePath,
-        };
-        res = await this.client.downloadFileAtomic(
-          activeRelease,
-          cfg,
-          signal,
-          (progress) => {
-            if (progress.resumed) sawResume = true;
-            this.handleTransferProgress(workerKey, progress);
-          },
-          downloadLogger,
-          { fallbackMirrorHosts },
-        );
-      }
-
-      unregisterWorker();
-      const persistedDownloadUrl = res.resolvedDownloadUrl || activeRelease.downloadUrl;
-
-      if (res.outcome === 'skipped') {
-        let existingMtimeIso: string | null = null;
         try {
-          existingMtimeIso = (await fs.promises.stat(res.localPath)).mtime.toISOString();
-        } catch {
-          existingMtimeIso = null;
-        }
-        upsertReleaseFile({
-          releaseId,
-          targetFileId: initial.file.id,
-          remoteUrl: activeRelease.remoteUrl,
-          downloadUrl: persistedDownloadUrl,
-          remotePath: res.remotePath,
-          localPath: res.localPath,
-          filename: res.filename,
-          displayLabel,
-          fileRole,
-          fileSizeBytes: res.bytes,
-          status: 'downloaded',
-          errorMessage: null,
-          lastRunId: runId,
-          downloadedAt: existingMtimeIso || new Date().toISOString(),
-          preserveExistingDownloadedAt: true,
-        });
-        runLogger('info', `Verified existing file on disk (kept as Downloaded): ${res.remotePath}`);
-        this.emitCatalogUpdated('file_skipped', releaseId);
-        return { downloaded: false, skipped: true, failed: false, bytes: 0 };
-      }
+          let activeRelease: DiscoveredRelease = { ...release, remotePath };
+          const fallbackMirrorHosts = listKnownDownloadMirrorHosts(cfg.baseUrl, release.systemName);
+          let res: Awaited<ReturnType<RetroGameTalkClient['downloadFileAtomic']>>;
+          try {
+            res = await this.client.downloadFileAtomic(
+              activeRelease,
+              cfg,
+              itemSignal,
+              (progress) => {
+                if (progress.resumed) sawResume = true;
+                this.handleTransferProgress(workerKey, progress);
+              },
+              downloadLogger,
+              { fallbackMirrorHosts },
+            );
+          } catch (firstErr) {
+            if (
+              firstErr instanceof DiskSpaceGuardrailError ||
+              firstErr instanceof StorageUnavailableGuardrailError ||
+              itemSignal.aborted ||
+              this.getItemCancelReason(releaseId) !== null
+            ) {
+              throw firstErr;
+            }
+            const firstMsg = firstErr instanceof Error ? firstErr.message : String(firstErr);
+            const pageUrl = (release.pageUrl || '').split('#')[0];
+            const isCloudflareErr = /cloudflare/i.test(firstMsg);
+            const isRateLimitErr = /\b(?:429|503)\b|rate limit/i.test(firstMsg);
+            const isDnsErr = isDnsResolutionError(firstErr);
+            const isAuthOrExpiredErr =
+              !isCloudflareErr &&
+              !isRateLimitErr &&
+              !isDnsErr &&
+              /401|403|unauthorized|forbidden|authentication|login|nonce may have expired|expected archive binary/i.test(
+                firstMsg,
+              );
+            const canRefreshLink =
+              !itemSignal.aborted &&
+              !isCloudflareErr &&
+              pageUrl.startsWith('http') &&
+              (isAuthOrExpiredErr ||
+                isDnsErr ||
+                /timed ?out|timedout|body|decode|econnreset|socket/i.test(firstMsg));
+            runLogger(
+              'debug',
+              `[Download] First attempt failed for "${release.filename}"`,
+              `canRefreshLink=${canRefreshLink}, isAuthOrExpired=${isAuthOrExpiredErr}, isDns=${isDnsErr}, error=${formatErrorDetails(firstErr)}`,
+            );
+            if (!canRefreshLink) {
+              throw firstErr;
+            }
 
-      upsertReleaseFile({
-        releaseId,
-        targetFileId: initial.file.id,
-        remoteUrl: activeRelease.remoteUrl,
-        downloadUrl: persistedDownloadUrl,
-        remotePath: res.remotePath,
-        localPath: res.localPath,
-        filename: res.filename,
-        displayLabel,
-        fileRole,
-        fileSizeBytes: res.bytes,
-        status: 'downloaded',
-        errorMessage: null,
-        lastRunId: runId,
-        downloadedAt: new Date().toISOString(),
-      });
-      runLogger('download', `Mirrored ${res.remotePath}`, `${res.bytes} bytes`);
-      this.emitCatalogUpdated('file_downloaded', releaseId);
-      try {
-        if (sawResume) {
-          recordAchievementCounter('resumes_completed', 1, 'increment');
+            let didReauthenticate = false;
+            if (isAuthOrExpiredErr && cfg.username && cfg.password) {
+              runLogger('warn', `Session or download token expired for ${release.filename}; re-authenticating`);
+              const authRes = await this.client.login(cfg, itemSignal, runLogger);
+              if (authRes.authenticated) {
+                const ts = recordSuccessfulLogin();
+                this.client.setPersistedLastAuthenticatedAt(ts);
+                didReauthenticate = true;
+              }
+            }
+
+            // Re-fetch release page to mint a fresh nonce & signed download key, then retry once
+            const pageData = await this.client.fetchPageHtml(pageUrl, cfg, itemSignal, runLogger);
+            if (pageData.status >= 400) {
+              runLogger('debug', `[Download] Link refresh aborted for "${release.filename}" (page HTTP ${pageData.status})`, pageUrl);
+              throw firstErr;
+            }
+            const dynamic = await this.client.extractDynamicReleaseDownloads(
+              pageData.html,
+              pageData.finalUrl,
+              cfg,
+              itemSignal,
+              runLogger,
+            );
+            const linked = this.client.extractLinksFromHtml(pageData.html, pageData.finalUrl, cfg).downloads;
+            const freshCandidates = [...dynamic, ...linked];
+            const sameFileCandidates = freshCandidates.filter(
+              (f) =>
+                f.filename.toLowerCase() === release.filename.toLowerCase() ||
+                f.remoteUrl === release.remoteUrl,
+            );
+            const getHostLower = (u: string): string => {
+              try {
+                return new URL(u).hostname.toLowerCase();
+              } catch {
+                return '';
+              }
+            };
+            const failedHostLower = getHostLower(activeRelease.downloadUrl);
+            const matchedFresh =
+              sameFileCandidates.find((f) =>
+                isDnsErr
+                  ? getHostLower(f.downloadUrl) !== failedHostLower
+                  : f.downloadUrl !== activeRelease.downloadUrl,
+              ) ||
+              sameFileCandidates[0] ||
+              (freshCandidates.length === 1 ? freshCandidates[0] : undefined);
+
+            const freshAlternates = sameFileCandidates
+              .map((f) => f.downloadUrl)
+              .filter((u) => {
+                if (!u || u === matchedFresh?.downloadUrl || u === activeRelease.downloadUrl) return false;
+                if (isDnsErr && getHostLower(u) === failedHostLower) return false;
+                return true;
+              });
+
+            const hasMeaningfulUpdate = Boolean(
+              matchedFresh &&
+                (didReauthenticate ||
+                  freshAlternates.length > 0 ||
+                  (isDnsErr
+                    ? getHostLower(matchedFresh.downloadUrl) !== failedHostLower
+                    : matchedFresh.downloadUrl !== activeRelease.downloadUrl)),
+            );
+
+            if (!matchedFresh || !hasMeaningfulUpdate) {
+              runLogger(
+                'debug',
+                `[Download] Link refresh found no updated URL for "${release.filename}"`,
+                `candidates=${freshCandidates.length}, matched=${Boolean(matchedFresh)}, isDns=${isDnsErr}, failedHost=${failedHostLower}, didReauth=${didReauthenticate}`,
+              );
+              throw firstErr;
+            }
+
+            runLogger(
+              'warn',
+              `Refreshing download key and retrying ${release.filename}`,
+              firstMsg,
+            );
+            activeRelease = {
+              ...matchedFresh,
+              alternateDownloadUrls: freshAlternates.length > 0 ? freshAlternates : matchedFresh.alternateDownloadUrls,
+              remotePath,
+            };
+            res = await this.client.downloadFileAtomic(
+              activeRelease,
+              cfg,
+              itemSignal,
+              (progress) => {
+                if (progress.resumed) sawResume = true;
+                this.handleTransferProgress(workerKey, progress);
+              },
+              downloadLogger,
+              { fallbackMirrorHosts },
+            );
+          }
+
+          unregisterWorker();
+
+          // Guard against a cancel or delete that raced right as the stream completed:
+          // never leave an orphaned file on disk or resurrect a deleted DB row.
+          const postTransferCancelReason = this.getItemCancelReason(releaseId);
+          if (postTransferCancelReason !== null) {
+            await this.removePartialSidecarsInsideRoot(
+              [expectedLocalPath, initial.file.localPath, res.localPath],
+              root,
+            );
+            if (res.outcome === 'downloaded' && res.localPath) {
+              const resolvedFinished = path.resolve(res.localPath);
+              if (resolvedFinished.startsWith(root + path.sep)) {
+                await fs.promises.rm(resolvedFinished, { force: true }).catch(() => undefined);
+              }
+            }
+            if (postTransferCancelReason === 'canceled' && releaseExistsInCatalog(releaseId)) {
+              cancelCatalogItemsDownloadState([releaseId]);
+              this.emitCatalogUpdated('download_canceled', releaseId);
+            }
+            return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+          }
+
+          const persistedDownloadUrl = res.resolvedDownloadUrl || activeRelease.downloadUrl;
+
+          if (res.outcome === 'skipped') {
+            let existingMtimeIso: string | null = null;
+            try {
+              existingMtimeIso = (await fs.promises.stat(res.localPath)).mtime.toISOString();
+            } catch {
+              existingMtimeIso = null;
+            }
+            upsertReleaseFile({
+              releaseId,
+              targetFileId: initial.file.id,
+              remoteUrl: activeRelease.remoteUrl,
+              downloadUrl: persistedDownloadUrl,
+              remotePath: res.remotePath,
+              localPath: res.localPath,
+              filename: res.filename,
+              displayLabel,
+              fileRole,
+              fileSizeBytes: res.bytes,
+              status: 'downloaded',
+              errorMessage: null,
+              lastRunId: runId,
+              downloadedAt: existingMtimeIso || new Date().toISOString(),
+              preserveExistingDownloadedAt: true,
+            });
+            runLogger('info', `Verified existing file on disk (kept as Downloaded): ${res.remotePath}`);
+            this.emitCatalogUpdated('file_skipped', releaseId);
+            return { downloaded: false, skipped: true, failed: false, bytes: 0 };
+          }
+
+          upsertReleaseFile({
+            releaseId,
+            targetFileId: initial.file.id,
+            remoteUrl: activeRelease.remoteUrl,
+            downloadUrl: persistedDownloadUrl,
+            remotePath: res.remotePath,
+            localPath: res.localPath,
+            filename: res.filename,
+            displayLabel,
+            fileRole,
+            fileSizeBytes: res.bytes,
+            status: 'downloaded',
+            errorMessage: null,
+            lastRunId: runId,
+            downloadedAt: new Date().toISOString(),
+          });
+          runLogger('download', `Mirrored ${res.remotePath}`, `${res.bytes} bytes`);
+          this.emitCatalogUpdated('file_downloaded', releaseId);
+          try {
+            if (sawResume) {
+              recordAchievementCounter('resumes_completed', 1, 'increment');
+            }
+            if (sawThrottleLog || this.rateLimiter.getTelemetry().rateLimitHits > preDownloadRateHits) {
+              recordAchievementCounter('throttles_survived', 1, 'increment');
+            }
+            recordNightOwlIfApplicable();
+            this.evaluateAndEmitAchievements();
+          } catch {
+            // Non-fatal
+          }
+          return { downloaded: true, skipped: false, failed: false, bytes: res.bytes };
+        } catch (err) {
+          unregisterWorker();
+
+          const cancelReason = this.getItemCancelReason(releaseId);
+          if (cancelReason !== null) {
+            await this.removePartialSidecarsInsideRoot(
+              [expectedLocalPath, initial.file.localPath],
+              root,
+            );
+            if (cancelReason === 'canceled' && releaseExistsInCatalog(releaseId)) {
+              cancelCatalogItemsDownloadState([releaseId]);
+              this.emitCatalogUpdated('download_canceled', releaseId);
+            }
+            return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+          }
+
+          if (err instanceof StorageUnavailableGuardrailError) {
+            const pausedStatus = this.activeRun?.triggerType === 'download' ? 'queued' : 'available';
+            upsertReleaseFile({
+              releaseId,
+              targetFileId: initial.file.id,
+              remoteUrl: release.remoteUrl,
+              downloadUrl: release.downloadUrl,
+              remotePath,
+              localPath: initial.file.localPath,
+              filename: release.filename,
+              displayLabel,
+              fileRole,
+              status: pausedStatus,
+              errorMessage: null,
+              lastRunId: runId,
+            });
+            this.triggerStorageOfflineHalt(runId, err, release.filename, runLogger);
+            this.emitCatalogUpdated('file_aborted', releaseId);
+            return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+          }
+          if (err instanceof DiskSpaceGuardrailError) {
+            const pausedStatus = this.activeRun?.triggerType === 'download' ? 'queued' : 'available';
+            upsertReleaseFile({
+              releaseId,
+              targetFileId: initial.file.id,
+              remoteUrl: release.remoteUrl,
+              downloadUrl: release.downloadUrl,
+              remotePath,
+              localPath: initial.file.localPath,
+              filename: release.filename,
+              displayLabel,
+              fileRole,
+              status: pausedStatus,
+              errorMessage: null,
+              lastRunId: runId,
+            });
+            this.triggerLowDiskHalt(runId, err.evaluation, release.filename, runLogger);
+            this.emitCatalogUpdated('file_aborted', releaseId);
+            return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+          }
+          if (signal.aborted) {
+            const abortedStatus = this.activeRun?.triggerType === 'download' ? 'queued' : 'available';
+            upsertReleaseFile({
+              releaseId,
+              targetFileId: initial.file.id,
+              remoteUrl: release.remoteUrl,
+              downloadUrl: release.downloadUrl,
+              remotePath,
+              localPath: initial.file.localPath,
+              filename: release.filename,
+              displayLabel,
+              fileRole,
+              status: abortedStatus,
+              errorMessage: null,
+              lastRunId: runId,
+            });
+            this.emitCatalogUpdated('file_aborted', releaseId);
+            return { downloaded: false, skipped: false, failed: false, bytes: 0 };
+          }
+          const errMsg = err instanceof Error ? err.message : String(err);
+          upsertReleaseFile({
+            releaseId,
+            targetFileId: initial.file.id,
+            remoteUrl: release.remoteUrl,
+            downloadUrl: release.downloadUrl,
+            remotePath,
+            localPath: initial.file.localPath,
+            filename: release.filename,
+            displayLabel,
+            fileRole,
+            status: 'failed',
+            errorMessage: errMsg,
+            lastRunId: runId,
+          });
+          runLogger('debug', `[Download] Failure details for "${release.filename}"`, `localPath="${expectedLocalPath}", ${formatErrorDetails(err)}`);
+          runLogger('error', `Failed ${release.filename}: ${errMsg}`, release.downloadUrl);
+          this.emitCatalogUpdated('file_failed', releaseId);
+          return { downloaded: false, skipped: false, failed: true, bytes: 0 };
         }
-        if (sawThrottleLog || this.rateLimiter.getTelemetry().rateLimitHits > preDownloadRateHits) {
-          recordAchievementCounter('throttles_survived', 1, 'increment');
-        }
-        recordNightOwlIfApplicable();
-        this.evaluateAndEmitAchievements();
-      } catch {
-        // Non-fatal
+      } finally {
+        itemScope.cleanup();
       }
-      return { downloaded: true, skipped: false, failed: false, bytes: res.bytes };
-    } catch (err) {
-      unregisterWorker();
-      if (err instanceof StorageUnavailableGuardrailError) {
-        const pausedStatus = this.activeRun?.triggerType === 'download' ? 'queued' : 'available';
-        upsertReleaseFile({
-          releaseId,
-          targetFileId: initial.file.id,
-          remoteUrl: release.remoteUrl,
-          downloadUrl: release.downloadUrl,
-          remotePath,
-          localPath: initial.file.localPath,
-          filename: release.filename,
-          displayLabel,
-          fileRole,
-          status: pausedStatus,
-          errorMessage: null,
-          lastRunId: runId,
-        });
-        this.triggerStorageOfflineHalt(runId, err, release.filename, runLogger);
-        this.emitCatalogUpdated('file_aborted', releaseId);
-        return { downloaded: false, skipped: false, failed: false, bytes: 0 };
-      }
-      if (err instanceof DiskSpaceGuardrailError) {
-        const pausedStatus = this.activeRun?.triggerType === 'download' ? 'queued' : 'available';
-        upsertReleaseFile({
-          releaseId,
-          targetFileId: initial.file.id,
-          remoteUrl: release.remoteUrl,
-          downloadUrl: release.downloadUrl,
-          remotePath,
-          localPath: initial.file.localPath,
-          filename: release.filename,
-          displayLabel,
-          fileRole,
-          status: pausedStatus,
-          errorMessage: null,
-          lastRunId: runId,
-        });
-        this.triggerLowDiskHalt(runId, err.evaluation, release.filename, runLogger);
-        this.emitCatalogUpdated('file_aborted', releaseId);
-        return { downloaded: false, skipped: false, failed: false, bytes: 0 };
-      }
-      if (signal.aborted) {
-        const abortedStatus = this.activeRun?.triggerType === 'download' ? 'queued' : 'available';
-        upsertReleaseFile({
-          releaseId,
-          targetFileId: initial.file.id,
-          remoteUrl: release.remoteUrl,
-          downloadUrl: release.downloadUrl,
-          remotePath,
-          localPath: initial.file.localPath,
-          filename: release.filename,
-          displayLabel,
-          fileRole,
-          status: abortedStatus,
-          errorMessage: null,
-          lastRunId: runId,
-        });
-        this.emitCatalogUpdated('file_aborted', releaseId);
-        return { downloaded: false, skipped: false, failed: false, bytes: 0 };
-      }
-      const errMsg = err instanceof Error ? err.message : String(err);
-      upsertReleaseFile({
-        releaseId,
-        targetFileId: initial.file.id,
-        remoteUrl: release.remoteUrl,
-        downloadUrl: release.downloadUrl,
-        remotePath,
-        localPath: initial.file.localPath,
-        filename: release.filename,
-        displayLabel,
-        fileRole,
-        status: 'failed',
-        errorMessage: errMsg,
-        lastRunId: runId,
-      });
-      runLogger('debug', `[Download] Failure details for "${release.filename}"`, `localPath="${expectedLocalPath}", ${formatErrorDetails(err)}`);
-      runLogger('error', `Failed ${release.filename}: ${errMsg}`, release.downloadUrl);
-      this.emitCatalogUpdated('file_failed', releaseId);
-      return { downloaded: false, skipped: false, failed: true, bytes: 0 };
-    }
+    })();
+
+    return this.trackItemTransferPromise(releaseId, runPromise);
   }
 
   getPrometheusMetrics(): string {

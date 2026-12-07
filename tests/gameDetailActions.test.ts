@@ -230,6 +230,51 @@ test('resolveGameDetailFooterPlan handles catalog-only, failed, partial, and que
   });
   assert.equal(downloading.primaryAction, 'status_only');
   assert.equal(downloading.secondaryAction, null);
+  assert.equal(downloading.showCancelDownloadInMore, false);
+
+  const downloadingCancelable = resolveGameDetailFooterPlan({
+    hasDownloadedFile: false,
+    canQueueRelease: false,
+    canCancelDownload: true,
+    status: 'downloading',
+    hasFailedFiles: false,
+    mountedDeviceName: null,
+    canInstallToDevice: false,
+    installedAt: null,
+    installedDeviceLabel: null,
+  });
+  assert.equal(downloadingCancelable.primaryAction, 'cancel_download');
+  assert.equal(downloadingCancelable.secondaryAction, null);
+  assert.equal(downloadingCancelable.showCancelDownloadInMore, true);
+
+  const pausedQueued = resolveGameDetailFooterPlan({
+    hasDownloadedFile: false,
+    canQueueRelease: true,
+    canCancelDownload: true,
+    status: 'queued',
+    hasFailedFiles: false,
+    mountedDeviceName: null,
+    canInstallToDevice: false,
+    installedAt: null,
+    installedDeviceLabel: null,
+  });
+  assert.equal(pausedQueued.primaryAction, 'queue_release');
+  assert.equal(pausedQueued.secondaryAction, 'cancel_download');
+  assert.equal(pausedQueued.showCancelDownloadInMore, true);
+
+  const partialDownloading = resolveGameDetailFooterPlan({
+    hasDownloadedFile: true,
+    canQueueRelease: false,
+    canCancelDownload: true,
+    status: 'partial',
+    hasFailedFiles: false,
+    mountedDeviceName: 'Roms',
+    canInstallToDevice: true,
+    installedAt: null,
+    installedDeviceLabel: null,
+  });
+  assert.equal(partialDownloading.primaryAction, 'install_mounted');
+  assert.equal(partialDownloading.showCancelDownloadInMore, true);
 });
 
 test('shouldShowPerFileDownloadButton suppresses redundant row buttons on single-file releases', () => {

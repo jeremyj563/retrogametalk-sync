@@ -15,16 +15,19 @@ export type GameDetailPrimaryAction =
   | 'download_rom'
   | 'queue_release'
   | 'retry_failed'
+  | 'cancel_download'
   | 'status_only';
 
 export type GameDetailSecondaryAction =
   | 'download_rom'
   | 'install_unmounted'
+  | 'cancel_download'
   | null;
 
 export interface GameDetailFooterPlanInput {
   hasDownloadedFile: boolean;
   canQueueRelease: boolean;
+  canCancelDownload?: boolean;
   status: RepositoryItemRecord['status'];
   hasFailedFiles: boolean;
   mountedDeviceName: string | null;
@@ -42,6 +45,7 @@ export interface GameDetailFooterPlan {
   isUpdateOnMountedDevice: boolean;
   showReviewDeviceInstallInMore: boolean;
   showRetryInMore: boolean;
+  showCancelDownloadInMore: boolean;
 }
 
 export type RomDownloadOutcome =
@@ -307,6 +311,8 @@ export function resolveGameDetailFooterPlan(
       ? `${isReinstallOnMountedDevice ? 'Reinstall' : 'Install'} to ${shortDeviceName}`
       : 'Install to Device';
 
+  const canCancel = Boolean(input.canCancelDownload);
+
   if (input.hasDownloadedFile) {
     if (hasMountedDevice) {
       return {
@@ -317,6 +323,7 @@ export function resolveGameDetailFooterPlan(
         isUpdateOnMountedDevice,
         showReviewDeviceInstallInMore: true,
         showRetryInMore: input.hasFailedFiles,
+        showCancelDownloadInMore: canCancel,
       };
     }
 
@@ -328,30 +335,46 @@ export function resolveGameDetailFooterPlan(
       isUpdateOnMountedDevice: false,
       showReviewDeviceInstallInMore: input.canInstallToDevice,
       showRetryInMore: input.hasFailedFiles,
+      showCancelDownloadInMore: canCancel,
     };
   }
 
   if (input.hasFailedFiles) {
     return {
       primaryAction: 'retry_failed',
-      secondaryAction: null,
+      secondaryAction: canCancel ? 'cancel_download' : null,
       installButtonLabel,
       isReinstallOnMountedDevice: false,
       isUpdateOnMountedDevice: false,
       showReviewDeviceInstallInMore: false,
       showRetryInMore: false,
+      showCancelDownloadInMore: canCancel,
     };
   }
 
   if (input.canQueueRelease) {
     return {
       primaryAction: 'queue_release',
+      secondaryAction: canCancel ? 'cancel_download' : null,
+      installButtonLabel,
+      isReinstallOnMountedDevice: false,
+      isUpdateOnMountedDevice: false,
+      showReviewDeviceInstallInMore: false,
+      showRetryInMore: false,
+      showCancelDownloadInMore: canCancel,
+    };
+  }
+
+  if (canCancel) {
+    return {
+      primaryAction: 'cancel_download',
       secondaryAction: null,
       installButtonLabel,
       isReinstallOnMountedDevice: false,
       isUpdateOnMountedDevice: false,
       showReviewDeviceInstallInMore: false,
       showRetryInMore: false,
+      showCancelDownloadInMore: true,
     };
   }
 
@@ -363,6 +386,7 @@ export function resolveGameDetailFooterPlan(
     isUpdateOnMountedDevice: false,
     showReviewDeviceInstallInMore: false,
     showRetryInMore: false,
+    showCancelDownloadInMore: false,
   };
 }
 

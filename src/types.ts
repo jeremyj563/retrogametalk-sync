@@ -166,6 +166,14 @@ export interface EvictLocalFilesResult {
   items: RepositoryItemRecord[];
 }
 
+export interface CancelDownloadResult {
+  item: RepositoryItemRecord;
+  wasActive: boolean;
+  wasQueued: boolean;
+  removedPartialFiles: number;
+  ignoredInSync: boolean;
+}
+
 export interface AppAuthStatus {
   enabled: boolean;
   authenticated: boolean;

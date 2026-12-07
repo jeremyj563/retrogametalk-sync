@@ -1809,6 +1809,25 @@ async function bootstrap() {
     }
   });
 
+  app.post('/api/items/:id/cancel-download', async (req, res) => {
+    const itemId = Number(req.params.id);
+    if (!Number.isInteger(itemId) || itemId <= 0) {
+      res.status(400).json({ error: 'Invalid item ID' });
+      return;
+    }
+    const ignoreInSync = req.body?.ignoreInSync === true;
+    try {
+      const result = await orchestrator.cancelCatalogItemDownload(itemId, { ignoreInSync });
+      res.json(result);
+    } catch (err) {
+      const statusCode =
+        err && typeof err === 'object' && 'statusCode' in err && typeof (err as { statusCode?: unknown }).statusCode === 'number'
+          ? (err as { statusCode: number }).statusCode
+          : 500;
+      res.status(statusCode).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
   app.delete('/api/items', async (req, res) => {
     const ids = Array.isArray(req.body?.ids) ? req.body.ids.map(Number) : [];
     if (ids.length === 0) {

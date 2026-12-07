@@ -754,7 +754,12 @@ export function OverviewPanel({
     void (async () => {
       try {
         const res = await fetch(`/api/items/${targetId}`);
-        if (!res.ok || cancelled) return;
+        if (cancelled) return;
+        if (res.status === 404) {
+          setActiveDetailItem((current) => (current?.id === targetId ? null : current));
+          return;
+        }
+        if (!res.ok) return;
         const data = (await res.json()) as { item?: RepositoryItemRecord };
         if (!cancelled && data.item) {
           setActiveDetailItem((current) => (current?.id === targetId ? data.item! : current));
