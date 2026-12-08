@@ -5,7 +5,9 @@ import path from 'node:path';
 import { after, before, test } from 'node:test';
 import {
   migrateLegacyCatalogDownloadPrefs,
+  resolveReadyToQueuePreviewFilters,
   sanitizeStoredDownloadedFilter,
+  shouldClearReadyToQueueStatusAfterQueueAll,
   toggleCatalogDownloadedFilter,
 } from '../src/shared/catalogDownloadFilter.ts';
 import type { ReleaseMetadata } from '../src/server/types.ts';
@@ -400,3 +402,58 @@ test('installed_desc sort orders recently installed games first and respects per
   });
   assert.deepEqual(devAIds.ids.slice(0, 2), [earthboundId, chronoId]);
 });
+
+test('resolveReadyToQueuePreviewFilters computes exact temporary preview filters without mutating user filters', () => {
+  // Default unfiltered view -> ready_to_queue
+  assert.deepEqual(resolveReadyToQueuePreviewFilters([], 'all'), {
+    statuses: ['ready_to_queue'],
+    downloadedFilter: 'all',
+  });
+
+  // Mixed statuses (queued + failed) during active run -> narrows strictly to failed
+  assert.deepEqual(
+    resolveReadyToQueuePreviewFilters(['queued', 'failed'], 'exclude', {
+      includePausedQueued: false,
+    }),
+    {
+      statuses: ['failed'],
+      downloadedFilter: 'exclude',
+    },
+  );
+
+  // Mixed statuses (queued + failed) when queue is paused -> preserves queued too
+  assert.deepEqual(
+    resolveReadyToQueuePreviewFilters(['queued', 'failed'], 'all', {
+      includePausedQueued: true,
+    }),
+    {
+      statuses: ['queued', 'failed'],
+      downloadedFilter: 'all',
+    },
+  );
+
+  // Under Sync Rules with downloaded='only', preserves downloaded='only' for partially mirrored rule coverage
+  assert.deepEqual(
+    resolveReadyToQueuePreviewFilters([], 'only', { syncRulesOnly: true }),
+    {
+      statuses: ['ready_to_queue'],
+      downloadedFilter: 'only',
+    },
+  );
+
+  // Without Sync Rules, downloaded='only' clears to 'all' during preview
+  assert.deepEqual(
+    resolveReadyToQueuePreviewFilters([], 'only', { syncRulesOnly: false }),
+    {
+      statuses: ['ready_to_queue'],
+      downloadedFilter: 'all',
+    },
+  );
+
+  // Manual ready_to_queue status auto-clears only after queueing > 0 items when it is the sole status filter
+  assert.equal(shouldClearReadyToQueueStatusAfterQueueAll(['ready_to_queue'], 12), true);
+  assert.equal(shouldClearReadyToQueueStatusAfterQueueAll(['ready_to_queue'], 0), false);
+  assert.equal(shouldClearReadyToQueueStatusAfterQueueAll(['ready_to_queue', 'failed'], 12), false);
+  assert.equal(shouldClearReadyToQueueStatusAfterQueueAll([], 12), false);
+});
+

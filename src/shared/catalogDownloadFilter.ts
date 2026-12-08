@@ -64,3 +64,54 @@ export function migrateLegacyCatalogDownloadPrefs(
     statuses: rawStatuses.filter((st) => GRANULAR_STATUS_VALUES.has(st)),
   };
 }
+
+/**
+ * Computes the effective temporary status & downloaded query filters when previewing
+ * the exact "ready to queue" subset inside the Download Filtered confirmation bar,
+ * without mutating the user's saved Catalog filter state.
+ */
+export function resolveReadyToQueuePreviewFilters(
+  statuses: readonly string[],
+  downloadedFilter: CatalogDownloadedFilter,
+  options: { includePausedQueued?: boolean; syncRulesOnly?: boolean } = {},
+): {
+  statuses: string[];
+  downloadedFilter: CatalogDownloadedFilter;
+} {
+  if (statuses.length > 0) {
+    const queueableExplicit = statuses.filter((st) => {
+      if (st === 'ready_to_queue' || st === 'needs_retry' || st === 'partial' || st === 'failed') {
+        return true;
+      }
+      if (st === 'queued' && options.includePausedQueued) {
+        return true;
+      }
+      return false;
+    });
+    if (queueableExplicit.length > 0) {
+      return {
+        statuses: queueableExplicit,
+        downloadedFilter: downloadedFilter === 'only' ? 'all' : downloadedFilter,
+      };
+    }
+  }
+
+  return {
+    statuses: ['ready_to_queue'],
+    downloadedFilter:
+      downloadedFilter === 'only' && !options.syncRulesOnly ? 'all' : downloadedFilter,
+  };
+}
+
+/**
+ * When a user manually filters Status strictly to `ready_to_queue` and then queues
+ * all matching releases via Download Filtered, clear `ready_to_queue` automatically
+ * so they return to their filtered catalog instead of staring at a 0-item empty list.
+ */
+export function shouldClearReadyToQueueStatusAfterQueueAll(
+  statuses: readonly string[],
+  queuedCount: number,
+): boolean {
+  return queuedCount > 0 && statuses.length === 1 && statuses[0] === 'ready_to_queue';
+}
+

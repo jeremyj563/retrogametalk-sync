@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.64.1] - 2026-12-08
+
+- Reworked the **Download Filtered → View list** flow in the **Catalog** so previewing and queueing unqueued releases never traps the view on an empty 0-item list:
+  - **Non-Destructive Live Preview (`CatalogPanel.tsx`, `catalogDownloadFilter.ts`)**: Clicking **N ready to queue · View list** now temporarily previews those exact games directly beneath the open confirmation bar without mutating your Status dropdown or saved filters; clicking **Queue N Downloads**, **Back to list**, or **Cancel** immediately returns you to your previous filtered Catalog view (showing the newly queued games inline).
+  - **Smart Cleanup & Empty State (`CatalogPanel.tsx`)**: Automatically clears a manual **Status: Ready to Queue (Not Queued)** filter after queueing all matching releases via **Download Filtered**, and replaces the generic empty message with a clear **"All matching releases are already queued or downloaded"** state offering one-click **Show All Matching Releases** and **Open Queue Manager** actions.
+
 ## [1.64.0] - 2026-12-07
 
 - Added opt-in **Adaptive Bonus Threads (Auto-Burst)** download concurrency to safely harvest extra parallel ROM download slots during high-headroom windows while staying strictly polite to the RetroGameTalk API:

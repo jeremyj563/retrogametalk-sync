@@ -60,6 +60,8 @@ import {
 import {
   GRANULAR_STATUS_VALUES,
   migrateLegacyCatalogDownloadPrefs,
+  resolveReadyToQueuePreviewFilters,
+  shouldClearReadyToQueueStatusAfterQueueAll,
   toggleCatalogDownloadedFilter,
 } from '../shared/catalogDownloadFilter';
 import {
@@ -826,8 +828,27 @@ export function CatalogPanel({
     estimatedQueueBytes: 0,
     error: null,
   });
+  const [previewingReadyToQueue, setPreviewingReadyToQueue] = useState(false);
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [indexerBusy, setIndexerBusy] = useState(false);
+
+  const includePausedQueued = !(status.activeRun && status.activeRun.triggerType === 'download');
+  const effectiveCatalogQueryFilters = useMemo(() => {
+    if (previewingReadyToQueue && filteredDownloadConfirm.open) {
+      return resolveReadyToQueuePreviewFilters(statuses, downloadedFilter, {
+        includePausedQueued,
+        syncRulesOnly,
+      });
+    }
+    return { statuses, downloadedFilter };
+  }, [
+    previewingReadyToQueue,
+    filteredDownloadConfirm.open,
+    statuses,
+    downloadedFilter,
+    includePausedQueued,
+    syncRulesOnly,
+  ]);
 
   const { sdRootHandle, deviceProfiles, activeDeviceProfile, activeDeviceName } = installer;
   const effectiveMountedDeviceName = activeDeviceName || sdRootHandle?.name || null;
@@ -919,6 +940,7 @@ export function CatalogPanel({
       setSelectedCatalogIds(new Set());
       setConfirmCatalogBulk(false);
       setConfirmBulkUninstall(false);
+      setPreviewingReadyToQueue(false);
       setFilteredDownloadConfirm((prev) => (prev.open ? { ...prev, open: false, error: null } : prev));
     }
   }, [filterSelectionKey]);
@@ -1014,8 +1036,10 @@ export function CatalogPanel({
         offset: String(offset),
       });
       for (const sys of systems) qs.append('system', sys);
-      for (const st of statuses) qs.append('status', st);
-      if (downloadedFilter !== 'all') qs.set('downloaded', downloadedFilter);
+      for (const st of effectiveCatalogQueryFilters.statuses) qs.append('status', st);
+      if (effectiveCatalogQueryFilters.downloadedFilter !== 'all') {
+        qs.set('downloaded', effectiveCatalogQueryFilters.downloadedFilter);
+      }
       if (installedFilter !== 'all') qs.set('installed', installedFilter);
       if (effectiveDeviceId) qs.set('deviceId', effectiveDeviceId);
       if (syncRulesOnly) qs.set('syncRules', 'true');
@@ -1040,8 +1064,7 @@ export function CatalogPanel({
       search,
       sort,
       systems,
-      statuses,
-      downloadedFilter,
+      effectiveCatalogQueryFilters,
       installedFilter,
       effectiveDeviceId,
       syncRulesOnly,
@@ -1124,8 +1147,8 @@ export function CatalogPanel({
             sort,
             search,
             systems,
-            statuses,
-            downloadedFilter,
+            statuses: effectiveCatalogQueryFilters.statuses,
+            downloadedFilter: effectiveCatalogQueryFilters.downloadedFilter,
             installedFilter,
             deviceId: effectiveDeviceId ?? null,
             syncRulesOnly,
@@ -1252,8 +1275,7 @@ export function CatalogPanel({
       sort,
       search,
       systems,
-      statuses,
-      downloadedFilter,
+      effectiveCatalogQueryFilters,
       installedFilter,
       effectiveDeviceId,
       syncRulesOnly,
@@ -1361,8 +1383,8 @@ export function CatalogPanel({
           sort,
           search,
           systems,
-          statuses,
-          downloadedFilter,
+          statuses: effectiveCatalogQueryFilters.statuses,
+          downloadedFilter: effectiveCatalogQueryFilters.downloadedFilter,
           installedFilter,
           deviceId: effectiveDeviceId ?? null,
           syncRulesOnly,
@@ -1395,8 +1417,7 @@ export function CatalogPanel({
     fsPath,
     search,
     systems,
-    statuses,
-    downloadedFilter,
+    effectiveCatalogQueryFilters,
     installedFilter,
     effectiveDeviceId,
     syncRulesOnly,
@@ -1684,7 +1705,6 @@ export function CatalogPanel({
     status.activeTransfer,
   ]);
 
-  const includePausedQueued = !(status.activeRun && status.activeRun.triggerType === 'download');
   const [resumingPausedQueue, setResumingPausedQueue] = useState(false);
   const [clearingPausedQueue, setClearingPausedQueue] = useState(false);
   const [confirmClearPausedQueue, setConfirmClearPausedQueue] = useState(false);
@@ -1837,6 +1857,7 @@ export function CatalogPanel({
   // Auto-collapse the Download Filtered preview strip if live sync finishes all matching items
   useEffect(() => {
     if (filteredDownloadConfirm.open && !filteredDownloadConfirm.loading && queueableFilteredCount === 0) {
+      setPreviewingReadyToQueue(false);
       setFilteredDownloadConfirm((prev) => (prev.open ? { ...prev, open: false, error: null } : prev));
     }
   }, [filteredDownloadConfirm.open, filteredDownloadConfirm.loading, queueableFilteredCount]);
@@ -2827,9 +2848,11 @@ export function CatalogPanel({
 
   const handleOpenFilteredDownloadConfirm = async () => {
     if (filteredDownloadConfirm.open && !filteredDownloadConfirm.loading) {
+      setPreviewingReadyToQueue(false);
       setFilteredDownloadConfirm((prev) => ({ ...prev, open: false }));
       return;
     }
+    setPreviewingReadyToQueue(false);
     setFilteredDownloadConfirm({
       open: true,
       loading: true,
@@ -2872,6 +2895,11 @@ export function CatalogPanel({
 
   const handleConfirmDownloadFiltered = async () => {
     if (!onQueueDownload || queueingBulk || filteredDownloadConfirm.queueableIds.length === 0) return;
+    const wasPreviewing = previewingReadyToQueue;
+    const previewChangedQuery =
+      wasPreviewing &&
+      (effectiveCatalogQueryFilters.statuses.join(',') !== statuses.join(',') ||
+        effectiveCatalogQueryFilters.downloadedFilter !== downloadedFilter);
     setQueueingBulk(true);
     setQueueNotice(null);
     try {
@@ -2883,7 +2911,15 @@ export function CatalogPanel({
         outcome?.alreadyDownloadedCount ?? filteredDownloadConfirm.alreadyDownloadedCount;
       const skippedCount =
         outcome?.skippedCount ?? alreadyQueuedCount + alreadyDownloadedCount;
+      const shouldClearManualReadyFilter = shouldClearReadyToQueueStatusAfterQueueAll(
+        statuses,
+        queuedCount,
+      );
+      setPreviewingReadyToQueue(false);
       setFilteredDownloadConfirm((prev) => ({ ...prev, open: false }));
+      if (shouldClearManualReadyFilter) {
+        setStatuses([]);
+      }
       if (queuedCount === 0) {
         if (alreadyQueuedCount > 0 && alreadyDownloadedCount > 0) {
           setQueueNotice(
@@ -2912,7 +2948,11 @@ export function CatalogPanel({
             : `Queued ${queuedCount.toLocaleString()} filtered release${queuedCount === 1 ? '' : 's'}${estLabel} for download.`,
         );
       }
-      await loadCatalog(true);
+      // If preview mode exited or manual ready_to_queue was cleared, React's filter effect
+      // immediately loads the restored view cleanly without flashing a 0-item empty list.
+      if (!previewChangedQuery && !shouldClearManualReadyFilter) {
+        await loadCatalog(true);
+      }
     } catch (err) {
       setFilteredDownloadConfirm((prev) => ({
         ...prev,
@@ -3221,16 +3261,6 @@ export function CatalogPanel({
 
   const isViewingReadyToQueueOnly =
     statuses.length === 1 && statuses[0] === 'ready_to_queue';
-
-  const handleFilterToReadyToQueue = useCallback(() => {
-    setStatuses(['ready_to_queue']);
-    if (downloadedFilter === 'only') {
-      setDownloadedFilter('all');
-    }
-    setFilteredDownloadConfirm((prev) =>
-      prev.open ? { ...prev, open: false, error: null } : prev,
-    );
-  }, [downloadedFilter]);
 
   const statusOptions = useMemo<FilterDropdownOption[]>(() => {
     const counts = facets.counts?.statuses;
@@ -5038,18 +5068,34 @@ export function CatalogPanel({
                           </span>
                         ) : (
                           <div className="font-mono text-crt-text tabular-nums flex flex-wrap items-center gap-x-2 gap-y-1">
-                            {isViewingReadyToQueueOnly ? (
+                            {isViewingReadyToQueueOnly ||
+                            (filteredDownloadConfirm.alreadyQueuedCount === 0 &&
+                              filteredDownloadConfirm.alreadyDownloadedCount === 0) ? (
                               <span className="inline-flex items-center gap-1.5">
                                 <span className="text-crt-phosphor font-semibold">
                                   {filteredDownloadConfirm.queueableIds.length.toLocaleString()} ready to queue
                                 </span>
                                 <span className="text-crt-muted">(shown below)</span>
                               </span>
+                            ) : previewingReadyToQueue ? (
+                              <button
+                                type="button"
+                                onClick={() => setPreviewingReadyToQueue(false)}
+                                title="Return the catalog below to your previous filtered view"
+                                className="inline-flex items-center gap-1.5 text-crt-phosphor font-semibold hover:brightness-125 transition-colors cursor-pointer group"
+                              >
+                                <span>
+                                  Previewing {filteredDownloadConfirm.queueableIds.length.toLocaleString()} ready to queue below
+                                </span>
+                                <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded border border-crt-phosphor/60 bg-crt-phosphor/20 group-hover:bg-crt-phosphor/30">
+                                  Back to list
+                                </span>
+                              </button>
                             ) : (
                               <button
                                 type="button"
-                                onClick={handleFilterToReadyToQueue}
-                                title={`Filter the catalog below to show only these ${filteredDownloadConfirm.queueableIds.length.toLocaleString()} games ready to queue`}
+                                onClick={() => setPreviewingReadyToQueue(true)}
+                                title={`Temporarily preview only these ${filteredDownloadConfirm.queueableIds.length.toLocaleString()} games below without changing your filters`}
                                 className="inline-flex items-center gap-1.5 text-crt-phosphor font-semibold hover:brightness-125 transition-colors cursor-pointer group"
                               >
                                 <span className="underline decoration-crt-phosphor/60 decoration-dotted underline-offset-2 group-hover:decoration-solid">
@@ -5100,7 +5146,10 @@ export function CatalogPanel({
                           <button
                             type="button"
                             disabled={queueingBulk}
-                            onClick={() => setFilteredDownloadConfirm((prev) => ({ ...prev, open: false }))}
+                            onClick={() => {
+                              setPreviewingReadyToQueue(false);
+                              setFilteredDownloadConfirm((prev) => ({ ...prev, open: false }));
+                            }}
                             className="px-3 py-1.5 text-xs font-medium border border-crt-border text-crt-muted hover:text-crt-text rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                           >
                             Cancel
@@ -6134,27 +6183,50 @@ export function CatalogPanel({
             <div className="p-12 text-center space-y-3">
               <FileArchive className="h-6 w-6 text-crt-muted mx-auto" />
               <p className="text-sm font-medium text-crt-text">
-                {hasActiveFilters
-                  ? 'No catalog releases match your active filters'
-                  : 'No mirrored repository items yet'}
+                {isViewingReadyToQueueOnly
+                  ? 'All matching releases are already queued or downloaded'
+                  : hasActiveFilters
+                    ? 'No catalog releases match your active filters'
+                    : 'No mirrored repository items yet'}
               </p>
               <p className="text-xs text-crt-muted max-w-md mx-auto">
-                {hasActiveFilters
-                  ? 'Adjust or reset your active search and dropdown filters to display all indexed releases.'
-                  : 'Run an Incremental Sync from the Sync tab to crawl retrogametalk.com/repo and mirror releases locally.'}
+                {isViewingReadyToQueueOnly
+                  ? 'There are no unqueued releases remaining under your current filters.'
+                  : hasActiveFilters
+                    ? 'Adjust or reset your active search and dropdown filters to display all indexed releases.'
+                    : 'Run an Incremental Sync from the Sync tab to crawl retrogametalk.com/repo and mirror releases locally.'}
               </p>
-              {hasActiveFilters && (
+              {isViewingReadyToQueueOnly ? (
+                <div className="pt-1 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setStatuses([])}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium border border-crt-phosphor/60 bg-crt-phosphor/10 text-crt-phosphor hover:bg-crt-phosphor/20 rounded transition-colors cursor-pointer"
+                  >
+                    Show All Matching Releases
+                  </button>
+                  {onOpenQueueManager && status.totals.queuedItems > 0 && (
+                    <button
+                      type="button"
+                      onClick={onOpenQueueManager}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium border border-crt-border bg-crt-bg text-crt-text hover:border-crt-phosphor/60 hover:text-crt-phosphor rounded transition-colors cursor-pointer"
+                    >
+                      Open Queue Manager ({status.totals.queuedItems.toLocaleString()})
+                    </button>
+                  )}
+                </div>
+              ) : hasActiveFilters ? (
                 <div className="pt-1">
                   <button
                     type="button"
                     onClick={clearCatalogFilters}
-                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium border border-crt-amber/60 bg-crt-amber/10 text-crt-amber hover:bg-crt-amber/20 rounded transition-colors"
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium border border-crt-amber/60 bg-crt-amber/10 text-crt-amber hover:bg-crt-amber/20 rounded transition-colors cursor-pointer"
                   >
                     <X className="h-3.5 w-3.5" />
                     Clear All Filters ({activeFilterCount})
                   </button>
                 </div>
-              )}
+              ) : null}
             </div>
           ) : catalogLayout === 'table' ? (
             <div className="overflow-x-auto">
