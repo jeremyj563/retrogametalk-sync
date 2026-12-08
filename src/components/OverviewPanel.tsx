@@ -1686,9 +1686,24 @@ export function OverviewPanel({
         <span aria-hidden="true" className="hidden sm:inline text-crt-border-strong">
           ·
         </span>
-        <span className="hidden sm:inline whitespace-nowrap">
+        <span
+          className="hidden sm:inline whitespace-nowrap"
+          title={
+            status.adaptiveBurst?.enabled
+              ? status.adaptiveBurst.bonusWorkers > 0
+                ? `Auto-burst active: ${status.adaptiveBurst.baseWorkers} base + ${status.adaptiveBurst.bonusWorkers} bonus (ceiling ${status.adaptiveBurst.maxBurstWorkers}) · ${status.adaptiveBurst.effectiveChunks}x chunks/file${status.adaptiveBurst.lastDecisionReason ? ` · ${status.adaptiveBurst.lastDecisionReason}` : ''}`
+                : `Auto-burst ready (base ${status.adaptiveBurst.baseWorkers}, ceiling ${status.adaptiveBurst.maxBurstWorkers}, phase: ${status.adaptiveBurst.phase})`
+              : undefined
+          }
+        >
           {combinedTransfer.workerCount}{' '}
           {combinedTransfer.workerCount === 1 ? 'worker' : 'workers'}
+          {status.adaptiveBurst?.enabled && status.adaptiveBurst.bonusWorkers > 0 ? (
+            <span className="text-crt-phosphor">
+              {' '}
+              (+{status.adaptiveBurst.bonusWorkers} bonus)
+            </span>
+          ) : null}
           {combinedTransfer.totalChunks > 1 ? ` · ${combinedTransfer.totalChunks} chunks` : ''}
         </span>
       </div>
@@ -2284,20 +2299,38 @@ export function OverviewPanel({
                                   ? 'Stopping…'
                                   : 'Scanning…'}
                       </div>
-                      <div className="text-[11px] font-mono text-crt-muted tabular-nums whitespace-nowrap">
-                        {combinedTransfer
-                          ? `Total speed · ${combinedTransfer.workerCount} active${
-                              combinedTransfer.totalChunks > 1
-                                ? ` · ${combinedTransfer.totalChunks} chunks`
-                                : ''
-                            }`
-                          : heldTransferForActiveRun
-                            ? 'Queuing next release'
-                            : isDryRunActive
-                              ? 'Preview only · no downloads'
-                              : parsedSyncHeader.actionPrefix === 'Stopping'
-                                ? 'Finishing active step'
-                                : 'Discovering catalog'}
+                      <div
+                        className="text-[11px] font-mono text-crt-muted tabular-nums whitespace-nowrap"
+                        title={
+                          combinedTransfer && status.adaptiveBurst?.enabled
+                            ? status.adaptiveBurst.bonusWorkers > 0
+                              ? `Auto-burst active: ${status.adaptiveBurst.baseWorkers} base + ${status.adaptiveBurst.bonusWorkers} bonus (ceiling ${status.adaptiveBurst.maxBurstWorkers}) · ${status.adaptiveBurst.effectiveChunks}x chunks/file${status.adaptiveBurst.lastDecisionReason ? ` · ${status.adaptiveBurst.lastDecisionReason}` : ''}`
+                              : `Auto-burst ready (base ${status.adaptiveBurst.baseWorkers}, ceiling ${status.adaptiveBurst.maxBurstWorkers}, phase: ${status.adaptiveBurst.phase})`
+                            : undefined
+                        }
+                      >
+                        {combinedTransfer ? (
+                          <>
+                            Total speed · {combinedTransfer.workerCount} active
+                            {status.adaptiveBurst?.enabled && status.adaptiveBurst.bonusWorkers > 0 ? (
+                              <span className="text-crt-phosphor">
+                                {' '}
+                                (+{status.adaptiveBurst.bonusWorkers} bonus)
+                              </span>
+                            ) : null}
+                            {combinedTransfer.totalChunks > 1
+                              ? ` · ${combinedTransfer.totalChunks} chunks`
+                              : ''}
+                          </>
+                        ) : heldTransferForActiveRun ? (
+                          'Queuing next release'
+                        ) : isDryRunActive ? (
+                          'Preview only · no downloads'
+                        ) : parsedSyncHeader.actionPrefix === 'Stopping' ? (
+                          'Finishing active step'
+                        ) : (
+                          'Discovering catalog'
+                        )}
                       </div>
                     </div>
                   </div>

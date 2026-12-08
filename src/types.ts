@@ -125,6 +125,8 @@ export interface ScraperConfigPublic {
   backoffMultiplier: number;
   maxRetries: number;
   maxConcurrency: number;
+  adaptiveBurstEnabled: boolean;
+  adaptiveBurstMax: number;
   downloadChunkConcurrency: number;
   downloadChunkMinSizeMb: number;
   minFreeDiskGb: number;
@@ -667,6 +669,22 @@ export interface ActiveRunProgress {
   systemName: string | null;
 }
 
+export interface AdaptiveBurstTelemetry {
+  enabled: boolean;
+  baseWorkers: number;
+  maxBurstWorkers: number;
+  currentTargetWorkers: number;
+  bonusWorkers: number;
+  effectiveChunks: number;
+  streamBudget: number;
+  phase: 'disabled' | 'steady' | 'probing' | 'saturated' | 'cooldown';
+  cooldownRemainingMs: number;
+  probeElapsedMs: number | null;
+  probeTargetMs: number | null;
+  lastDecisionReason: string | null;
+  throttledHosts: string[];
+}
+
 export interface ServiceStatusSnapshot {
   podId: string;
   uptimeSeconds: number;
@@ -691,6 +709,7 @@ export interface ServiceStatusSnapshot {
   cronSchedule: string;
   lastWatermarkAt: string | null;
   rateLimiter: RateLimiterTelemetry;
+  adaptiveBurst?: AdaptiveBurstTelemetry;
   auth: {
     configured: boolean;
     authenticated: boolean;

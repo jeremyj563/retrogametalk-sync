@@ -1538,6 +1538,20 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       );
     },
   },
+  {
+    version: 36,
+    name: 'adaptive_burst_download_concurrency',
+    description:
+      'Add adaptive_burst_enabled and adaptive_burst_max columns to scraper_config for opt-in AIMD bonus download threads',
+    up: (db) => {
+      if (!tableHasColumn(db, 'scraper_config', 'adaptive_burst_enabled')) {
+        db.exec(`ALTER TABLE scraper_config ADD COLUMN adaptive_burst_enabled INTEGER NOT NULL DEFAULT 0;`);
+      }
+      if (!tableHasColumn(db, 'scraper_config', 'adaptive_burst_max')) {
+        db.exec(`ALTER TABLE scraper_config ADD COLUMN adaptive_burst_max INTEGER NOT NULL DEFAULT 6;`);
+      }
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = SCHEMA_MIGRATIONS.reduce((max, m) => Math.max(max, m.version), 0);

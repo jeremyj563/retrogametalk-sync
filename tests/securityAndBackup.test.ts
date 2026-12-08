@@ -37,6 +37,8 @@ function makeSampleConfig(overrides: Partial<ScraperConfigPublic> = {}): Scraper
     backoffMultiplier: 2,
     maxRetries: 5,
     maxConcurrency: 1,
+    adaptiveBurstEnabled: false,
+    adaptiveBurstMax: 6,
     downloadChunkConcurrency: 1,
     downloadChunkMinSizeMb: 32,
     requestTimeoutMs: 30000,

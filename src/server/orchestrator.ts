@@ -17,6 +17,7 @@ import {
   deleteRepositoryItemsByIds,
   deleteRepositoryItemsByLocalPaths,
   evictLocalFilesForReleaseIdsAsync,
+  getAdaptiveBurstHourlyProfile,
   getCatalogReleaseCountsBySystem,
   getCatalogTotalsAndSystems,
   listQueuedReleaseByteEntries,
@@ -53,6 +54,7 @@ import {
   recordSuccessfulLogin,
   releaseDistributedLock,
   releaseExistsInCatalog,
+  saveAdaptiveBurstHourlyProfile,
   saveDiscoveredSystems,
   saveQueueRecoveryState,
   setCatalogItemsQueuePriority,
@@ -70,6 +72,7 @@ import {
   type CatalogQueryFilterParams,
   type LiveQueueOrderingContext,
 } from './db.ts';
+import { AdaptiveConcurrencyController } from './adaptiveBurst.ts';
 import { AdaptiveRateLimiter } from './rateLimiter.ts';
 import {
   evaluateAchievements,
@@ -411,12 +414,28 @@ function isEphemeralPartFile(name: string): boolean {
   );
 }
 
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve();
+  return new Promise<void>((resolve) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
 export async function runWithConcurrency<T>(
   items: readonly T[],
   concurrency: number | (() => number),
   signal: AbortSignal,
   worker: (item: T, index: number) => Promise<void>,
   subscribeConcurrency?: (onChange: () => void) => () => void,
+  getSpawnDelayMs?: (workerNumber: number) => number,
 ): Promise<void> {
   if (items.length === 0 || signal.aborted) return;
 
@@ -447,8 +466,11 @@ export async function runWithConcurrency<T>(
       }
     };
 
-    const runWorker = async () => {
+    const runWorker = async (initialDelayMs = 0) => {
       try {
+        if (initialDelayMs > 0) {
+          await sleepAbortable(initialDelayMs, signal);
+        }
         while (!signal.aborted && fatalErr === null) {
           // Graceful scale-down: if concurrency was lowered mid-batch, excess workers exit cleanly
           if (activeWorkers > getTargetConcurrency()) {
@@ -488,7 +510,8 @@ export async function runWithConcurrency<T>(
       const target = getTargetConcurrency();
       while (activeWorkers < target && nextIdx < items.length && !signal.aborted && fatalErr === null) {
         activeWorkers += 1;
-        void runWorker();
+        const spawnDelay = getSpawnDelayMs ? Math.max(0, getSpawnDelayMs(activeWorkers)) : 0;
+        void runWorker(spawnDelay);
       }
     };
 
@@ -517,6 +540,7 @@ export async function runDynamicQueueWithConcurrency<T>(
   signal: AbortSignal,
   worker: (item: T) => Promise<void>,
   subscribeWake?: (onChange: () => void) => () => void,
+  getSpawnDelayMs?: (workerNumber: number) => number,
 ): Promise<void> {
   const getTargetConcurrency = () => {
     const raw = typeof concurrency === 'function' ? concurrency() : concurrency;
@@ -544,8 +568,11 @@ export async function runDynamicQueueWithConcurrency<T>(
       }
     };
 
-    const runWorker = async () => {
+    const runWorker = async (initialDelayMs = 0) => {
       try {
+        if (initialDelayMs > 0) {
+          await sleepAbortable(initialDelayMs, signal);
+        }
         while (!signal.aborted && fatalErr === null) {
           if (activeWorkers > getTargetConcurrency()) {
             break;
@@ -585,7 +612,8 @@ export async function runDynamicQueueWithConcurrency<T>(
       const target = getTargetConcurrency();
       while (activeWorkers < target && hasMore() && !signal.aborted && fatalErr === null) {
         activeWorkers += 1;
-        void runWorker();
+        const spawnDelay = getSpawnDelayMs ? Math.max(0, getSpawnDelayMs(activeWorkers)) : 0;
+        void runWorker(spawnDelay);
       }
     };
 
@@ -604,6 +632,7 @@ export async function runDynamicQueueWithConcurrency<T>(
 
 export class ScraperOrchestrator extends EventEmitter {
   private rateLimiter: AdaptiveRateLimiter;
+  private adaptiveBurst: AdaptiveConcurrencyController;
   private client: RetroGameTalkClient;
   private cronJob: Cron | null = null;
   private activeRun: SyncRunRecord | null = null;
@@ -614,6 +643,7 @@ export class ScraperOrchestrator extends EventEmitter {
   private activeRunProgress: ActiveRunProgress | null = null;
   private transferHistory: TransferSpeedSample[] = [];
   private lastTransferSampleMs = 0;
+  private lastAdaptiveBurstSampleMs = 0;
   private currentPhase = 'Idle · Waiting for next scheduled run or manual trigger';
   private abortController: AbortController | null = null;
   private lockRenewTimer: NodeJS.Timeout | null = null;
@@ -761,7 +791,33 @@ export class ScraperOrchestrator extends EventEmitter {
       maxDelayMs: cfg.maxDelayMs,
       backoffMultiplier: cfg.backoffMultiplier,
     });
-    this.client = new RetroGameTalkClient(this.rateLimiter, () => getInternalConfig());
+    this.adaptiveBurst = new AdaptiveConcurrencyController(
+      {
+        enabled: cfg.adaptiveBurstEnabled,
+        baseWorkers: cfg.maxConcurrency,
+        maxBurstWorkers: cfg.adaptiveBurstMax,
+        configuredChunks: cfg.downloadChunkConcurrency,
+      },
+      {
+        onTargetChange: () => {
+          this.notifyRuntimeConfigChanged();
+          this.notifyDownloadQueueWake();
+          this.emitStatus();
+        },
+        onLog: (level, message, detail) => {
+          this.log(level, message, detail ?? null, this.activeRun?.id ?? null);
+        },
+        onProfileChange: (profile) => {
+          try {
+            saveAdaptiveBurstHourlyProfile(profile);
+          } catch {
+            // Non-fatal persistence error
+          }
+        },
+      },
+    );
+    this.adaptiveBurst.loadHourlyProfile(getAdaptiveBurstHourlyProfile());
+    this.client = new RetroGameTalkClient(this.rateLimiter, () => getInternalConfig(), this.adaptiveBurst);
 
     let persistedAuthAt = getLastAuthenticatedAt();
     const hydrated = this.client.hydratePersistedSession(cfg, persistedAuthAt);
@@ -1344,6 +1400,12 @@ export class ScraperOrchestrator extends EventEmitter {
       maxDelayMs: cfg.maxDelayMs,
       backoffMultiplier: cfg.backoffMultiplier,
     });
+    this.adaptiveBurst.updateConfig({
+      enabled: cfg.adaptiveBurstEnabled,
+      baseWorkers: cfg.maxConcurrency,
+      maxBurstWorkers: cfg.adaptiveBurstMax,
+      configuredChunks: cfg.downloadChunkConcurrency,
+    });
 
     if (cfg.scheduleEnabled && cfg.cronSchedule) {
       try {
@@ -1531,6 +1593,8 @@ export class ScraperOrchestrator extends EventEmitter {
         input.minDelayMs !== undefined ||
         input.maxDelayMs !== undefined ||
         input.maxConcurrency !== undefined ||
+        input.adaptiveBurstEnabled !== undefined ||
+        input.adaptiveBurstMax !== undefined ||
         input.downloadChunkConcurrency !== undefined ||
         input.downloadChunkMinSizeMb !== undefined ||
         input.minFreeDiskGb !== undefined
@@ -3979,6 +4043,14 @@ export class ScraperOrchestrator extends EventEmitter {
     });
 
     const now = Date.now();
+    if (now - this.lastAdaptiveBurstSampleMs >= 1000) {
+      this.lastAdaptiveBurstSampleMs = now;
+      this.adaptiveBurst.sampleThroughput({
+        totalActiveBps: totalSpeed,
+        activeWorkers,
+        queuedRemaining: this.getRemainingQueuedWorkCount(),
+      });
+    }
     const isFinished =
       primary.totalBytes !== null &&
       primary.totalBytes > 0 &&
@@ -3997,6 +4069,28 @@ export class ScraperOrchestrator extends EventEmitter {
         this.transferHistory.shift();
       }
     }
+  }
+
+  private getEffectiveDownloadConcurrency(): number {
+    return this.adaptiveBurst.getEffectiveWorkerLimit();
+  }
+
+  private getBonusWorkerSpawnDelayMs = (workerNumber: number): number => {
+    const cfg = getInternalConfig();
+    if (workerNumber <= cfg.maxConcurrency) return 0;
+    return this.adaptiveBurst.getNextBonusStaggerMs();
+  };
+
+  private getRemainingQueuedWorkCount(): number {
+    const inMemoryQueue =
+      this.priorityDownloadQueueIds.length +
+      this.pendingDownloadQueueIds.length +
+      this.pendingRetryQueueEntries.length;
+    const progressRemaining =
+      this.activeRunProgress && this.activeRunProgress.total > this.activeRunProgress.processed
+        ? Math.max(0, this.activeRunProgress.total - this.activeRunProgress.processed - this.activeTransfers.size)
+        : 0;
+    return Math.max(inMemoryQueue, progressRemaining);
   }
 
   private handleTransferProgress(
@@ -4085,6 +4179,7 @@ export class ScraperOrchestrator extends EventEmitter {
       cronSchedule: cfg.cronSchedule,
       lastWatermarkAt: cfg.lastWatermarkAt,
       rateLimiter: this.rateLimiter.getTelemetry(),
+      adaptiveBurst: this.adaptiveBurst.getTelemetry(),
       auth: this.client.getAuthStatus(cfg, getLastAuthenticatedAt()),
       storage,
       capabilities: getCachedRuntimeCapabilities(getDataDir(), cfg.discExportConfig?.chdCacheMaxGb ?? 0),
@@ -5669,6 +5764,7 @@ export class ScraperOrchestrator extends EventEmitter {
     this.activeRun = run;
     this.setRunProgress(0, marked.queuedIds.length, 'queue', null);
     this.abortController = new AbortController();
+    this.adaptiveBurst.resetForRunStart();
     this.currentPhase = `Downloading ${marked.queuedIds.length} queued release${marked.queuedIds.length === 1 ? '' : 's'}`;
 
     this.cancelPendingQueueAutoResume();
@@ -5771,7 +5867,7 @@ export class ScraperOrchestrator extends EventEmitter {
         await runDynamicQueueWithConcurrency(
           hasQueuedWork,
           takeNextQueuedItem,
-          () => getInternalConfig().maxConcurrency,
+          () => this.getEffectiveDownloadConcurrency(),
           signal,
           async (itemId) => {
           if (signal.aborted || this.getItemCancelReason(itemId) !== null) return;
@@ -5881,7 +5977,7 @@ export class ScraperOrchestrator extends EventEmitter {
             this.inFlightDownloadIds.delete(itemId);
             this.ruleFilteredDownloadIds.delete(itemId);
           }
-        }, subscribeQueueOrConfig);
+        }, subscribeQueueOrConfig, this.getBonusWorkerSpawnDelayMs);
       }
 
       const finalStatus = signal.aborted ? 'stopped' : 'completed';
@@ -6367,7 +6463,7 @@ export class ScraperOrchestrator extends EventEmitter {
 
           await runWithConcurrency(
             targetDownloads,
-            () => getInternalConfig().maxConcurrency,
+            () => this.getEffectiveDownloadConcurrency(),
             itemSignal,
             async (release) => {
             if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) return;
@@ -6402,7 +6498,7 @@ export class ScraperOrchestrator extends EventEmitter {
             if (outcome.skipped) skipped += 1;
             if (outcome.failed) failed += 1;
             bytes += outcome.bytes;
-          }, this.subscribeRuntimeConfig);
+          }, this.subscribeRuntimeConfig, this.getBonusWorkerSpawnDelayMs);
           if (!isDryRun && this.getItemCancelReason(item.id) === null) {
             if (freshDownloads.length > 0) {
               persistDiscoveredReleaseDownloadHints(
@@ -6455,7 +6551,7 @@ export class ScraperOrchestrator extends EventEmitter {
 
         await runWithConcurrency(
           filesToRetry,
-          () => getInternalConfig().maxConcurrency,
+          () => this.getEffectiveDownloadConcurrency(),
           itemSignal,
           async (targetFile, fileIdx) => {
           if (itemSignal.aborted || this.getItemCancelReason(item.id) !== null) return;
@@ -6553,7 +6649,7 @@ export class ScraperOrchestrator extends EventEmitter {
           if (outcome.skipped) skipped += 1;
           if (outcome.failed) failed += 1;
           bytes += outcome.bytes;
-        }, this.subscribeRuntimeConfig);
+        }, this.subscribeRuntimeConfig, this.getBonusWorkerSpawnDelayMs);
 
         if (!isDryRun && !itemSignal.aborted && failed === 0 && this.getItemCancelReason(item.id) === null) {
           if (freshDownloads.length > 0) {
@@ -6894,6 +6990,9 @@ export class ScraperOrchestrator extends EventEmitter {
       this.setRunProgress(0, 1, 'queue', null);
     }
     this.setActiveSyncItemFromRecord(item);
+    if (!isDryRun) {
+      this.adaptiveBurst.resetForRunStart();
+    }
     this.currentPhase = `${actionPrefix}: ${item.title}`;
     this.emitStatus();
 
@@ -6945,7 +7044,7 @@ export class ScraperOrchestrator extends EventEmitter {
           const batchEntries = this.pendingRetryQueueEntries.splice(0, this.pendingRetryQueueEntries.length);
           await runWithConcurrency(
             batchEntries,
-            () => getInternalConfig().maxConcurrency,
+            () => this.getEffectiveDownloadConcurrency(),
             signal,
             async (entry) => {
               const entryKey = `${entry.itemId}:${entry.fileId ?? 'all'}`;
@@ -7046,6 +7145,7 @@ export class ScraperOrchestrator extends EventEmitter {
               }
             },
             this.subscribeRuntimeConfig,
+            this.getBonusWorkerSpawnDelayMs,
           );
         }
 
@@ -7199,6 +7299,9 @@ export class ScraperOrchestrator extends EventEmitter {
     this.pendingRetryQueueKeySet = new Set(targets.map((t) => `${t.id}:all`));
     this.inFlightRetryItemIds.clear();
     this.setRunProgress(0, targets.length, 'queue', null);
+    if (!isDryRun) {
+      this.adaptiveBurst.resetForRunStart();
+    }
     this.currentPhase = `${phasePrefix}: ${targets.length} failed/partial release${targets.length === 1 ? '' : 's'}`;
 
     this.lockRenewTimer = setInterval(() => {
@@ -7249,7 +7352,7 @@ export class ScraperOrchestrator extends EventEmitter {
 
           await runWithConcurrency(
             batchEntries,
-            () => getInternalConfig().maxConcurrency,
+            () => this.getEffectiveDownloadConcurrency(),
             signal,
             async (entry, idx) => {
               const entryKey = `${entry.itemId}:${entry.fileId ?? 'all'}`;
@@ -7372,6 +7475,7 @@ export class ScraperOrchestrator extends EventEmitter {
               }
             },
             this.subscribeRuntimeConfig,
+            this.getBonusWorkerSpawnDelayMs,
           );
         }
 
@@ -7477,6 +7581,9 @@ export class ScraperOrchestrator extends EventEmitter {
     const signal = this.abortController!.signal;
     const runLogger: LoggerFn = (level, msg, detail) => this.log(level, msg, detail ?? null, run.id);
     const startRateHits = this.rateLimiter.getTelemetry().rateLimitHits;
+    if (!options?.dryRun && !run.dryRun) {
+      this.adaptiveBurst.resetForRunStart();
+    }
 
     let pagesCrawled = 0;
     let successfulPages = 0;
@@ -8057,7 +8164,7 @@ export class ScraperOrchestrator extends EventEmitter {
           toDownload,
           () => {
             syncLiveRules();
-            return liveCfg.maxConcurrency;
+            return this.getEffectiveDownloadConcurrency();
           },
           signal,
           async (rel, fileIdx) => {
@@ -8133,7 +8240,7 @@ export class ScraperOrchestrator extends EventEmitter {
           }
           bytesDownloaded += outcome.bytes;
           persistCounters();
-        }, this.subscribeRuntimeConfig);
+        }, this.subscribeRuntimeConfig, this.getBonusWorkerSpawnDelayMs);
 
         if (!signal.aborted && pageFailedCount === 0 && this.getItemCancelReason(parent.id) === null) {
           if (uniqueReleases.length > 0) {
@@ -9025,7 +9132,7 @@ export class ScraperOrchestrator extends EventEmitter {
               pendingLiveItems,
               () => {
                 syncLiveRules();
-                return liveCfg.maxConcurrency;
+                return this.getEffectiveDownloadConcurrency();
               },
               signal,
               async (item) => {
@@ -9094,6 +9201,7 @@ export class ScraperOrchestrator extends EventEmitter {
                 await inspectAndProcessReleasePage(item.remoteUrl, buildWpMetaHintFromItem(item), null);
               },
               this.subscribeRuntimeConfig,
+              this.getBonusWorkerSpawnDelayMs,
             );
           }
 
@@ -9738,13 +9846,14 @@ export class ScraperOrchestrator extends EventEmitter {
           trailingBatch,
           () => {
             syncLiveRules();
-            return liveCfg.maxConcurrency;
+            return this.getEffectiveDownloadConcurrency();
           },
           signal,
           async (entry) => {
             await processQueuedRetryEntry(entry);
           },
           this.subscribeRuntimeConfig,
+          this.getBonusWorkerSpawnDelayMs,
         );
       }
 
@@ -10084,6 +10193,7 @@ export class ScraperOrchestrator extends EventEmitter {
           runLogger(level, message, detail);
         };
 
+        const transferStartedAtMs = Date.now();
         try {
           let activeRelease: DiscoveredRelease = { ...release, remotePath };
           const fallbackMirrorHosts = listKnownDownloadMirrorHosts(cfg.baseUrl, release.systemName);
@@ -10305,6 +10415,21 @@ export class ScraperOrchestrator extends EventEmitter {
             downloadedAt: new Date().toISOString(),
           });
           runLogger('download', `Mirrored ${res.remotePath}`, `${res.bytes} bytes`);
+          try {
+            let transferHost = 'mirror';
+            try {
+              transferHost = new URL(persistedDownloadUrl).hostname;
+            } catch {
+              // Keep fallback host label
+            }
+            this.adaptiveBurst.recordTransferComplete(
+              transferHost,
+              res.bytes,
+              Math.max(1, Date.now() - transferStartedAtMs),
+            );
+          } catch {
+            // Non-fatal
+          }
           this.emitCatalogUpdated('file_downloaded', releaseId);
           try {
             if (sawResume) {
@@ -10323,6 +10448,22 @@ export class ScraperOrchestrator extends EventEmitter {
           unregisterWorker();
 
           const cancelReason = this.getItemCancelReason(releaseId);
+          if (cancelReason === null && !itemSignal.aborted) {
+            try {
+              let errHost = 'mirror';
+              try {
+                errHost = new URL(release.downloadUrl).hostname;
+              } catch {
+                // Keep fallback host label
+              }
+              this.adaptiveBurst.recordTransferError(
+                errHost,
+                err instanceof Error ? err.message : String(err),
+              );
+            } catch {
+              // Non-fatal
+            }
+          }
           if (cancelReason !== null) {
             await this.removePartialSidecarsInsideRoot(
               [expectedLocalPath, initial.file.localPath],

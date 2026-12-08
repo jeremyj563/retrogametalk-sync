@@ -486,6 +486,25 @@ export function saveQueueRecoveryState(
   return normalized;
 }
 
+const ADAPTIVE_BURST_HOURLY_PROFILE_KEY = 'adaptive_burst_hourly_profile_v1';
+
+export function getAdaptiveBurstHourlyProfile(
+  targetDb: Database.Database = getDb(),
+): Record<string, { successProbes: number; throttleHits: number; peakWorkers: number }> {
+  const raw = getRuntimeStateJson<Record<string, { successProbes: number; throttleHits: number; peakWorkers: number }>>(
+    ADAPTIVE_BURST_HOURLY_PROFILE_KEY,
+    targetDb,
+  );
+  return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+}
+
+export function saveAdaptiveBurstHourlyProfile(
+  profile: Record<string, { successProbes: number; throttleHits: number; peakWorkers: number }>,
+  targetDb: Database.Database = getDb(),
+): void {
+  setRuntimeStateJson(ADAPTIVE_BURST_HOURLY_PROFILE_KEY, profile, targetDb);
+}
+
 const RATINGS_SYNC_STATE_KEY = 'ratings_sync_state';
 
 export function getSystemRatingsSyncState(
@@ -740,6 +759,12 @@ export function getInternalConfig(): ScraperConfigInternal {
   let backoffMultiplier = Number(row.backoff_multiplier);
   let maxRetries = Number(row.max_retries);
   let maxConcurrency = Number(row.max_concurrency);
+  let adaptiveBurstEnabled =
+    row.adaptive_burst_enabled !== undefined ? Boolean(row.adaptive_burst_enabled) : false;
+  const rawRowBurstMax = Number(row.adaptive_burst_max ?? 6);
+  let adaptiveBurstMax = Number.isFinite(rawRowBurstMax)
+    ? Math.max(2, Math.min(8, Math.round(rawRowBurstMax)))
+    : 6;
   const rawRowChunkConc = Number(row.download_chunk_concurrency ?? 1);
   let downloadChunkConcurrency = Number.isFinite(rawRowChunkConc)
     ? Math.max(1, Math.min(4, Math.round(rawRowChunkConc)))
@@ -789,6 +814,26 @@ export function getInternalConfig(): ScraperConfigInternal {
     maxConcurrency = Number(process.env.SCRAPER_MAX_CONCURRENCY);
     envOverrides.push('SCRAPER_MAX_CONCURRENCY');
   }
+  if (
+    process.env.SCRAPER_ADAPTIVE_BURST_ENABLED !== undefined &&
+    process.env.SCRAPER_ADAPTIVE_BURST_ENABLED.trim() !== ''
+  ) {
+    adaptiveBurstEnabled =
+      process.env.SCRAPER_ADAPTIVE_BURST_ENABLED === 'true' ||
+      process.env.SCRAPER_ADAPTIVE_BURST_ENABLED === '1';
+    envOverrides.push('SCRAPER_ADAPTIVE_BURST_ENABLED');
+  }
+  if (
+    process.env.SCRAPER_ADAPTIVE_BURST_MAX !== undefined &&
+    process.env.SCRAPER_ADAPTIVE_BURST_MAX.trim() !== ''
+  ) {
+    const parsedBurstMax = Number(process.env.SCRAPER_ADAPTIVE_BURST_MAX);
+    if (Number.isFinite(parsedBurstMax)) {
+      adaptiveBurstMax = Math.max(2, Math.min(8, Math.round(parsedBurstMax)));
+    }
+    envOverrides.push('SCRAPER_ADAPTIVE_BURST_MAX');
+  }
+  adaptiveBurstMax = Math.max(Math.min(8, Math.max(2, Math.round(maxConcurrency) + 1)), adaptiveBurstMax);
   if (process.env.SCRAPER_DOWNLOAD_CHUNK_CONCURRENCY) {
     const parsedChunkConc = Number(process.env.SCRAPER_DOWNLOAD_CHUNK_CONCURRENCY);
     if (Number.isFinite(parsedChunkConc)) {
@@ -884,6 +929,8 @@ export function getInternalConfig(): ScraperConfigInternal {
     backoffMultiplier,
     maxRetries,
     maxConcurrency,
+    adaptiveBurstEnabled,
+    adaptiveBurstMax,
     downloadChunkConcurrency,
     downloadChunkMinSizeMb,
     minFreeDiskGb,
@@ -1160,6 +1207,8 @@ export function updateConfig(input: ConfigUpdateInput): ScraperConfigPublic {
       backoff_multiplier = ?,
       max_retries = ?,
       max_concurrency = ?,
+      adaptive_burst_enabled = ?,
+      adaptive_burst_max = ?,
       download_chunk_concurrency = ?,
       download_chunk_min_size_mb = ?,
       min_free_disk_gb = ?,
@@ -1192,6 +1241,15 @@ export function updateConfig(input: ConfigUpdateInput): ScraperConfigPublic {
     Math.max(1.2, Math.min(5.0, Number(input.backoffMultiplier ?? current.backoff_multiplier))),
     Math.max(0, Math.min(15, Number(input.maxRetries ?? current.max_retries))),
     Math.max(1, Math.min(4, Number(input.maxConcurrency ?? current.max_concurrency))),
+    input.adaptiveBurstEnabled !== undefined
+      ? (input.adaptiveBurstEnabled ? 1 : 0)
+      : Number(current.adaptive_burst_enabled ?? 0),
+    (() => {
+      const nextBase = Math.max(1, Math.min(4, Number(input.maxConcurrency ?? current.max_concurrency)));
+      const n = Number(input.adaptiveBurstMax ?? current.adaptive_burst_max ?? 6);
+      const minBurst = Math.min(8, Math.max(2, Math.round(nextBase) + 1));
+      return Number.isFinite(n) ? Math.max(minBurst, Math.min(8, Math.round(n))) : Math.max(minBurst, 6);
+    })(),
     (() => {
       const n = Number(input.downloadChunkConcurrency ?? current.download_chunk_concurrency ?? 1);
       return Number.isFinite(n) ? Math.max(1, Math.min(4, Math.round(n))) : 1;

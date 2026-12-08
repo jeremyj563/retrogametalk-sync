@@ -1,8 +1,8 @@
 ---
 title: Adaptive Burst Download Concurrency ("Bonus Threads")
-status: planned
+status: implemented
 created_at: 2026-12-08T03:35:00Z
-implemented_at: null
+implemented_at: 2026-12-08T03:52:00Z
 ---
 
 # Adaptive Burst Download Concurrency ("Bonus Threads")

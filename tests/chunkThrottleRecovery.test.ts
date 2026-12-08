@@ -41,6 +41,8 @@ function makeConfig(overrides: Partial<ScraperConfigInternal> = {}): ScraperConf
     requestTimeoutMs: 15_000,
     maxRetries: 2,
     maxConcurrency: 1,
+    adaptiveBurstEnabled: false,
+    adaptiveBurstMax: 6,
     downloadChunkConcurrency: 3,
     downloadChunkMinSizeMb: 4,
     systemFilter: '',

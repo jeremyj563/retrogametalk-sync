@@ -41,6 +41,8 @@ export interface ConfigBackupSnapshot {
       backoffMultiplier: number;
       maxRetries: number;
       maxConcurrency: number;
+      adaptiveBurstEnabled?: boolean;
+      adaptiveBurstMax?: number;
       downloadChunkConcurrency: number;
       downloadChunkMinSizeMb: number;
       requestTimeoutMs: number;
@@ -185,6 +187,8 @@ export function buildConfigBackupSnapshot(
         backoffMultiplier: config.backoffMultiplier,
         maxRetries: config.maxRetries,
         maxConcurrency: config.maxConcurrency,
+        adaptiveBurstEnabled: Boolean(config.adaptiveBurstEnabled),
+        adaptiveBurstMax: config.adaptiveBurstMax,
         downloadChunkConcurrency: config.downloadChunkConcurrency,
         downloadChunkMinSizeMb: config.downloadChunkMinSizeMb,
         requestTimeoutMs: config.requestTimeoutMs,
@@ -366,6 +370,18 @@ export function parseAndValidateConfigBackup(
             pacingRaw.maxConcurrency !== undefined
               ? validateNumberInRange(pacingRaw.maxConcurrency, 'pacing.maxConcurrency', 1, 3)
               : currentConfig.maxConcurrency,
+          adaptiveBurstEnabled:
+            pacingRaw.adaptiveBurstEnabled !== undefined
+              ? typeof pacingRaw.adaptiveBurstEnabled === 'boolean'
+                ? pacingRaw.adaptiveBurstEnabled
+                : (() => {
+                    throw new Error('pacing.adaptiveBurstEnabled must be a boolean.');
+                  })()
+              : Boolean(currentConfig.adaptiveBurstEnabled),
+          adaptiveBurstMax:
+            pacingRaw.adaptiveBurstMax !== undefined
+              ? validateNumberInRange(pacingRaw.adaptiveBurstMax, 'pacing.adaptiveBurstMax', 2, 8)
+              : currentConfig.adaptiveBurstMax,
           downloadChunkConcurrency:
             pacingRaw.downloadChunkConcurrency !== undefined
               ? validateNumberInRange(
@@ -688,6 +704,32 @@ export function parseAndValidateConfigBackup(
       changed: s.pacing.maxConcurrency !== currentConfig.maxConcurrency,
       fromDisplay: String(currentConfig.maxConcurrency),
       toDisplay: String(s.pacing.maxConcurrency),
+    });
+
+    maybeApply({
+      field: 'adaptiveBurstEnabled',
+      envVar: 'SCRAPER_ADAPTIVE_BURST_ENABLED',
+      section: 'Request Pacing',
+      label: 'Adaptive Bonus Threads',
+      presentInBackup: pacingRaw.adaptiveBurstEnabled !== undefined,
+      nextValue: Boolean(s.pacing.adaptiveBurstEnabled),
+      changed: Boolean(s.pacing.adaptiveBurstEnabled) !== Boolean(currentConfig.adaptiveBurstEnabled),
+      fromDisplay: currentConfig.adaptiveBurstEnabled ? 'Enabled' : 'Disabled',
+      toDisplay: s.pacing.adaptiveBurstEnabled ? 'Enabled' : 'Disabled',
+    });
+
+    maybeApply({
+      field: 'adaptiveBurstMax',
+      envVar: 'SCRAPER_ADAPTIVE_BURST_MAX',
+      section: 'Request Pacing',
+      label: 'Adaptive Burst Ceiling',
+      presentInBackup: pacingRaw.adaptiveBurstMax !== undefined,
+      nextValue: s.pacing.adaptiveBurstMax ?? currentConfig.adaptiveBurstMax,
+      changed:
+        (s.pacing.adaptiveBurstMax ?? currentConfig.adaptiveBurstMax) !==
+        currentConfig.adaptiveBurstMax,
+      fromDisplay: `${currentConfig.adaptiveBurstMax} workers`,
+      toDisplay: `${s.pacing.adaptiveBurstMax ?? currentConfig.adaptiveBurstMax} workers`,
     });
 
     maybeApply({

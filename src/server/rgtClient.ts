@@ -27,6 +27,7 @@ import {
   sumByteRanges,
   type PartialTransferMeta,
 } from './rangeDownload.ts';
+import type { AdaptiveConcurrencyController } from './adaptiveBurst.ts';
 import type { AdaptiveRateLimiter } from './rateLimiter.ts';
 import { classifyFileRole, decodeHtmlEntities, deriveReleaseTags, hasHtmlEntities } from './releaseTags.ts';
 import {
@@ -1109,6 +1110,7 @@ export class RetroGameTalkClient {
   private activeBrowserProfile: Browser = 'chrome142';
   private rateLimiter: AdaptiveRateLimiter;
   private liveConfigProvider?: () => ScraperConfigInternal;
+  private adaptiveBurst?: AdaptiveConcurrencyController;
   private wpTypesCache: Map<string, string> | null = null;
   private wpDiscoveredPlatformsCache: string[] | null = null;
   private wpTypesCacheBaseUrl: string | null = null;
@@ -1130,9 +1132,11 @@ export class RetroGameTalkClient {
   constructor(
     rateLimiter: AdaptiveRateLimiter,
     liveConfigProvider?: () => ScraperConfigInternal,
+    adaptiveBurst?: AdaptiveConcurrencyController,
   ) {
     this.rateLimiter = rateLimiter;
     this.liveConfigProvider = liveConfigProvider;
+    this.adaptiveBurst = adaptiveBurst;
     this.jar = this.loadCookieJar();
     this.httpClient = new Impit({
       browser: this.activeBrowserProfile,
@@ -1142,6 +1146,10 @@ export class RetroGameTalkClient {
 
   setLiveConfigProvider(provider: () => ScraperConfigInternal): void {
     this.liveConfigProvider = provider;
+  }
+
+  setAdaptiveBurstController(controller: AdaptiveConcurrencyController): void {
+    this.adaptiveBurst = controller;
   }
 
   private resolveLiveRuntimeConfig(fallback: ScraperConfigInternal): ScraperConfigInternal {
@@ -1156,6 +1164,8 @@ export class RetroGameTalkClient {
         backoffMultiplier: live.backoffMultiplier,
         maxRetries: live.maxRetries,
         maxConcurrency: live.maxConcurrency,
+        adaptiveBurstEnabled: live.adaptiveBurstEnabled,
+        adaptiveBurstMax: live.adaptiveBurstMax,
         downloadChunkConcurrency: live.downloadChunkConcurrency,
         downloadChunkMinSizeMb: live.downloadChunkMinSizeMb,
         minFreeDiskGb: live.minFreeDiskGb,
@@ -1844,6 +1854,9 @@ export class RetroGameTalkClient {
           escalateGlobalDelay: shouldEscalateGlobal,
           localSettleMs: 2500,
         });
+        if (headersOnlyTimeout || res.status === 429) {
+          this.adaptiveBurst?.recordMirrorThrottle(safeHostname(currentUrl), res.status, retryAfterSec);
+        }
         attempt += 1;
         log?.(
           'throttle',
@@ -1872,6 +1885,9 @@ export class RetroGameTalkClient {
             escalateGlobalDelay: shouldEscalateGlobal,
             localSettleMs: 2500,
           });
+          if (headersOnlyTimeout || inferredStatus === 429) {
+            this.adaptiveBurst?.recordMirrorThrottle(safeHostname(currentUrl), inferredStatus, retryAfterSec);
+          }
           attempt += 1;
           log?.(
             'throttle',
@@ -3831,6 +3847,7 @@ export class RetroGameTalkClient {
         escalateGlobalDelay: shouldEscalateGlobal,
         localSettleMs,
       });
+      this.adaptiveBurst?.recordMirrorThrottle(safeHostname(targetUrl), res.status, retryAfterSec);
       throw new RangeThrottleError(
         res.status,
         cooldownMs,
@@ -3851,6 +3868,7 @@ export class RetroGameTalkClient {
           escalateGlobalDelay: shouldEscalateGlobal,
           localSettleMs,
         });
+        this.adaptiveBurst?.recordMirrorThrottle(safeHostname(targetUrl), inferredStatus, retryAfterSec);
         throw new RangeThrottleError(
           inferredStatus,
           cooldownMs,
@@ -3886,6 +3904,7 @@ export class RetroGameTalkClient {
           escalateGlobalDelay: shouldEscalateGlobal,
           localSettleMs,
         });
+        this.adaptiveBurst?.recordMirrorThrottle(safeHostname(redirected.finalUrl), inferredStatus);
         throw new RangeThrottleError(
           inferredStatus,
           cooldownMs,
@@ -3945,7 +3964,10 @@ export class RetroGameTalkClient {
     let headerTimeoutMs = Math.min(180_000, Math.max(liveDownloadCfg.requestTimeoutMs * 2, 60_000));
     let streamIdleTimeoutMs = Math.min(300_000, Math.max(liveDownloadCfg.requestTimeoutMs * 3, 90_000));
     let maxStreamAttempts = Math.min(4, Math.max(1, (liveDownloadCfg.maxRetries ?? 2) + 1));
-    let configuredChunkConcurrency = Math.max(1, Math.min(4, Math.round(liveDownloadCfg.downloadChunkConcurrency ?? 1)));
+    let rawChunkConcurrency = Math.max(1, Math.min(4, Math.round(liveDownloadCfg.downloadChunkConcurrency ?? 1)));
+    let configuredChunkConcurrency = this.adaptiveBurst
+      ? this.adaptiveBurst.getEffectiveChunkCount(rawChunkConcurrency)
+      : rawChunkConcurrency;
     let chunkThresholdBytes = Math.max(4, Math.min(128, Math.round(liveDownloadCfg.downloadChunkMinSizeMb ?? 32))) * 1024 * 1024;
     let activeDownloadUrl = release.downloadUrl;
     const triedAlternateUrls = new Set<string>([release.downloadUrl]);
@@ -3967,7 +3989,10 @@ export class RetroGameTalkClient {
         headerTimeoutMs = Math.min(180_000, Math.max(retryLiveCfg.requestTimeoutMs * 2, 60_000));
         streamIdleTimeoutMs = Math.min(300_000, Math.max(retryLiveCfg.requestTimeoutMs * 3, 90_000));
         maxStreamAttempts = Math.min(4, Math.max(1, (retryLiveCfg.maxRetries ?? 2) + 1));
-        configuredChunkConcurrency = Math.max(1, Math.min(4, Math.round(retryLiveCfg.downloadChunkConcurrency ?? 1)));
+        rawChunkConcurrency = Math.max(1, Math.min(4, Math.round(retryLiveCfg.downloadChunkConcurrency ?? 1)));
+        configuredChunkConcurrency = this.adaptiveBurst
+          ? this.adaptiveBurst.getEffectiveChunkCount(rawChunkConcurrency)
+          : rawChunkConcurrency;
         chunkThresholdBytes = Math.max(4, Math.min(128, Math.round(retryLiveCfg.downloadChunkMinSizeMb ?? 32))) * 1024 * 1024;
         effectiveChunks = Math.min(
           effectiveChunks,
@@ -4362,6 +4387,7 @@ export class RetroGameTalkClient {
               escalateGlobalDelay: shouldEscalateGlobal,
               localSettleMs: mirrorBurstTriggeredInTransfer ? 7000 : 3500,
             });
+            this.adaptiveBurst?.recordMirrorThrottle(safeHostname(finalUrl), inferredStatus, retryAfterSec);
             effectiveChunks = 1;
             if (wasMultiChunkProbe) {
               mirrorBurstTriggeredInTransfer = true;
@@ -4799,6 +4825,7 @@ export class RetroGameTalkClient {
                       escalateGlobalDelay: shouldEscalateGlobal,
                       localSettleMs: waveLocalSettleMs,
                     });
+                    this.adaptiveBurst?.recordMirrorThrottle(safeHostname(sliceFinalUrl), inferredStatus, retryAfterSec);
                     throw new RangeThrottleError(
                       inferredStatus,
                       cooldownMs,

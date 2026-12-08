@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.64.0] - 2026-12-07
+
+- Added opt-in **Adaptive Bonus Threads (Auto-Burst)** download concurrency to safely harvest extra parallel ROM download slots during high-headroom windows while staying strictly polite to the RetroGameTalk API:
+  - **AIMD Bonus-Slot Controller (`adaptiveBurst.ts`, `rgtClient.ts`, `orchestrator.ts`)**: Probes `+1` extra binary ROM download worker up to a user-configured ceiling (up to `8`) only after sustained clean full-utilization windows (`60s`–`150s`), verifies real aggregate throughput gain (`≥ +15%`, with a small-file completions/min fallback) over a `30s` evaluation window, automatically tapers per-file Range chunks (`3× → 2× → 1×`) inside a bounded HTTP stream budget, staggers newly opened bonus workers (`1.0–2.0s`), coalesces sibling HTTP `429`/`503` rejections into immediate multiplicative step-downs with exponential cooldowns (`5m → 15m → 30m → 60m`), tracks per-host cooldowns, persists a lightweight 24-hour UTC headroom profile in SQLite, and keeps all WordPress metadata, page-scraping, and score-sync pools strictly at baseline.
+  - **Persistence, Env Locks, Backup & Settings UX (`migrations.ts`, `db.ts`, `configBackup.ts`, `syncRuleMatcher.ts`, `SystemSettingsPanel.tsx`, `OverviewPanel.tsx`)**: Added SQLite migration v36 (`adaptive_burst_enabled`, `adaptive_burst_max`), `SCRAPER_ADAPTIVE_BURST_ENABLED` / `SCRAPER_ADAPTIVE_BURST_MAX` env-var locks, live mid-run config hot-reload, Config Backup/Restore round-trip support, an opt-in **Adaptive Bonus Threads (Auto-Burst)** toggle & **Burst Ceiling** selector under **System Settings → Request Pacing**, and a subtle `(+N bonus)` readout with hover tooltip on the **Sync** progress bar when bonus threads are active.
+
 ## [1.63.0] - 2026-12-07
 
 - Added a **Ready to Queue** Catalog status filter and clickable **View list** preview inside **Download Filtered**:

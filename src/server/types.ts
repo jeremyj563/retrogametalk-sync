@@ -90,6 +90,8 @@ export interface ScraperConfigPublic {
   backoffMultiplier: number;
   maxRetries: number;
   maxConcurrency: number;
+  adaptiveBurstEnabled: boolean;
+  adaptiveBurstMax: number;
   downloadChunkConcurrency: number;
   downloadChunkMinSizeMb: number;
   minFreeDiskGb: number;
@@ -128,6 +130,8 @@ export interface ConfigUpdateInput {
   backoffMultiplier?: number;
   maxRetries?: number;
   maxConcurrency?: number;
+  adaptiveBurstEnabled?: boolean;
+  adaptiveBurstMax?: number;
   downloadChunkConcurrency?: number;
   downloadChunkMinSizeMb?: number;
   minFreeDiskGb?: number;
@@ -695,6 +699,7 @@ export interface ServiceStatusSnapshot {
   cronSchedule: string;
   lastWatermarkAt: string | null;
   rateLimiter: RateLimiterTelemetry;
+  adaptiveBurst?: import('./adaptiveBurst.ts').AdaptiveBurstTelemetry;
   auth: AuthSessionStatus;
   storage: StorageStats;
   capabilities?: import('../shared/discExport.ts').RuntimeCapabilities;

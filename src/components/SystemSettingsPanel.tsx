@@ -101,6 +101,12 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
     const [backoffMultiplier, setBackoffMultiplier] = useState(config.backoffMultiplier);
     const [maxRetries, setMaxRetries] = useState(config.maxRetries);
     const [maxConcurrency, setMaxConcurrency] = useState(config.maxConcurrency);
+    const [adaptiveBurstEnabled, setAdaptiveBurstEnabled] = useState(
+      Boolean(config.adaptiveBurstEnabled),
+    );
+    const [adaptiveBurstMax, setAdaptiveBurstMax] = useState(
+      Math.max(Math.min(8, config.maxConcurrency + 1), Math.min(8, Math.round(config.adaptiveBurstMax || 6))),
+    );
     const [downloadChunkConcurrency, setDownloadChunkConcurrency] = useState(
       config.downloadChunkConcurrency,
     );
@@ -160,6 +166,10 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
     const maxRetriesLockedByEnv = config.envOverrides.includes('SCRAPER_MAX_RETRIES');
     const timeoutLockedByEnv = config.envOverrides.includes('SCRAPER_REQUEST_TIMEOUT_MS');
     const concurrencyLockedByEnv = config.envOverrides.includes('SCRAPER_MAX_CONCURRENCY');
+    const adaptiveBurstEnabledLockedByEnv = config.envOverrides.includes(
+      'SCRAPER_ADAPTIVE_BURST_ENABLED',
+    );
+    const adaptiveBurstMaxLockedByEnv = config.envOverrides.includes('SCRAPER_ADAPTIVE_BURST_MAX');
     const chunkConcurrencyLockedByEnv = config.envOverrides.includes(
       'SCRAPER_DOWNLOAD_CHUNK_CONCURRENCY',
     );
@@ -185,6 +195,8 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
       maxRetriesLockedByEnv ||
       timeoutLockedByEnv ||
       concurrencyLockedByEnv ||
+      adaptiveBurstEnabledLockedByEnv ||
+      adaptiveBurstMaxLockedByEnv ||
       chunkConcurrencyLockedByEnv ||
       chunkThresholdLockedByEnv ||
       userAgentLockedByEnv;
@@ -204,6 +216,13 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
       setBackoffMultiplier(target.backoffMultiplier);
       setMaxRetries(target.maxRetries);
       setMaxConcurrency(target.maxConcurrency);
+      setAdaptiveBurstEnabled(Boolean(target.adaptiveBurstEnabled));
+      setAdaptiveBurstMax(
+        Math.max(
+          Math.min(8, target.maxConcurrency + 1),
+          Math.min(8, Math.round(target.adaptiveBurstMax || 6)),
+        ),
+      );
       setDownloadChunkConcurrency(target.downloadChunkConcurrency);
       setDownloadChunkMinSizeMb(target.downloadChunkMinSizeMb);
       setRequestTimeoutMs(target.requestTimeoutMs);
@@ -255,9 +274,19 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
       if (!baseDelayLockedByEnv) setBaseDelayMs(v.baseDelayMs);
       if (!backoffLockedByEnv) setBackoffMultiplier(v.backoffMultiplier);
       if (!maxRetriesLockedByEnv) setMaxRetries(v.maxRetries);
-      if (!concurrencyLockedByEnv) setMaxConcurrency(v.maxConcurrency);
+      if (!concurrencyLockedByEnv) {
+        setMaxConcurrency(v.maxConcurrency);
+        if (!adaptiveBurstMaxLockedByEnv) {
+          setAdaptiveBurstMax((prev) => Math.max(Math.min(8, v.maxConcurrency + 1), prev));
+        }
+      }
       if (!timeoutLockedByEnv) setRequestTimeoutMs(v.requestTimeoutMs);
     };
+
+    const effectiveAdaptiveBurstMax = useMemo(
+      () => Math.max(Math.min(8, maxConcurrency + 1), Math.min(8, Math.round(adaptiveBurstMax || 6))),
+      [maxConcurrency, adaptiveBurstMax],
+    );
 
     const normalizedDelays = useMemo(() => {
       const clampedMin = Math.max(250, Math.min(30000, Math.round(minDelayMs || 250)));
@@ -315,6 +344,8 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
           ? { maxRetries: Math.max(0, Math.min(15, Math.round(maxRetries || 0))) }
           : {}),
         ...(!concurrencyLockedByEnv ? { maxConcurrency } : {}),
+        ...(!adaptiveBurstEnabledLockedByEnv ? { adaptiveBurstEnabled } : {}),
+        ...(!adaptiveBurstMaxLockedByEnv ? { adaptiveBurstMax: effectiveAdaptiveBurstMax } : {}),
         ...(!chunkConcurrencyLockedByEnv
           ? {
               downloadChunkConcurrency: Math.max(
@@ -348,6 +379,10 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
         maxRetries,
         concurrencyLockedByEnv,
         maxConcurrency,
+        adaptiveBurstEnabledLockedByEnv,
+        adaptiveBurstEnabled,
+        adaptiveBurstMaxLockedByEnv,
+        effectiveAdaptiveBurstMax,
         chunkConcurrencyLockedByEnv,
         downloadChunkConcurrency,
         chunkThresholdLockedByEnv,
@@ -376,6 +411,10 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
           ) >= 0.05);
       if (accountChanged) changedSections.push('Account & Paths');
 
+      const configBurstMax = Math.max(
+        Math.min(8, config.maxConcurrency + 1),
+        Math.min(8, Math.round(config.adaptiveBurstMax || 6)),
+      );
       const pacingChanged =
         (!baseDelayLockedByEnv && baseDelayMs !== config.baseDelayMs) ||
         (!minDelayLockedByEnv && minDelayMs !== config.minDelayMs) ||
@@ -384,6 +423,9 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
           Math.abs(Number(backoffMultiplier) - config.backoffMultiplier) >= 0.001) ||
         (!maxRetriesLockedByEnv && maxRetries !== config.maxRetries) ||
         (!concurrencyLockedByEnv && maxConcurrency !== config.maxConcurrency) ||
+        (!adaptiveBurstEnabledLockedByEnv &&
+          adaptiveBurstEnabled !== Boolean(config.adaptiveBurstEnabled)) ||
+        (!adaptiveBurstMaxLockedByEnv && effectiveAdaptiveBurstMax !== configBurstMax) ||
         (!chunkConcurrencyLockedByEnv &&
           Math.max(1, Math.min(4, Math.round(Number(downloadChunkConcurrency) || 1))) !==
             config.downloadChunkConcurrency) ||
@@ -425,6 +467,10 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
       maxRetries,
       concurrencyLockedByEnv,
       maxConcurrency,
+      adaptiveBurstEnabledLockedByEnv,
+      adaptiveBurstEnabled,
+      adaptiveBurstMaxLockedByEnv,
+      effectiveAdaptiveBurstMax,
       chunkConcurrencyLockedByEnv,
       downloadChunkConcurrency,
       chunkThresholdLockedByEnv,
@@ -1086,7 +1132,15 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
           <div className="border border-crt-border bg-crt-bg rounded px-4 py-3 text-xs font-mono text-crt-muted tabular-nums flex flex-wrap items-center gap-x-2.5 gap-y-1">
             <span className="text-crt-text">{pacingSummary.spacingSummary}</span>
             <span aria-hidden="true">·</span>
-            <span>{pacingSummary.workersSummary}</span>
+            <span>
+              {pacingSummary.workersSummary}
+              {adaptiveBurstEnabled && effectiveAdaptiveBurstMax > maxConcurrency ? (
+                <span className="text-crt-phosphor">
+                  {' '}
+                  (auto-burst up to {effectiveAdaptiveBurstMax})
+                </span>
+              ) : null}
+            </span>
             <span aria-hidden="true">·</span>
             <span>
               {downloadChunkConcurrency > 1
@@ -1095,6 +1149,98 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
             </span>
             <span aria-hidden="true">·</span>
             <span>{pacingSummary.cooldownSummary}</span>
+          </div>
+
+          {/* Adaptive Bonus Threads (Auto-Burst) Control */}
+          <div className="border border-crt-border bg-crt-bg rounded px-4 py-3.5 space-y-3">
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="space-y-1 min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-medium text-crt-text">
+                    Adaptive Bonus Threads (Auto-Burst)
+                  </span>
+                  {adaptiveBurstEnabledLockedByEnv && (
+                    <EnvLockIndicator envVar="SCRAPER_ADAPTIVE_BURST_ENABLED" />
+                  )}
+                </div>
+                <p className="text-[11px] text-crt-muted leading-relaxed">
+                  Politely probes +1 extra ROM download worker when RGT mirrors have spare headroom,
+                  verifying real throughput gain before keeping the slot and backing off immediately
+                  on HTTP 429/503. Metadata and catalog API pacing always stays at baseline.
+                </p>
+              </div>
+
+              <button
+                type="button"
+                role="switch"
+                aria-checked={adaptiveBurstEnabled}
+                aria-label="Toggle Adaptive Bonus Threads"
+                disabled={adaptiveBurstEnabledLockedByEnv}
+                onClick={() => setAdaptiveBurstEnabled((v) => !v)}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded border transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed ${
+                  adaptiveBurstEnabled
+                    ? 'border-crt-phosphor bg-crt-phosphor/20'
+                    : 'border-crt-border bg-crt-surface'
+                }`}
+              >
+                <span
+                  aria-hidden="true"
+                  className={`inline-block h-3.5 w-3.5 rounded-xs transition-transform ${
+                    adaptiveBurstEnabled
+                      ? 'translate-x-4 bg-crt-phosphor'
+                      : 'translate-x-0.5 bg-crt-muted'
+                  }`}
+                />
+              </button>
+            </div>
+
+            {adaptiveBurstEnabled && (
+              <div className="pt-2.5 border-t border-crt-border/70 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                <div className="space-y-1">
+                  <div className="flex items-center gap-2">
+                    <span className="text-xs font-medium text-crt-text">
+                      Burst Ceiling (ROM downloads only)
+                    </span>
+                    {adaptiveBurstMaxLockedByEnv && (
+                      <EnvLockIndicator envVar="SCRAPER_ADAPTIVE_BURST_MAX" />
+                    )}
+                  </div>
+                  <p className="text-[11px] font-mono text-crt-muted tabular-nums">
+                    Baseline {maxConcurrency} → up to {effectiveAdaptiveBurstMax} parallel downloads
+                    {downloadChunkConcurrency > 1
+                      ? ` · ${downloadChunkConcurrency}x chunks auto-taper during burst`
+                      : ''}
+                  </p>
+                </div>
+
+                <div
+                  className="inline-flex items-center gap-1 shrink-0"
+                  role="group"
+                  aria-label="Adaptive burst worker ceiling"
+                >
+                  {[2, 3, 4, 5, 6, 7, 8]
+                    .filter((val) => val > maxConcurrency)
+                    .map((val) => {
+                      const selected = effectiveAdaptiveBurstMax === val;
+                      return (
+                        <button
+                          key={val}
+                          type="button"
+                          disabled={adaptiveBurstMaxLockedByEnv}
+                          onClick={() => setAdaptiveBurstMax(val)}
+                          className={`min-w-[2.1rem] px-2 py-1 text-xs font-mono tabular-nums rounded border transition-colors cursor-pointer disabled:opacity-55 disabled:cursor-not-allowed ${
+                            selected
+                              ? 'border-crt-phosphor bg-crt-phosphor/15 text-crt-phosphor'
+                              : 'border-crt-border bg-crt-surface text-crt-muted hover:text-crt-text hover:border-crt-border-strong'
+                          }`}
+                        >
+                          {val}
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            )}
           </div>
 
           {/* Smooth Collapsible Advanced Network & Retry Tuning */}

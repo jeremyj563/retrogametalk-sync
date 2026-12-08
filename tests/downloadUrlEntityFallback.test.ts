@@ -49,6 +49,8 @@ function makeConfig(): ScraperConfigInternal {
     requestTimeoutMs: 15_000,
     maxRetries: 1,
     maxConcurrency: 1,
+    adaptiveBurstEnabled: false,
+    adaptiveBurstMax: 6,
     downloadChunkConcurrency: 1,
     downloadChunkMinSizeMb: 32,
     systemFilter: '',

@@ -341,6 +341,8 @@ export interface RuntimeSyncSettingsConfigLike {
   backoffMultiplier?: number | null;
   maxRetries?: number | null;
   maxConcurrency?: number | null;
+  adaptiveBurstEnabled?: boolean | null;
+  adaptiveBurstMax?: number | null;
   downloadChunkConcurrency?: number | null;
   downloadChunkMinSizeMb?: number | null;
   minFreeDiskGb?: number | null;
@@ -411,10 +413,24 @@ export function diffRuntimeSyncSettings(
 
   const prevWorkers = Number(prevConfig.maxConcurrency ?? 1);
   const nextWorkers = Number(nextConfig.maxConcurrency ?? 1);
-  const concurrencyChanged = prevWorkers !== nextWorkers;
-  if (concurrencyChanged) {
+  let concurrencyChanged = prevWorkers !== nextWorkers;
+  if (prevWorkers !== nextWorkers) {
     changedFields.push('maxConcurrency');
     parts.push(`Workers ${prevWorkers}→${nextWorkers}`);
+  }
+  const prevBurstOn = Boolean(prevConfig.adaptiveBurstEnabled);
+  const nextBurstOn = Boolean(nextConfig.adaptiveBurstEnabled);
+  const prevBurstMax = Number(prevConfig.adaptiveBurstMax ?? 6);
+  const nextBurstMax = Number(nextConfig.adaptiveBurstMax ?? 6);
+  if (prevBurstOn !== nextBurstOn) {
+    concurrencyChanged = true;
+    changedFields.push('adaptiveBurstEnabled');
+    parts.push(`Bonus Threads ${prevBurstOn ? 'On' : 'Off'}→${nextBurstOn ? 'On' : 'Off'}`);
+  }
+  if (prevBurstMax !== nextBurstMax) {
+    concurrencyChanged = true;
+    changedFields.push('adaptiveBurstMax');
+    parts.push(`Burst Cap ${prevBurstMax}→${nextBurstMax}`);
   }
 
   const prevChunks = Number(prevConfig.downloadChunkConcurrency ?? 1);
