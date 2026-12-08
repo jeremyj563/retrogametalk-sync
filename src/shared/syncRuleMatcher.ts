@@ -1,14 +1,28 @@
 import {
   classifyFileRoleToTypeKeys,
   classifyReleaseTagsToTypeKeys,
-  evaluateReleaseTypeMatch,
+  compileAllowedReleaseTypes,
   formatAllowedReleaseTypesSummary,
+  isAnyTypeKeyAllowedCompiled,
   normalizeAllowedReleaseTypes,
+  type CompiledAllowedReleaseTypes,
 } from './releaseTypeFilter.ts';
 import {
   canonicalizeSystemSlug,
   filterValidSystemSlugs,
 } from './systemCatalog.ts';
+
+const canonicalSystemSlugCache = new Map<string, string>();
+
+export function canonicalizeSystemSlugFast(raw: string): string {
+  const cached = canonicalSystemSlugCache.get(raw);
+  if (cached !== undefined) return cached;
+  const canonical = (canonicalizeSystemSlug(raw) || raw.trim()).toLowerCase();
+  if (canonicalSystemSlugCache.size < 2048) {
+    canonicalSystemSlugCache.set(raw, canonical);
+  }
+  return canonical;
+}
 
 export const DEFAULT_INDEX_STALE_HOURS = 12;
 export const DEFAULT_INDEX_STALE_MS = DEFAULT_INDEX_STALE_HOURS * 60 * 60 * 1000;
@@ -184,9 +198,30 @@ export function classifySystemIndexFreshness(
   };
 }
 
-export function doesCatalogReleaseMatchSyncRules(
+export interface CompiledSyncRuleConfig {
+  targetSystems: string[];
+  targetSystemsSet: ReadonlySet<string>;
+  hasTargetSystemFilter: boolean;
+  compiledTypes: CompiledAllowedReleaseTypes;
+  cacheKey: string;
+}
+
+export function compileSyncRuleConfig(config: SyncRuleConfigLike): CompiledSyncRuleConfig {
+  const targetSystems = normalizeTargetConsoleSlugs(config.systemFilter);
+  const compiledTypes = compileAllowedReleaseTypes(config.allowedReleaseTypes ?? []);
+  const cacheKey = `${targetSystems.join(',')}|${compiledTypes.allowedTypes.join(',')}`;
+  return {
+    targetSystems,
+    targetSystemsSet: new Set<string>(targetSystems),
+    hasTargetSystemFilter: targetSystems.length > 0,
+    compiledTypes,
+    cacheKey,
+  };
+}
+
+export function doesCatalogReleaseMatchCompiledSyncRules(
   release: SyncRuleReleaseCandidate,
-  config: SyncRuleConfigLike,
+  compiled: CompiledSyncRuleConfig,
 ): boolean {
   const override = normalizeSyncOverride(release.syncOverride);
   if (override === 'pin') {
@@ -196,39 +231,50 @@ export function doesCatalogReleaseMatchSyncRules(
     return false;
   }
 
-  const targetSystems = normalizeTargetConsoleSlugs(config.systemFilter);
-  if (targetSystems.length > 0) {
-    const releaseSystemCanonical = canonicalizeSystemSlug(release.systemName).toLowerCase();
-    if (!targetSystems.includes(releaseSystemCanonical)) {
+  if (compiled.hasTargetSystemFilter) {
+    const releaseSystemCanonical = canonicalizeSystemSlugFast(release.systemName);
+    if (!compiled.targetSystemsSet.has(releaseSystemCanonical)) {
       return false;
     }
   }
 
-  const allowedTypes = normalizeAllowedReleaseTypes(config.allowedReleaseTypes ?? []);
-  if (allowedTypes.length === 0) {
+  if (compiled.compiledTypes.isUnfiltered) {
     return true;
   }
 
   const tags =
     release.releaseTags && release.releaseTags.length > 0
-      ? [...release.releaseTags]
+      ? release.releaseTags
       : release.releaseType
         ? [release.releaseType]
         : [];
 
-  const fileRoles = (release.fileRoles || []).map((r) => r.trim()).filter(Boolean);
-  if (fileRoles.length > 0) {
-    for (const role of fileRoles) {
-      const roleKeys = classifyFileRoleToTypeKeys(role, tags, release.systemName);
-      if (evaluateReleaseTypeMatch(roleKeys, allowedTypes).allowed) {
+  const rawFileRoles = release.fileRoles;
+  if (rawFileRoles && rawFileRoles.length > 0) {
+    let checkedAnyRole = false;
+    for (let i = 0; i < rawFileRoles.length; i += 1) {
+      const role = rawFileRoles[i].trim();
+      if (!role) continue;
+      checkedAnyRole = true;
+      const roleKeys = classifyFileRoleToTypeKeys(role, tags as string[], release.systemName);
+      if (isAnyTypeKeyAllowedCompiled(roleKeys, compiled.compiledTypes)) {
         return true;
       }
     }
-    return false;
+    if (checkedAnyRole) {
+      return false;
+    }
   }
 
-  const releaseKeys = classifyReleaseTagsToTypeKeys(tags, release.systemName);
-  return evaluateReleaseTypeMatch(releaseKeys, allowedTypes).allowed;
+  const releaseKeys = classifyReleaseTagsToTypeKeys(tags as string[], release.systemName);
+  return isAnyTypeKeyAllowedCompiled(releaseKeys, compiled.compiledTypes);
+}
+
+export function doesCatalogReleaseMatchSyncRules(
+  release: SyncRuleReleaseCandidate,
+  config: SyncRuleConfigLike,
+): boolean {
+  return doesCatalogReleaseMatchCompiledSyncRules(release, compileSyncRuleConfig(config));
 }
 
 export function formatSyncRuleScopeSummary(

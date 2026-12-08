@@ -1083,9 +1083,20 @@ export function CatalogPanel({
     void loadCollections();
   }, [loadCollections]);
 
+  const catalogAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    return () => {
+      catalogAbortRef.current?.abort();
+    };
+  }, []);
+
   const loadCatalog = useCallback(
     async (silent = false, options?: { softRefresh?: boolean }) => {
       const reqId = ++catalogReqSeqRef.current;
+      catalogAbortRef.current?.abort();
+      const controller = new AbortController();
+      catalogAbortRef.current = controller;
       const useSoftRefresh = Boolean(options?.softRefresh && hasItemsRef.current);
       if (!silent) {
         if (useSoftRefresh) {
@@ -1097,7 +1108,9 @@ export function CatalogPanel({
       try {
         const qs = buildCatalogSearchParams(150, 0);
 
-        const res = await fetch(`/api/items?${qs.toString()}`);
+        const res = await fetch(`/api/items?${qs.toString()}`, {
+          signal: controller.signal,
+        });
         if (!res.ok || reqId !== catalogReqSeqRef.current) return;
         const data = await res.json();
         if (reqId !== catalogReqSeqRef.current) return;
@@ -1220,6 +1233,10 @@ export function CatalogPanel({
               );
             }
           }
+        }
+      } catch (err) {
+        if ((err as { name?: string })?.name === 'AbortError') {
+          return;
         }
       } finally {
         if (reqId === catalogReqSeqRef.current) {

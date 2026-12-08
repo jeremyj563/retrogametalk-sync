@@ -30,8 +30,10 @@ import { estimateDownloadHintsBytes, parseHumanFileSizeToBytes } from '../shared
 import type { QueuedReleaseByteEntry } from '../shared/diskGuardrails.ts';
 import {
   classifyFileRoleToTypeKeys,
-  evaluateReleaseTypeMatch,
+  compileAllowedReleaseTypes,
+  isAnyTypeKeyAllowedCompiled,
   normalizeAllowedReleaseTypes,
+  type CompiledAllowedReleaseTypes,
 } from '../shared/releaseTypeFilter.ts';
 import { normalizeFilenameKey } from './syncFastSkip.ts';
 import {
@@ -66,13 +68,17 @@ import {
   sanitizeSystemFilterString,
 } from '../shared/systemCatalog.ts';
 import {
+  canonicalizeSystemSlugFast,
   classifySystemIndexFreshness,
+  compileSyncRuleConfig,
   DEFAULT_INDEX_STALE_MS,
+  doesCatalogReleaseMatchCompiledSyncRules,
   doesCatalogReleaseMatchSyncRules,
   formatSyncRuleScopeSummary,
   normalizeSyncOverride,
   normalizeTargetConsoleSlugs,
   resolveTargetConsoleScope,
+  type CompiledSyncRuleConfig,
   type SyncOverrideMode,
 } from '../shared/syncRuleMatcher.ts';
 import {
@@ -148,6 +154,89 @@ const KEY_PATH = path.join(DATA_DIR, '.keyfile');
 let db: Database.Database | null = null;
 let cachedKey: Buffer | null = null;
 let lastMigrationReport: DatabaseMigrationReport | null = null;
+
+// Exact revision tracking for read-heavy catalog queries (/api/items, /api/sync/preflight).
+// Tracks SQLite total_changes() minus known non-catalog operational writes (activity logs,
+// sync runs, runtime_state, console index cursors) so ANY catalog/collection/device/rule
+// mutation (even raw SQL in tests) invalidates read caches immediately while no-op delta
+// index ticks and log writes preserve warm cache hits (<0.2ms).
+let catalogCacheDb: Database.Database | null = null;
+let nonCatalogSqlChanges = 0;
+let totalChangesStmt: Database.Statement | null = null;
+let dataVersionStmt: Database.Statement | null = null;
+
+interface CachedPreflightCatalogTally {
+  token: string;
+  ruleCacheKey: string;
+  catalogCountsBySystem: Record<string, number>;
+  totalCataloged: number;
+  totalRuleMatched: number;
+  pendingDownloadCount: number;
+  availablePendingCount: number;
+  retryablePendingCount: number;
+  queuedCount: number;
+  alreadyDownloadedCount: number;
+  excludedByRulesCount: number;
+  estimatedPendingBytes: number;
+  topPendingConsoles: DryRunConsoleBreakdown[];
+  samplePendingReleases: DryRunSampleRelease[];
+}
+
+const CATALOG_QUERY_CACHE_MAX_ENTRIES = 16;
+const catalogQueryResultCache = new Map<
+  string,
+  {
+    items: RepositoryItemRecord[];
+    total: number;
+    facets: CatalogFacets;
+    incompleteRuleCoverageIds?: number[];
+  }
+>();
+let preflightCatalogTallyCache: CachedPreflightCatalogTally | null = null;
+
+function ensureCatalogCacheTracking(conn: Database.Database): void {
+  if (catalogCacheDb !== conn) {
+    catalogCacheDb = conn;
+    nonCatalogSqlChanges = 0;
+    totalChangesStmt = conn.prepare('SELECT total_changes() AS cnt');
+    dataVersionStmt = conn.prepare('PRAGMA data_version');
+    catalogQueryResultCache.clear();
+    preflightCatalogTallyCache = null;
+  }
+}
+
+function readTotalChanges(conn: Database.Database): number {
+  ensureCatalogCacheTracking(conn);
+  const row = totalChangesStmt!.get() as { cnt: number } | undefined;
+  return Number(row?.cnt || 0);
+}
+
+function getCatalogDataToken(conn: Database.Database = getDb()): string {
+  ensureCatalogCacheTracking(conn);
+  const totalChanges = readTotalChanges(conn);
+  const dataVersion = Number(
+    (dataVersionStmt!.get() as { data_version?: number } | undefined)?.data_version || 0,
+  );
+  return `${dataVersion}:${totalChanges - nonCatalogSqlChanges}`;
+}
+
+function runNonCatalogWrite<T>(fn: () => T, conn: Database.Database = getDb()): T {
+  ensureCatalogCacheTracking(conn);
+  const before = readTotalChanges(conn);
+  try {
+    return fn();
+  } finally {
+    const after = readTotalChanges(conn);
+    if (after > before) {
+      nonCatalogSqlChanges += after - before;
+    }
+  }
+}
+
+export function invalidateCatalogReadCaches(): void {
+  catalogQueryResultCache.clear();
+  preflightCatalogTallyCache = null;
+}
 
 export function getDataDir(): string {
   return DATA_DIR;
@@ -366,13 +455,15 @@ export function setRuntimeStateJson(
   now: string = new Date().toISOString(),
 ): void {
   try {
-    targetDb
-      .prepare(
-        `INSERT INTO runtime_state (key, value_json, updated_at)
-         VALUES (?, ?, ?)
-         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
-      )
-      .run(key, JSON.stringify(value), now);
+    runNonCatalogWrite(() => {
+      targetDb
+        .prepare(
+          `INSERT INTO runtime_state (key, value_json, updated_at)
+           VALUES (?, ?, ?)
+           ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`,
+        )
+        .run(key, JSON.stringify(value), now);
+    }, targetDb);
   } catch {
     // Table may not exist during partial legacy tests
   }
@@ -857,7 +948,7 @@ export function updateSystemIndexCursor(systemSlug: string, cursor: SystemIndexC
       .run(JSON.stringify(current), new Date().toISOString());
     return current;
   });
-  return tx();
+  return runNonCatalogWrite(() => tx());
 }
 
 export function invalidateSystemIndexCursors(systemSlugs: readonly string[]): Record<string, SystemIndexCursor> {
@@ -887,7 +978,7 @@ export function invalidateSystemIndexCursors(systemSlugs: readonly string[]): Re
     }
     return current;
   });
-  return tx();
+  return runNonCatalogWrite(() => tx());
 }
 
 export function getCatalogReleaseCountsBySystem(): Record<string, number> {
@@ -1142,24 +1233,30 @@ export function getLastAuthenticatedAt(): string | null {
 }
 
 export function recordSuccessfulLogin(isoTimestamp = new Date().toISOString()): string {
-  getDb().prepare('UPDATE scraper_config SET last_authenticated_at = ?, updated_at = ? WHERE id = 1').run(
-    isoTimestamp,
-    isoTimestamp,
-  );
+  runNonCatalogWrite(() => {
+    getDb().prepare('UPDATE scraper_config SET last_authenticated_at = ?, updated_at = ? WHERE id = 1').run(
+      isoTimestamp,
+      isoTimestamp,
+    );
+  });
   return isoTimestamp;
 }
 
 export function clearLoginHistory(): void {
-  getDb().prepare('UPDATE scraper_config SET last_authenticated_at = NULL, updated_at = ? WHERE id = 1').run(
-    new Date().toISOString(),
-  );
+  runNonCatalogWrite(() => {
+    getDb().prepare('UPDATE scraper_config SET last_authenticated_at = NULL, updated_at = ? WHERE id = 1').run(
+      new Date().toISOString(),
+    );
+  });
 }
 
 export function setWatermark(isoTimestamp: string): void {
-  getDb().prepare('UPDATE scraper_config SET last_watermark_at = ?, updated_at = ? WHERE id = 1').run(
-    isoTimestamp,
-    new Date().toISOString(),
-  );
+  runNonCatalogWrite(() => {
+    getDb().prepare('UPDATE scraper_config SET last_watermark_at = ?, updated_at = ? WHERE id = 1').run(
+      isoTimestamp,
+      new Date().toISOString(),
+    );
+  });
 }
 
 export function createSyncRun(triggerType: RunTrigger, mode: RunMode, dryRun = false): SyncRunRecord {
@@ -1167,10 +1264,12 @@ export function createSyncRun(triggerType: RunTrigger, mode: RunMode, dryRun = f
   const isLegacyDry = mode === 'dry_run';
   const storedMode: RunMode = isLegacyDry ? 'incremental' : mode;
   const storedDryRun = dryRun || isLegacyDry ? 1 : 0;
-  const info = getDb().prepare(`
-    INSERT INTO sync_runs (trigger_type, mode, dry_run, status, started_at)
-    VALUES (?, ?, ?, 'running', ?)
-  `).run(triggerType, storedMode, storedDryRun, startedAt);
+  const info = runNonCatalogWrite(() =>
+    getDb().prepare(`
+      INSERT INTO sync_runs (trigger_type, mode, dry_run, status, started_at)
+      VALUES (?, ?, ?, 'running', ?)
+    `).run(triggerType, storedMode, storedDryRun, startedAt),
+  );
 
   return getSyncRunById(Number(info.lastInsertRowid))!;
 }
@@ -1205,36 +1304,38 @@ export function updateSyncRun(
       ? (patch.summary ? JSON.stringify(patch.summary) : null)
       : (existing.summary ? JSON.stringify(existing.summary) : null);
 
-  getDb().prepare(`
-    UPDATE sync_runs SET
-      status = ?,
-      finished_at = ?,
-      pages_crawled = ?,
-      new_found = ?,
-      downloaded_count = ?,
-      skipped_count = ?,
-      failed_count = ?,
-      bytes_downloaded = ?,
-      rate_limit_hits = ?,
-      avg_delay_ms = ?,
-      error_summary = ?,
-      summary_json = ?
-    WHERE id = ?
-  `).run(
-    patch.status ?? existing.status,
-    patch.finishedAt !== undefined ? patch.finishedAt : existing.finishedAt,
-    patch.pagesCrawled ?? existing.pagesCrawled,
-    patch.newFound ?? existing.newFound,
-    patch.downloadedCount ?? existing.downloadedCount,
-    patch.skippedCount ?? existing.skippedCount,
-    patch.failedCount ?? existing.failedCount,
-    patch.bytesDownloaded ?? existing.bytesDownloaded,
-    patch.rateLimitHits ?? existing.rateLimitHits,
-    patch.avgDelayMs ?? existing.avgDelayMs,
-    patch.errorSummary !== undefined ? patch.errorSummary : existing.errorSummary,
-    nextSummaryJson,
-    id,
-  );
+  runNonCatalogWrite(() => {
+    getDb().prepare(`
+      UPDATE sync_runs SET
+        status = ?,
+        finished_at = ?,
+        pages_crawled = ?,
+        new_found = ?,
+        downloaded_count = ?,
+        skipped_count = ?,
+        failed_count = ?,
+        bytes_downloaded = ?,
+        rate_limit_hits = ?,
+        avg_delay_ms = ?,
+        error_summary = ?,
+        summary_json = ?
+      WHERE id = ?
+    `).run(
+      patch.status ?? existing.status,
+      patch.finishedAt !== undefined ? patch.finishedAt : existing.finishedAt,
+      patch.pagesCrawled ?? existing.pagesCrawled,
+      patch.newFound ?? existing.newFound,
+      patch.downloadedCount ?? existing.downloadedCount,
+      patch.skippedCount ?? existing.skippedCount,
+      patch.failedCount ?? existing.failedCount,
+      patch.bytesDownloaded ?? existing.bytesDownloaded,
+      patch.rateLimitHits ?? existing.rateLimitHits,
+      patch.avgDelayMs ?? existing.avgDelayMs,
+      patch.errorSummary !== undefined ? patch.errorSummary : existing.errorSummary,
+      nextSummaryJson,
+      id,
+    );
+  });
 
   return getSyncRunById(id);
 }
@@ -1276,13 +1377,67 @@ function mapRunRow(row: Record<string, unknown>): SyncRunRecord {
   };
 }
 
-function parseJsonStringArray(raw: unknown): string[] {
+const EMPTY_STRING_ARRAY: readonly string[] = Object.freeze([]);
+const parsedJsonArrayCache = new Map<string, readonly string[]>();
+const parsedFacetArrayCache = new Map<string, readonly string[]>();
+
+function parseJsonStringArrayFast(raw: unknown): readonly string[] {
+  if (typeof raw !== 'string') return EMPTY_STRING_ARRAY;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '[]') return EMPTY_STRING_ARRAY;
+  const cached = parsedJsonArrayCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  let out: string[] = [];
   try {
-    const parsed = JSON.parse(String(raw || '[]'));
-    return Array.isArray(parsed) ? parsed.map(String).filter(Boolean) : [];
+    const parsed = JSON.parse(trimmed);
+    if (Array.isArray(parsed)) {
+      for (let i = 0; i < parsed.length; i += 1) {
+        const s = String(parsed[i]);
+        if (s) out.push(s);
+      }
+    }
   } catch {
-    return [];
+    out = [];
   }
+  const result = out.length === 0 ? EMPTY_STRING_ARRAY : out;
+  if (parsedJsonArrayCache.size >= 4096) {
+    parsedJsonArrayCache.clear();
+  }
+  parsedJsonArrayCache.set(trimmed, result);
+  return result;
+}
+
+function parseUniqueTrimmedJsonArrayFast(raw: unknown): readonly string[] {
+  if (typeof raw !== 'string') return EMPTY_STRING_ARRAY;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === '[]') return EMPTY_STRING_ARRAY;
+  const cached = parsedFacetArrayCache.get(trimmed);
+  if (cached !== undefined) return cached;
+  const parsed = parseJsonStringArrayFast(trimmed);
+  let out: string[] = [];
+  if (parsed.length === 1) {
+    const item = parsed[0].trim();
+    if (item) out = [item];
+  } else if (parsed.length > 1) {
+    const seen = new Set<string>();
+    for (let i = 0; i < parsed.length; i += 1) {
+      const item = parsed[i].trim();
+      if (!item || seen.has(item)) continue;
+      seen.add(item);
+      out.push(item);
+    }
+  }
+  const result = out.length === 0 ? EMPTY_STRING_ARRAY : out;
+  if (parsedFacetArrayCache.size >= 4096) {
+    parsedFacetArrayCache.clear();
+  }
+  parsedFacetArrayCache.set(trimmed, result);
+  return result;
+}
+
+function parseJsonStringArray(raw: unknown): string[] {
+  const fast = parseJsonStringArrayFast(raw);
+  return fast.length === 0 ? [] : [...fast];
 }
 
 function mapFileRow(row: Record<string, unknown>): ReleaseFileRecord {
@@ -3595,6 +3750,7 @@ let releaseRuleIndexCacheDb: Database.Database | null = null;
 export function invalidateReleaseFileRolesCache(): void {
   releaseRuleIndexCache = null;
   releaseRuleIndexCacheDb = null;
+  invalidateCatalogReadCaches();
 }
 
 function parseDownloadHints(
@@ -3722,10 +3878,12 @@ function computeReleaseRuleData(
  * policy — including `status = 'downloaded'` releases that still have unmirrored policy-eligible
  * sibling files in `downloadHints` (or zero recorded child files).
  */
+const UNFILTERED_COMPILED_RELEASE_TYPES: CompiledAllowedReleaseTypes = compileAllowedReleaseTypes([]);
+
 function evaluateReleaseRuleMirrorCoverage(
   status: string,
   ruleData: CachedReleaseRuleData | undefined,
-  allowedTypes: readonly string[],
+  allowedTypes: readonly string[] | CompiledAllowedReleaseTypes,
 ): {
   fullyMirrored: boolean;
   unmirroredEstimatedBytes: number;
@@ -3742,19 +3900,24 @@ function evaluateReleaseRuleMirrorCoverage(
     return { fullyMirrored: false, unmirroredEstimatedBytes: 0 };
   }
 
-  const hasTypeFilter = allowedTypes.length > 0;
-  const mutableAllowedTypes = [...allowedTypes];
+  const compiledAllowed = Array.isArray(allowedTypes)
+    ? allowedTypes.length === 0
+      ? UNFILTERED_COMPILED_RELEASE_TYPES
+      : compileAllowedReleaseTypes(allowedTypes)
+    : (allowedTypes as CompiledAllowedReleaseTypes);
+  const hasTypeFilter = !compiledAllowed.isUnfiltered;
   const baseMetaTags = ruleData?.baseMetaTags || [];
   const systemName = ruleData?.systemName || '';
   const hints = ruleData?.hints || [];
 
-  const mirroredDownloadKeys = new Set<string>();
+  const mirroredDownloadKeys = hints.length > 0 ? new Set<string>() : null;
   let mirroredEligibleCount = 0;
   let hasUnmirrored = false;
   let unmirroredBytes = 0;
 
-  for (const file of files) {
-    if (file.isMirrored) {
+  for (let i = 0; i < files.length; i += 1) {
+    const file = files[i];
+    if (file.isMirrored && mirroredDownloadKeys) {
       if (file.filenameKey) mirroredDownloadKeys.add(file.filenameKey);
       if (file.basenameKey) mirroredDownloadKeys.add(file.basenameKey);
     }
@@ -3762,7 +3925,7 @@ function evaluateReleaseRuleMirrorCoverage(
     let isEligible = true;
     if (hasTypeFilter) {
       const fileTypeKeys = classifyFileRoleToTypeKeys(file.role, baseMetaTags, systemName);
-      isEligible = evaluateReleaseTypeMatch(fileTypeKeys, mutableAllowedTypes).allowed;
+      isEligible = isAnyTypeKeyAllowedCompiled(fileTypeKeys, compiledAllowed);
     }
 
     if (!isEligible) {
@@ -3778,20 +3941,23 @@ function evaluateReleaseRuleMirrorCoverage(
   }
 
   let eligibleHintsCount = 0;
-  for (const hint of hints) {
-    if (!hint.filenameKey) continue;
+  if (hints.length > 0 && mirroredDownloadKeys) {
+    for (let i = 0; i < hints.length; i += 1) {
+      const hint = hints[i];
+      if (!hint.filenameKey) continue;
 
-    if (hasTypeFilter) {
-      const hintTypeKeys = classifyFileRoleToTypeKeys(hint.role, baseMetaTags, systemName);
-      if (!evaluateReleaseTypeMatch(hintTypeKeys, mutableAllowedTypes).allowed) {
-        continue;
+      if (hasTypeFilter) {
+        const hintTypeKeys = classifyFileRoleToTypeKeys(hint.role, baseMetaTags, systemName);
+        if (!isAnyTypeKeyAllowedCompiled(hintTypeKeys, compiledAllowed)) {
+          continue;
+        }
       }
-    }
 
-    eligibleHintsCount += 1;
-    if (!mirroredDownloadKeys.has(hint.filenameKey)) {
-      hasUnmirrored = true;
-      unmirroredBytes += hint.estimatedBytes;
+      eligibleHintsCount += 1;
+      if (!mirroredDownloadKeys.has(hint.filenameKey)) {
+        hasUnmirrored = true;
+        unmirroredBytes += hint.estimatedBytes;
+      }
     }
   }
 
@@ -4222,18 +4388,20 @@ function filterCandidateRowsBySyncRules<T extends RuleFilterRow>(
   cfg: ScraperConfigPublic,
   ruleIndexMap?: Map<number, CachedReleaseRuleData>,
 ): T[] {
-  const allowedTypes = normalizeAllowedReleaseTypes(cfg.allowedReleaseTypes);
-  const indexLookup = allowedTypes.length > 0 ? (ruleIndexMap ?? loadAllReleaseRuleIndexMap()) : null;
+  const compiled = compileSyncRuleConfig(cfg);
+  const indexLookup = !compiled.compiledTypes.isUnfiltered
+    ? (ruleIndexMap ?? loadAllReleaseRuleIndexMap())
+    : null;
   return rows.filter((row) =>
-    doesCatalogReleaseMatchSyncRules(
+    doesCatalogReleaseMatchCompiledSyncRules(
       {
         systemName: String(row.system_name || ''),
         releaseType: row.release_type ? String(row.release_type) : null,
-        releaseTags: parseJsonStringArray(row.release_tags_json),
+        releaseTags: parseJsonStringArrayFast(row.release_tags_json),
         fileRoles: indexLookup?.get(Number(row.id))?.fileRoles,
         syncOverride: row.sync_override,
       },
-      cfg,
+      compiled,
     ),
   );
 }
@@ -4241,14 +4409,20 @@ function filterCandidateRowsBySyncRules<T extends RuleFilterRow>(
 function filterRuleMatchedRowsByDownloadedState<T extends RuleFilterRow>(
   rows: T[],
   downloadedFilter: string | undefined,
-  allowedTypes: readonly string[],
+  allowedTypes: readonly string[] | CompiledAllowedReleaseTypes,
   ruleIndexMap: Map<number, CachedReleaseRuleData>,
 ): T[] {
   if (downloadedFilter !== 'only' && downloadedFilter !== 'exclude') {
     return rows;
   }
+  const compiledAllowed = Array.isArray(allowedTypes)
+    ? compileAllowedReleaseTypes(allowedTypes)
+    : (allowedTypes as CompiledAllowedReleaseTypes);
   return rows.filter((row) => {
-    const effectiveTypes = normalizeSyncOverride(row.sync_override) === 'pin' ? [] : allowedTypes;
+    const effectiveTypes =
+      normalizeSyncOverride(row.sync_override) === 'pin'
+        ? UNFILTERED_COMPILED_RELEASE_TYPES
+        : compiledAllowed;
     const coverage = evaluateReleaseRuleMirrorCoverage(
       String(row.status || 'available'),
       ruleIndexMap.get(Number(row.id)),
@@ -5168,6 +5342,124 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
   };
 }
 
+interface SinglePassCatalogRow {
+  id: number;
+  system_name: string;
+  release_type: string | null;
+  release_tags_json: string | null;
+  genres_json: string | null;
+  regions_json: string | null;
+  languages_json: string | null;
+  sources_json: string | null;
+  status: string;
+  file_size_bytes: number;
+  sync_override: string | null;
+  is_favorite: number;
+  installed_at: string | null;
+  user_rating: number | null;
+}
+
+const BIT_SYSTEM = 1 << 0;
+const BIT_TAG = 1 << 1;
+const BIT_GENRE = 1 << 2;
+const BIT_REGION = 1 << 3;
+const BIT_LANGUAGE = 1 << 4;
+const BIT_SOURCE = 1 << 5;
+const BIT_STATUS = 1 << 6;
+const BIT_COLLECTION = 1 << 7;
+const BIT_DOWNLOADED = 1 << 8;
+const BIT_INSTALLED = 1 << 9;
+const BIT_FAVORITE = 1 << 10;
+const BIT_SYNC_OVERRIDE = 1 << 11;
+const BIT_RATING = 1 << 12;
+const BIT_SYNC_RULES = 1 << 13;
+
+function matchesFacetValues(
+  values: readonly string[],
+  filterSet: ReadonlySet<string>,
+  isAllMode: boolean,
+): boolean {
+  if (filterSet.size === 0) return true;
+  if (values.length === 0) return false;
+  if (!isAllMode || filterSet.size === 1) {
+    for (let i = 0; i < values.length; i += 1) {
+      if (filterSet.has(values[i])) return true;
+    }
+    return false;
+  }
+  let matched = 0;
+  for (let i = 0; i < values.length; i += 1) {
+    if (filterSet.has(values[i])) {
+      matched += 1;
+      if (matched === filterSet.size) return true;
+    }
+  }
+  return false;
+}
+
+function extractReleaseTagValuesFast(row: {
+  release_tags_json: string | null;
+  release_type: string | null;
+}): readonly string[] {
+  const parsed = parseUniqueTrimmedJsonArrayFast(row.release_tags_json);
+  if (parsed.length > 0) return parsed;
+  const fallback = String(row.release_type || '').trim() || 'Retail ROM';
+  return [fallback];
+}
+
+function tallyValuesIntoCounts(values: readonly string[], counts: Record<string, number>): void {
+  for (let i = 0; i < values.length; i += 1) {
+    const val = values[i];
+    counts[val] = (counts[val] || 0) + 1;
+  }
+}
+
+function sortFacetValuesCaseInsensitive(counts: Record<string, number>): string[] {
+  return Object.keys(counts).sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base' }),
+  );
+}
+
+function buildCatalogQueryCacheKey(
+  token: string,
+  ruleCacheKey: string,
+  params: CatalogQueryFilterParams & { limit?: number; offset?: number },
+  limit: number,
+  offset: number,
+): string {
+  const normList = (raw: string | string[] | undefined) => normalizeFilterList(raw).join('\x1f');
+  return JSON.stringify([
+    token,
+    ruleCacheKey,
+    (params.search || '').trim(),
+    normList(params.system),
+    normList(params.status),
+    params.downloaded || '',
+    params.installed || '',
+    sanitizeDeviceProfileId(params.deviceId) || '',
+    Boolean(params.syncRules),
+    Boolean(params.favoriteOnly),
+    params.collectionId ?? 0,
+    params.syncOverride || '',
+    normalizeMinRatingFilter(params.minRating) ?? '',
+    normalizeCatalogRatingMode(params.ratingMode),
+    normList(params.tag),
+    normalizeMatchMode(params.tagMode),
+    normList(params.genre),
+    normalizeMatchMode(params.genreMode),
+    normList(params.region),
+    normalizeMatchMode(params.regionMode),
+    normList(params.language),
+    normalizeMatchMode(params.languageMode),
+    normList(params.source),
+    normalizeMatchMode(params.sourceMode),
+    normalizeCatalogSort(params.sort),
+    Boolean(params.includePausedQueued),
+    limit,
+    offset,
+  ]);
+}
+
 export function queryRepositoryItems(
   params: CatalogQueryFilterParams & {
     limit?: number;
@@ -5179,57 +5471,514 @@ export function queryRepositoryItems(
   facets: CatalogFacets;
   incompleteRuleCoverageIds?: number[];
 } {
+  const conn = getDb();
   const cfg = getPublicConfig();
-  const allowedTypes = normalizeAllowedReleaseTypes(cfg.allowedReleaseTypes);
-  const hasTypeRules = allowedTypes.length > 0;
-  const needsRuleIndex = Boolean(
-    params.syncRules || hasTypeRules || params.downloaded === 'only' || params.downloaded === 'exclude',
-  );
-  const ruleIndexMap = needsRuleIndex ? loadAllReleaseRuleIndexMap() : undefined;
-
-  const { where, args, orderBy, orderArgs } = buildCatalogWhereAndOrder(params, cfg);
+  const compiledSyncRules = compileSyncRuleConfig(cfg);
+  const compiledAllowedTypes = compiledSyncRules.compiledTypes;
   const limit = Math.min(200, Math.max(1, params.limit ?? 50));
   const offset = Math.max(0, params.offset ?? 0);
 
-  let total = 0;
-  let queueableFiltered = 0;
-  let rows: Record<string, unknown>[] = [];
-  const incompleteRuleCoverageSet = new Set<number>();
+  const dataToken = getCatalogDataToken(conn);
+  const cacheKey = buildCatalogQueryCacheKey(
+    dataToken,
+    compiledSyncRules.cacheKey,
+    params,
+    limit,
+    offset,
+  );
+  const cachedResult = catalogQueryResultCache.get(cacheKey);
+  if (cachedResult) {
+    // Refresh LRU order
+    catalogQueryResultCache.delete(cacheKey);
+    catalogQueryResultCache.set(cacheKey, cachedResult);
+    return cachedResult;
+  }
+
+  const hasTypeRules = !compiledAllowedTypes.isUnfiltered;
+  const needsCoverageCheck = params.downloaded === 'only' || params.downloaded === 'exclude';
+  const needsRuleIndex = Boolean(params.syncRules || hasTypeRules || needsCoverageCheck);
+  const ruleIndexMap = needsRuleIndex ? loadAllReleaseRuleIndexMap() : undefined;
+
+  const searchTerm = params.search && params.search.trim() ? params.search.trim() : '';
+  const hasSearch = searchTerm.length > 0;
+  let searchWhere = '';
+  const searchArgs: unknown[] = [];
+  if (hasSearch) {
+    const q = `%${searchTerm}%`;
+    searchWhere = `WHERE (
+      title LIKE ?
+      OR remote_path LIKE ?
+      OR system_name LIKE ?
+      OR COALESCE(publisher, '') LIKE ?
+      OR COALESCE(developer, '') LIKE ?
+      OR EXISTS (
+        SELECT 1 FROM catalog_release_files f
+        WHERE f.release_id = catalog_releases.id AND (f.filename LIKE ? OR f.display_label LIKE ?)
+      )
+    )`;
+    searchArgs.push(q, q, q, q, q, q, q);
+  }
+
+  const expandedSystems = expandSystemAliases(normalizeFilterList(params.system));
+  const systemFilterSet = new Set<string>(expandedSystems);
+  const hasSystemFilter = systemFilterSet.size > 0;
+
+  const tagFilterSet = new Set<string>(normalizeFilterList(params.tag));
+  const genreFilterSet = new Set<string>(normalizeFilterList(params.genre));
+  const regionFilterSet = new Set<string>(normalizeFilterList(params.region));
+  const languageFilterSet = new Set<string>(normalizeFilterList(params.language));
+  const sourceFilterSet = new Set<string>(normalizeFilterList(params.source));
+
+  const tagIsAllMode = normalizeMatchMode(params.tagMode) === 'all';
+  const genreIsAllMode = normalizeMatchMode(params.genreMode) === 'all';
+  const regionIsAllMode = normalizeMatchMode(params.regionMode) === 'all';
+  const languageIsAllMode = normalizeMatchMode(params.languageMode) === 'all';
+  const sourceIsAllMode = normalizeMatchMode(params.sourceMode) === 'all';
+
+  const rawStatuses = normalizeFilterList(params.status);
+  const statusFilterSet = new Set<string>();
+  for (const st of rawStatuses) {
+    if (st === 'needs_retry') {
+      statusFilterSet.add('failed');
+      statusFilterSet.add('partial');
+    } else if (st === 'downloaded') {
+      statusFilterSet.add('downloaded');
+      statusFilterSet.add('skipped');
+    } else {
+      statusFilterSet.add(st);
+    }
+  }
+  const hasStatusFilter = statusFilterSet.size > 0;
+
+  const hasCollectionFilter =
+    params.collectionId !== undefined && Number.isInteger(params.collectionId) && params.collectionId > 0;
+  const collectionFilterIds = hasCollectionFilter
+    ? new Set<number>(
+        (
+          conn
+            .prepare('SELECT release_id FROM user_collection_items WHERE collection_id = ?')
+            .all(params.collectionId) as { release_id: number }[]
+        ).map((r) => Number(r.release_id)),
+      )
+    : null;
+
+  const allCols = conn.prepare('SELECT id FROM user_collections').all() as { id: number }[];
+  const collectionCounts: Record<string, number> = {};
+  let membershipsByRelease: Map<number, string[]> | null = null;
+  if (allCols.length > 0) {
+    for (const col of allCols) {
+      collectionCounts[String(col.id)] = 0;
+    }
+    const memberships = conn
+      .prepare('SELECT collection_id, release_id FROM user_collection_items')
+      .all() as { collection_id: number; release_id: number }[];
+    if (memberships.length > 0) {
+      membershipsByRelease = new Map<number, string[]>();
+      for (const m of memberships) {
+        const key = String(m.collection_id);
+        if (!(key in collectionCounts)) continue;
+        const rid = Number(m.release_id);
+        let list = membershipsByRelease.get(rid);
+        if (!list) {
+          list = [];
+          membershipsByRelease.set(rid, list);
+        }
+        list.push(key);
+      }
+    }
+  }
+
+  const scopedDeviceId = sanitizeDeviceProfileId(params.deviceId);
+  const deviceInstalledIds = scopedDeviceId
+    ? new Set<number>(
+        (
+          conn
+            .prepare('SELECT release_id FROM catalog_release_device_installs WHERE device_id = ?')
+            .all(scopedDeviceId) as { release_id: number }[]
+        ).map((r) => Number(r.release_id)),
+      )
+    : null;
+  const outdatedPartition = computeInstalledOutdatedPartition(scopedDeviceId);
+
+  const installedFilter = params.installed === 'only' || params.installed === 'exclude' || params.installed === 'outdated'
+    ? params.installed
+    : undefined;
+  const downloadedFilter = params.downloaded === 'only' || params.downloaded === 'exclude'
+    ? params.downloaded
+    : undefined;
+  const favoriteOnly = Boolean(params.favoriteOnly);
+  const syncOverrideFilter =
+    params.syncOverride === 'pin' || params.syncOverride === 'ignore' || params.syncOverride === 'default'
+      ? params.syncOverride
+      : undefined;
+  const syncRulesActive = Boolean(params.syncRules);
+  const normalizedRatingMode = normalizeCatalogRatingMode(params.ratingMode);
+  const normalizedMinRating = normalizeMinRatingFilter(params.minRating);
+  const hasRatingFilter =
+    normalizedRatingMode === 'unrated' ||
+    normalizedMinRating !== null ||
+    normalizedRatingMode === 'rated';
 
   const queueabilityOpts = { includePausedQueued: Boolean(params.includePausedQueued) };
 
-  if (params.syncRules && ruleIndexMap) {
-    const candidates = getDb()
-      .prepare(
-        `SELECT id, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override
-         FROM catalog_releases ${where} ORDER BY ${orderBy}`,
-      )
-      .all(...args, ...orderArgs) as RuleFilterRow[];
-    const matched = filterRuleMatchedRowsByDownloadedState(
-      filterCandidateRowsBySyncRules(candidates, cfg, ruleIndexMap),
-      params.downloaded,
-      allowedTypes,
-      ruleIndexMap,
-    );
-    total = matched.length;
-    queueableFiltered = matched.reduce((acc, r) => {
-      const effectiveTypes = normalizeSyncOverride(r.sync_override) === 'pin' ? [] : allowedTypes;
-      const coverage = evaluateReleaseRuleMirrorCoverage(
-        String(r.status || 'available'),
-        ruleIndexMap.get(Number(r.id)),
-        effectiveTypes,
-      );
-      if (coverage.fullyMirrored) return acc;
-      if (r.status === 'downloaded') {
-        incompleteRuleCoverageSet.add(Number(r.id));
+  // Single narrow sequential scan of catalog_releases (zero SQLite json_each virtual tables, zero full-table sort)
+  const allRows = conn
+    .prepare(
+      `SELECT id, system_name, release_type, release_tags_json, genres_json, regions_json, languages_json, sources_json,
+              status, file_size_bytes, sync_override, is_favorite, installed_at, user_rating
+       FROM catalog_releases ${searchWhere}`,
+    )
+    .all(...searchArgs) as SinglePassCatalogRow[];
+
+  const matchedIds: number[] = [];
+  let queueableFiltered = 0;
+  const incompleteRuleCoverageSet = new Set<number>();
+
+  const systemCounts: Record<string, number> = {};
+  const tagCounts: Record<string, number> = {};
+  const genreCounts: Record<string, number> = {};
+  const regionCounts: Record<string, number> = {};
+  const languageCounts: Record<string, number> = {};
+  const sourceCounts: Record<string, number> = {};
+  const rawStatusCounts: Record<string, number> = {};
+  let downloadedYes = 0;
+  let downloadedNo = 0;
+  let installedYes = 0;
+  let installedNo = 0;
+  let installedOutdated = 0;
+  let syncRulesMatchedCount = 0;
+  let favoritesCount = 0;
+  let pinnedOverrideCount = 0;
+  let ignoredOverrideCount = 0;
+  let ratingsTotal = 0;
+  let ratingsRated = 0;
+  let ratingsUnrated = 0;
+  let ratingsAtLeast48 = 0;
+  let ratingsAtLeast45 = 0;
+  let ratingsAtLeast40 = 0;
+  let ratingsAtLeast35 = 0;
+  let ratingsAtLeast30 = 0;
+
+  for (let i = 0; i < allRows.length; i += 1) {
+    const row = allRows[i];
+    const rid = Number(row.id);
+    const rawSystemName = String(row.system_name || '');
+    const status = String(row.status || 'available');
+    const override = normalizeSyncOverride(row.sync_override);
+    const isRawDownloaded = status === 'downloaded' || status === 'skipped';
+
+    let failMask = 0;
+
+    if (hasSystemFilter && !systemFilterSet.has(rawSystemName)) {
+      failMask |= BIT_SYSTEM;
+    }
+    if (hasStatusFilter && !statusFilterSet.has(status)) {
+      failMask |= BIT_STATUS;
+    }
+    if (collectionFilterIds && !collectionFilterIds.has(rid)) {
+      failMask |= BIT_COLLECTION;
+    }
+    if (favoriteOnly && !row.is_favorite) {
+      failMask |= BIT_FAVORITE;
+    }
+    if (syncOverrideFilter && override !== syncOverrideFilter) {
+      failMask |= BIT_SYNC_OVERRIDE;
+    }
+
+    const isInstalled = deviceInstalledIds ? deviceInstalledIds.has(rid) : Boolean(row.installed_at);
+    if (installedFilter) {
+      if (
+        (installedFilter === 'only' && !isInstalled) ||
+        (installedFilter === 'exclude' && isInstalled) ||
+        (installedFilter === 'outdated' && !outdatedPartition.outdatedIdSet.has(rid))
+      ) {
+        failMask |= BIT_INSTALLED;
       }
-      if (isCatalogStatusQueueable(r.status, queueabilityOpts) || r.status === 'downloaded') return acc + 1;
-      return acc;
-    }, 0);
-    const pageIds = matched.slice(offset, offset + limit).map((r) => Number(r.id));
+    }
+
+    const rawRating =
+      row.user_rating !== null && row.user_rating !== undefined ? Number(row.user_rating) : null;
+    if (hasRatingFilter) {
+      let ratingOk = true;
+      if (normalizedRatingMode === 'unrated') {
+        ratingOk = rawRating === null || rawRating <= 0;
+      } else if (normalizedMinRating !== null) {
+        ratingOk = rawRating !== null && rawRating >= normalizedMinRating;
+      } else if (normalizedRatingMode === 'rated') {
+        ratingOk = rawRating !== null && rawRating > 0;
+      }
+      if (!ratingOk) {
+        failMask |= BIT_RATING;
+      }
+    }
+
+    // Lazily extracted JSON facet arrays
+    let rowTags: readonly string[] | null = null;
+    let rowGenres: readonly string[] | null = null;
+    let rowRegions: readonly string[] | null = null;
+    let rowLanguages: readonly string[] | null = null;
+    let rowSources: readonly string[] | null = null;
+
+    if (tagFilterSet.size > 0) {
+      rowTags = extractReleaseTagValuesFast(row);
+      if (!matchesFacetValues(rowTags, tagFilterSet, tagIsAllMode)) {
+        failMask |= BIT_TAG;
+      }
+    }
+    if (genreFilterSet.size > 0) {
+      rowGenres = parseUniqueTrimmedJsonArrayFast(row.genres_json);
+      if (!matchesFacetValues(rowGenres, genreFilterSet, genreIsAllMode)) {
+        failMask |= BIT_GENRE;
+      }
+    }
+    if (regionFilterSet.size > 0) {
+      rowRegions = parseUniqueTrimmedJsonArrayFast(row.regions_json);
+      if (!matchesFacetValues(rowRegions, regionFilterSet, regionIsAllMode)) {
+        failMask |= BIT_REGION;
+      }
+    }
+    if (languageFilterSet.size > 0) {
+      rowLanguages = parseUniqueTrimmedJsonArrayFast(row.languages_json);
+      if (!matchesFacetValues(rowLanguages, languageFilterSet, languageIsAllMode)) {
+        failMask |= BIT_LANGUAGE;
+      }
+    }
+    if (sourceFilterSet.size > 0) {
+      rowSources = parseUniqueTrimmedJsonArrayFast(row.sources_json);
+      if (!matchesFacetValues(rowSources, sourceFilterSet, sourceIsAllMode)) {
+        failMask |= BIT_SOURCE;
+      }
+    }
+
+    // Early reject if the row already failed 2+ dimensions that can never be simultaneously omitted
+    // by any facet (the only multi-bit omissions are {DOWNLOADED, STATUS} and {SYNC_OVERRIDE, SYNC_RULES, DOWNLOADED}).
+    const nonOmittedMask = failMask & ~(BIT_STATUS | BIT_SYNC_OVERRIDE);
+    if (nonOmittedMask !== 0 && (nonOmittedMask & (nonOmittedMask - 1)) !== 0) {
+      continue;
+    }
+
+    // Evaluate sync rules and rule mirror coverage lazily (at most once per row)
+    let matchesSyncRulesVal: boolean | undefined;
+    const getMatchesSyncRules = (): boolean => {
+      if (matchesSyncRulesVal === undefined) {
+        const parsedTags = parseJsonStringArrayFast(row.release_tags_json);
+        matchesSyncRulesVal = doesCatalogReleaseMatchCompiledSyncRules(
+          {
+            systemName: rawSystemName,
+            releaseType: row.release_type ? String(row.release_type) : null,
+            releaseTags: parsedTags,
+            fileRoles: ruleIndexMap?.get(rid)?.fileRoles,
+            syncOverride: override,
+          },
+          compiledSyncRules,
+        );
+      }
+      return matchesSyncRulesVal;
+    };
+
+    let coverageVal: { fullyMirrored: boolean; unmirroredEstimatedBytes: number } | undefined;
+    const getCoverage = () => {
+      if (coverageVal === undefined) {
+        const effectiveTypes =
+          override === 'pin' ? UNFILTERED_COMPILED_RELEASE_TYPES : compiledAllowedTypes;
+        coverageVal = evaluateReleaseRuleMirrorCoverage(
+          status,
+          ruleIndexMap?.get(rid),
+          effectiveTypes,
+        );
+      }
+      return coverageVal;
+    };
+
+    if (syncRulesActive) {
+      if (!getMatchesSyncRules()) {
+        failMask |= BIT_SYNC_RULES;
+      }
+      if (downloadedFilter) {
+        const cov = getCoverage();
+        if (
+          (downloadedFilter === 'only' && !cov.fullyMirrored) ||
+          (downloadedFilter === 'exclude' && cov.fullyMirrored)
+        ) {
+          failMask |= BIT_DOWNLOADED;
+        }
+      }
+    } else if (downloadedFilter) {
+      if (
+        (downloadedFilter === 'only' && !isRawDownloaded) ||
+        (downloadedFilter === 'exclude' && isRawDownloaded)
+      ) {
+        failMask |= BIT_DOWNLOADED;
+      }
+    }
+
+    // 1. Primary match (failMask === 0)
+    if (failMask === 0) {
+      matchedIds.push(rid);
+      if (syncRulesActive) {
+        const cov = getCoverage();
+        if (!cov.fullyMirrored) {
+          if (status === 'downloaded') {
+            incompleteRuleCoverageSet.add(rid);
+          }
+          if (isCatalogStatusQueueable(status, queueabilityOpts) || status === 'downloaded') {
+            queueableFiltered += 1;
+          }
+        }
+      } else if (isCatalogStatusQueueable(status, queueabilityOpts)) {
+        queueableFiltered += 1;
+      }
+    }
+
+    // 2. Disjunctive facets (bitmask checks)
+    if ((failMask & ~BIT_SYSTEM) === 0) {
+      const trimmedSys = rawSystemName.trim();
+      if (trimmedSys) {
+        const canonical = canonicalizeSystemSlugFast(trimmedSys);
+        systemCounts[canonical] = (systemCounts[canonical] || 0) + 1;
+      }
+    }
+
+    if (tagIsAllMode ? failMask === 0 : (failMask & ~BIT_TAG) === 0) {
+      if (rowTags === null) rowTags = extractReleaseTagValuesFast(row);
+      tallyValuesIntoCounts(rowTags, tagCounts);
+    }
+
+    if (genreIsAllMode ? failMask === 0 : (failMask & ~BIT_GENRE) === 0) {
+      if (rowGenres === null) rowGenres = parseUniqueTrimmedJsonArrayFast(row.genres_json);
+      tallyValuesIntoCounts(rowGenres, genreCounts);
+    }
+
+    if (regionIsAllMode ? failMask === 0 : (failMask & ~BIT_REGION) === 0) {
+      if (rowRegions === null) rowRegions = parseUniqueTrimmedJsonArrayFast(row.regions_json);
+      tallyValuesIntoCounts(rowRegions, regionCounts);
+    }
+
+    if (languageIsAllMode ? failMask === 0 : (failMask & ~BIT_LANGUAGE) === 0) {
+      if (rowLanguages === null) rowLanguages = parseUniqueTrimmedJsonArrayFast(row.languages_json);
+      tallyValuesIntoCounts(rowLanguages, languageCounts);
+    }
+
+    if (sourceIsAllMode ? failMask === 0 : (failMask & ~BIT_SOURCE) === 0) {
+      if (rowSources === null) rowSources = parseUniqueTrimmedJsonArrayFast(row.sources_json);
+      tallyValuesIntoCounts(rowSources, sourceCounts);
+    }
+
+    if ((failMask & ~BIT_STATUS) === 0 && status) {
+      rawStatusCounts[status] = (rawStatusCounts[status] || 0) + 1;
+    }
+
+    if (membershipsByRelease && (failMask & ~BIT_COLLECTION) === 0) {
+      const cols = membershipsByRelease.get(rid);
+      if (cols) {
+        for (let c = 0; c < cols.length; c += 1) {
+          collectionCounts[cols[c]] += 1;
+        }
+      }
+    }
+
+    if ((failMask & ~(BIT_DOWNLOADED | BIT_STATUS)) === 0) {
+      const isDl = syncRulesActive ? getCoverage().fullyMirrored : isRawDownloaded;
+      if (isDl) downloadedYes += 1;
+      else downloadedNo += 1;
+    }
+
+    if ((failMask & ~BIT_INSTALLED) === 0) {
+      if (isInstalled) {
+        installedYes += 1;
+        if (outdatedPartition.outdatedIdSet.has(rid)) {
+          installedOutdated += 1;
+        }
+      } else {
+        installedNo += 1;
+      }
+    }
+
+    if (!syncRulesActive && (failMask & ~BIT_DOWNLOADED) === 0) {
+      if (getMatchesSyncRules()) {
+        if (!downloadedFilter) {
+          syncRulesMatchedCount += 1;
+        } else {
+          const cov = getCoverage();
+          if (
+            (downloadedFilter === 'only' && cov.fullyMirrored) ||
+            (downloadedFilter === 'exclude' && !cov.fullyMirrored)
+          ) {
+            syncRulesMatchedCount += 1;
+          }
+        }
+      }
+    }
+
+    if ((failMask & ~BIT_FAVORITE) === 0 && row.is_favorite) {
+      favoritesCount += 1;
+    }
+
+    if (override === 'pin' || override === 'ignore') {
+      let overrideEligible = false;
+      if (!syncRulesActive) {
+        overrideEligible = (failMask & ~BIT_SYNC_OVERRIDE) === 0;
+      } else if ((failMask & ~(BIT_SYNC_OVERRIDE | BIT_SYNC_RULES | BIT_DOWNLOADED)) === 0) {
+        overrideEligible =
+          !downloadedFilter ||
+          (downloadedFilter === 'only' ? isRawDownloaded : !isRawDownloaded);
+      }
+      if (overrideEligible) {
+        if (override === 'pin') pinnedOverrideCount += 1;
+        else ignoredOverrideCount += 1;
+      }
+    }
+
+    if ((failMask & ~BIT_RATING) === 0) {
+      ratingsTotal += 1;
+      const score = normalizeUserRating(rawRating);
+      if (score !== null && score > 0) {
+        ratingsRated += 1;
+        if (score >= 4.8) ratingsAtLeast48 += 1;
+        if (score >= 4.5) ratingsAtLeast45 += 1;
+        if (score >= 4.0) ratingsAtLeast40 += 1;
+        if (score >= 3.5) ratingsAtLeast35 += 1;
+        if (score >= 3.0) ratingsAtLeast30 += 1;
+      } else {
+        ratingsUnrated += 1;
+      }
+    }
+  }
+
+  const total = matchedIds.length;
+  if (syncRulesActive) {
+    syncRulesMatchedCount = total;
+  }
+
+  const sortKey = normalizeCatalogSort(params.sort);
+  const orderArgs: unknown[] = [];
+  let orderBy = CATALOG_SORT_ORDER_BY[sortKey];
+  if (sortKey === 'installed_desc' && scopedDeviceId) {
+    orderBy =
+      'CASE WHEN (SELECT di.installed_at FROM catalog_release_device_installs di WHERE di.release_id = catalog_releases.id AND di.device_id = ?) IS NOT NULL THEN 0 ELSE 1 END ASC, (SELECT di.installed_at FROM catalog_release_device_installs di WHERE di.release_id = catalog_releases.id AND di.device_id = ?) DESC, COALESCE(downloaded_at, discovered_at) DESC, id DESC';
+    orderArgs.push(scopedDeviceId, scopedDeviceId);
+  }
+
+  let rows: Record<string, unknown>[] = [];
+  if (matchedIds.length > 0) {
+    let pageIds: number[];
+    if (matchedIds.length === allRows.length && !hasSearch) {
+      const idRows = conn
+        .prepare(`SELECT id FROM catalog_releases ORDER BY ${orderBy} LIMIT ? OFFSET ?`)
+        .all(...orderArgs, limit, offset) as { id: number }[];
+      pageIds = idRows.map((r) => Number(r.id));
+    } else {
+      const idRows = conn
+        .prepare(
+          `SELECT id FROM catalog_releases WHERE id IN (SELECT value FROM json_each(?)) ORDER BY ${orderBy} LIMIT ? OFFSET ?`,
+        )
+        .all(JSON.stringify(matchedIds), ...orderArgs, limit, offset) as { id: number }[];
+      pageIds = idRows.map((r) => Number(r.id));
+    }
+
     if (pageIds.length > 0) {
       const placeholders = pageIds.map(() => '?').join(', ');
-      const fetched = getDb()
+      const fetched = conn
         .prepare(`SELECT * FROM catalog_releases WHERE id IN (${placeholders})`)
         .all(...pageIds) as Record<string, unknown>[];
       const byId = new Map<number, Record<string, unknown>>();
@@ -5240,24 +5989,6 @@ export function queryRepositoryItems(
         .map((id) => byId.get(id))
         .filter((r): r is Record<string, unknown> => Boolean(r));
     }
-  } else {
-    const countRow = getDb().prepare(`SELECT COUNT(*) as count FROM catalog_releases ${where}`).get(...args) as {
-      count: number;
-    };
-    total = Number(countRow.count);
-    const queueableStatusSql = params.includePausedQueued
-      ? "status IN ('available', 'failed', 'partial', 'queued')"
-      : "status IN ('available', 'failed', 'partial')";
-    const queueableWhere = where
-      ? `${where} AND ${queueableStatusSql}`
-      : `WHERE ${queueableStatusSql}`;
-    const queueableRow = getDb()
-      .prepare(`SELECT COUNT(*) as count FROM catalog_releases ${queueableWhere}`)
-      .get(...args) as { count: number };
-    queueableFiltered = Number(queueableRow.count);
-    rows = getDb()
-      .prepare(`SELECT * FROM catalog_releases ${where} ORDER BY ${orderBy} LIMIT ? OFFSET ?`)
-      .all(...args, ...orderArgs, limit, offset) as Record<string, unknown>[];
   }
 
   const releaseIds = rows.map((r) => Number(r.id));
@@ -5265,102 +5996,57 @@ export function queryRepositoryItems(
   const collectionsMap = loadCollectionIdsByReleaseIds(releaseIds);
   const deviceInstallsMap = loadDeviceInstallsByReleaseIds(releaseIds);
 
-  const facetRowCache = new Map<string, FacetCandidateRow[]>();
-  const getFacetRows = (
-    cacheKey: string,
-    buildParams: () => CatalogQueryFilterParams,
-  ): FacetCandidateRow[] => {
-    const cached = facetRowCache.get(cacheKey);
-    if (cached) return cached;
-    const loaded = loadScopedFacetRows(buildParams(), cfg, ruleIndexMap);
-    facetRowCache.set(cacheKey, loaded);
-    return loaded;
+  const statusCounts: Record<string, number> = {
+    ...rawStatusCounts,
+    available: rawStatusCounts.available || 0,
+    downloaded: (rawStatusCounts.downloaded || 0) + (rawStatusCounts.skipped || 0),
+    needs_retry: (rawStatusCounts.failed || 0) + (rawStatusCounts.partial || 0),
+    partial: rawStatusCounts.partial || 0,
+    failed: rawStatusCounts.failed || 0,
+    queued: rawStatusCounts.queued || 0,
+    downloading: rawStatusCounts.downloading || 0,
   };
-
-  const hasSystemFilter = normalizeFilterList(params.system).length > 0;
-  const hasTagFilter = normalizeFilterList(params.tag).length > 0;
-  const hasGenreFilter = normalizeFilterList(params.genre).length > 0;
-  const hasRegionFilter = normalizeFilterList(params.region).length > 0;
-  const hasLanguageFilter = normalizeFilterList(params.language).length > 0;
-  const hasSourceFilter = normalizeFilterList(params.source).length > 0;
-  const hasStatusFilter = normalizeFilterList(params.status).length > 0;
-  const hasCollectionFilter =
-    params.collectionId !== undefined && Number.isInteger(params.collectionId) && params.collectionId > 0;
-
-  const tagIsAllMode = normalizeMatchMode(params.tagMode) === 'all';
-  const genreIsAllMode = normalizeMatchMode(params.genreMode) === 'all';
-  const regionIsAllMode = normalizeMatchMode(params.regionMode) === 'all';
-  const languageIsAllMode = normalizeMatchMode(params.languageMode) === 'all';
-  const sourceIsAllMode = normalizeMatchMode(params.sourceMode) === 'all';
-
-  const systemRows = hasSystemFilter
-    ? getFacetRows('omit:system', () => ({ ...params, system: undefined }))
-    : getFacetRows('base', () => params);
-  const tagRows =
-    hasTagFilter && !tagIsAllMode
-      ? getFacetRows('omit:tag', () => ({ ...params, tag: undefined }))
-      : getFacetRows('base', () => params);
-  const genreRows =
-    hasGenreFilter && !genreIsAllMode
-      ? getFacetRows('omit:genre', () => ({ ...params, genre: undefined }))
-      : getFacetRows('base', () => params);
-  const regionRows =
-    hasRegionFilter && !regionIsAllMode
-      ? getFacetRows('omit:region', () => ({ ...params, region: undefined }))
-      : getFacetRows('base', () => params);
-  const languageRows =
-    hasLanguageFilter && !languageIsAllMode
-      ? getFacetRows('omit:language', () => ({ ...params, language: undefined }))
-      : getFacetRows('base', () => params);
-  const sourceRows =
-    hasSourceFilter && !sourceIsAllMode
-      ? getFacetRows('omit:source', () => ({ ...params, source: undefined }))
-      : getFacetRows('base', () => params);
-  const statusRows = hasStatusFilter
-    ? getFacetRows('omit:status', () => ({ ...params, status: undefined }))
-    : getFacetRows('base', () => params);
-  const collectionRows = hasCollectionFilter
-    ? getFacetRows('omit:collection', () => ({ ...params, collectionId: undefined }))
-    : getFacetRows('base', () => params);
-
-  const systemCounts = tallySystemFacetCountsFromRows(systemRows);
-  const tagsFacet = tallyJsonFacetFromRows(tagRows, 'release_tags_json');
-  const genresFacet = tallyJsonFacetFromRows(genreRows, 'genres_json');
-  const regionsFacet = tallyJsonFacetFromRows(regionRows, 'regions_json');
-  const languagesFacet = tallyJsonFacetFromRows(languageRows, 'languages_json');
-  const sourcesFacet = tallyJsonFacetFromRows(sourceRows, 'sources_json');
-  const statusCounts = tallyStatusFacetCountsFromRows(statusRows);
-  const collectionCounts = tallyCollectionFacetCountsFromRows(collectionRows);
-  const downloadedCounts = listDownloadedFacetCounts(params, cfg, ruleIndexMap);
-  const installedCounts = listInstalledFacetCounts(params, cfg, ruleIndexMap);
-  const syncRulesMatched = listSyncRulesMatchedFacetCount(params, cfg, ruleIndexMap);
-  const curationCounts = listCurationFacetCounts(params, cfg, ruleIndexMap);
-  const ratingsCounts = listRatingsFacetCounts(params, cfg, ruleIndexMap);
 
   const counts: CatalogFacetCounts = {
     systems: systemCounts,
-    tags: tagsFacet.counts,
-    genres: genresFacet.counts,
-    regions: regionsFacet.counts,
-    languages: languagesFacet.counts,
-    sources: sourcesFacet.counts,
+    tags: tagCounts,
+    genres: genreCounts,
+    regions: regionCounts,
+    languages: languageCounts,
+    sources: sourceCounts,
     statuses: statusCounts,
     collections: collectionCounts,
-    downloaded: downloadedCounts,
-    installed: installedCounts,
-    syncRulesMatched,
+    downloaded: { downloaded: downloadedYes, notDownloaded: downloadedNo },
+    installed: {
+      installed: installedYes,
+      notInstalled: installedNo,
+      outdated: installedOutdated,
+    },
+    syncRulesMatched: syncRulesMatchedCount,
     queueableFiltered,
-    favorites: curationCounts.favorites,
-    syncOverrides: curationCounts.syncOverrides,
-    ratings: ratingsCounts,
+    favorites: favoritesCount,
+    syncOverrides: {
+      pinned: pinnedOverrideCount,
+      ignored: ignoredOverrideCount,
+    },
+    ratings: {
+      rated: ratingsRated,
+      unrated: ratingsUnrated,
+      total: ratingsTotal,
+      atLeast48: ratingsAtLeast48,
+      atLeast45: ratingsAtLeast45,
+      atLeast40: ratingsAtLeast40,
+      atLeast35: ratingsAtLeast35,
+      atLeast30: ratingsAtLeast30,
+    },
   };
 
   const facets: CatalogFacets = {
-    tags: tagsFacet.values,
-    genres: genresFacet.values,
-    regions: regionsFacet.values,
-    languages: languagesFacet.values,
-    sources: sourcesFacet.values,
+    tags: sortFacetValuesCaseInsensitive(tagCounts),
+    genres: sortFacetValuesCaseInsensitive(genreCounts),
+    regions: sortFacetValuesCaseInsensitive(regionCounts),
+    languages: sortFacetValuesCaseInsensitive(languageCounts),
+    sources: sortFacetValuesCaseInsensitive(sourceCounts),
     counts,
   };
 
@@ -5369,7 +6055,7 @@ export function queryRepositoryItems(
       ? releaseIds.filter((id) => incompleteRuleCoverageSet.has(id))
       : undefined;
 
-  return {
+  const result = {
     items: rows.map((r) =>
       mapReleaseRow(
         r,
@@ -5384,6 +6070,15 @@ export function queryRepositoryItems(
       ? { incompleteRuleCoverageIds: pageIncompleteRuleCoverageIds }
       : {}),
   };
+
+  if (catalogQueryResultCache.size >= CATALOG_QUERY_CACHE_MAX_ENTRIES) {
+    const oldestKey = catalogQueryResultCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      catalogQueryResultCache.delete(oldestKey);
+    }
+  }
+  catalogQueryResultCache.set(cacheKey, result);
+  return result;
 }
 
 export function listCatalogReleasesForRuleSync(
@@ -5394,6 +6089,7 @@ export function listCatalogReleasesForRuleSync(
   totalCataloged: number;
 } {
   const cfg = cfgOverride ?? getPublicConfig();
+  const compiled = compileSyncRuleConfig(cfg);
   const allRows = getDb()
     .prepare('SELECT * FROM catalog_releases ORDER BY system_name COLLATE NOCASE ASC, title COLLATE NOCASE ASC, id ASC')
     .all() as Record<string, unknown>[];
@@ -5403,15 +6099,15 @@ export function listCatalogReleasesForRuleSync(
 
   for (const row of allRows) {
     const rid = Number(row.id);
-    const matches = doesCatalogReleaseMatchSyncRules(
+    const matches = doesCatalogReleaseMatchCompiledSyncRules(
       {
         systemName: String(row.system_name || ''),
         releaseType: row.release_type ? String(row.release_type) : null,
-        releaseTags: parseJsonStringArray(row.release_tags_json),
+        releaseTags: parseJsonStringArrayFast(row.release_tags_json),
         fileRoles: ruleIndexMap.get(rid)?.fileRoles,
         syncOverride: row.sync_override ? String(row.sync_override) : 'default',
       },
-      cfg,
+      compiled,
     );
     if (matches) {
       matchedRows.push(row);
@@ -5461,28 +6157,59 @@ export function listPinnedCatalogReleases(): RepositoryItemRecord[] {
   );
 }
 
-export function computeSyncPreflightSummary(): SyncPreflightSummary {
-  const cfg = getPublicConfig();
-  const explicitConsoles = normalizeTargetConsoleSlugs(cfg.systemFilter);
-  const allowedTypes = normalizeAllowedReleaseTypes(cfg.allowedReleaseTypes);
-  const targetSystems = resolveTargetConsoleScope(cfg.systemFilter, cfg.discoveredSystems);
-  const freshness = classifySystemIndexFreshness(
-    targetSystems,
-    cfg.systemIndexState,
-    Date.now(),
-    DEFAULT_INDEX_STALE_MS,
-    getCatalogReleaseCountsBySystem(),
-  );
+interface PreflightScanRow extends RuleFilterRow {
+  sort_ts: string | null;
+}
 
-  const rows = getDb()
+function insertTopSamplePending(
+  samples: { sortTs: string; id: number; entry: DryRunSampleRelease }[],
+  candidate: { sortTs: string; id: number; entry: DryRunSampleRelease },
+  maxSize = 8,
+): void {
+  const isNewer = (
+    a: { sortTs: string; id: number },
+    b: { sortTs: string; id: number },
+  ): boolean => {
+    if (a.sortTs !== b.sortTs) return a.sortTs > b.sortTs;
+    return a.id > b.id;
+  };
+  if (samples.length >= maxSize && !isNewer(candidate, samples[samples.length - 1])) {
+    return;
+  }
+  let idx = samples.length;
+  while (idx > 0 && isNewer(candidate, samples[idx - 1])) {
+    idx -= 1;
+  }
+  samples.splice(idx, 0, candidate);
+  if (samples.length > maxSize) {
+    samples.pop();
+  }
+}
+
+function getOrComputePreflightCatalogTally(
+  conn: Database.Database,
+  compiled: CompiledSyncRuleConfig,
+): CachedPreflightCatalogTally {
+  const token = getCatalogDataToken(conn);
+  if (
+    preflightCatalogTallyCache &&
+    preflightCatalogTallyCache.token === token &&
+    preflightCatalogTallyCache.ruleCacheKey === compiled.cacheKey
+  ) {
+    return preflightCatalogTallyCache;
+  }
+
+  // Sequential scan without ORDER BY (maintains top-8 samplePendingReleases in JS in O(1) per row)
+  const rows = conn
     .prepare(
-      `SELECT id, title, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override
-       FROM catalog_releases
-       ORDER BY COALESCE(published_at, remote_updated_at, discovered_at) DESC, id DESC`,
+      `SELECT id, title, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override,
+              COALESCE(published_at, remote_updated_at, discovered_at, '') AS sort_ts
+       FROM catalog_releases`,
     )
-    .all() as RuleFilterRow[];
+    .all() as PreflightScanRow[];
 
   const ruleIndexMap = loadAllReleaseRuleIndexMap();
+  const compiledTypes = compiled.compiledTypes;
 
   let totalCataloged = 0;
   let totalRuleMatched = 0;
@@ -5494,23 +6221,31 @@ export function computeSyncPreflightSummary(): SyncPreflightSummary {
   let excludedByRulesCount = 0;
   let estimatedPendingBytes = 0;
 
+  const catalogCountsBySystem: Record<string, number> = {};
   const consoleMap = new Map<string, DryRunConsoleBreakdown>();
-  const samplePendingReleases: DryRunSampleRelease[] = [];
+  const topSamples: { sortTs: string; id: number; entry: DryRunSampleRelease }[] = [];
 
-  for (const row of rows) {
+  for (let i = 0; i < rows.length; i += 1) {
+    const row = rows[i];
     totalCataloged += 1;
+    const rawSys = String(row.system_name || '');
+    const canonicalSys = canonicalizeSystemSlugFast(rawSys);
+    if (canonicalSys) {
+      catalogCountsBySystem[canonicalSys] = (catalogCountsBySystem[canonicalSys] || 0) + 1;
+    }
+
     const rid = Number(row.id);
     const ruleData = ruleIndexMap.get(rid);
     const override = normalizeSyncOverride(row.sync_override);
-    const matches = doesCatalogReleaseMatchSyncRules(
+    const matches = doesCatalogReleaseMatchCompiledSyncRules(
       {
-        systemName: String(row.system_name || ''),
+        systemName: rawSys,
         releaseType: row.release_type ? String(row.release_type) : null,
-        releaseTags: parseJsonStringArray(row.release_tags_json),
+        releaseTags: parseJsonStringArrayFast(row.release_tags_json),
         fileRoles: ruleData?.fileRoles,
         syncOverride: override,
       },
-      cfg,
+      compiled,
     );
 
     if (!matches) {
@@ -5521,7 +6256,8 @@ export function computeSyncPreflightSummary(): SyncPreflightSummary {
     totalRuleMatched += 1;
     const status = String(row.status || 'available');
     const rowSizeBytes = Math.max(0, Number(row.file_size_bytes || 0));
-    const effectiveTypes = override === 'pin' ? [] : allowedTypes;
+    const effectiveTypes =
+      override === 'pin' ? UNFILTERED_COMPILED_RELEASE_TYPES : compiledTypes;
     const coverage = evaluateReleaseRuleMirrorCoverage(status, ruleData, effectiveTypes);
 
     if (coverage.fullyMirrored) {
@@ -5550,7 +6286,6 @@ export function computeSyncPreflightSummary(): SyncPreflightSummary {
       retryablePendingCount += 1;
     }
 
-    const canonicalSys = (canonicalizeSystemSlug(String(row.system_name || '')) || String(row.system_name || '')).toLowerCase();
     const existingConsole = consoleMap.get(canonicalSys);
     if (existingConsole) {
       existingConsole.pendingCount += 1;
@@ -5563,21 +6298,62 @@ export function computeSyncPreflightSummary(): SyncPreflightSummary {
       });
     }
 
-    if (samplePendingReleases.length < 8) {
-      samplePendingReleases.push({
+    insertTopSamplePending(topSamples, {
+      sortTs: String(row.sort_ts || ''),
+      id: rid,
+      entry: {
         id: rid,
         title: String(row.title || ''),
         systemName: canonicalSys,
         releaseType: String(row.release_type || 'Retail ROM'),
         fileSizeBytes: sizeBytes,
         status,
-      });
-    }
+      },
+    });
   }
 
   const topPendingConsoles = Array.from(consoleMap.values())
     .sort((a, b) => b.pendingCount - a.pendingCount || b.estimatedBytes - a.estimatedBytes)
     .slice(0, 8);
+
+  const tally: CachedPreflightCatalogTally = {
+    token,
+    ruleCacheKey: compiled.cacheKey,
+    catalogCountsBySystem,
+    totalCataloged,
+    totalRuleMatched,
+    pendingDownloadCount,
+    availablePendingCount,
+    retryablePendingCount,
+    queuedCount,
+    alreadyDownloadedCount,
+    excludedByRulesCount,
+    estimatedPendingBytes,
+    topPendingConsoles,
+    samplePendingReleases: topSamples.map((s) => s.entry),
+  };
+  preflightCatalogTallyCache = tally;
+  return tally;
+}
+
+export function computeSyncPreflightSummary(): SyncPreflightSummary {
+  const conn = getDb();
+  const cfg = getPublicConfig();
+  const compiled = compileSyncRuleConfig(cfg);
+  const explicitConsoles = compiled.targetSystems;
+  const allowedTypes = compiled.compiledTypes.allowedTypes;
+  const targetSystems = resolveTargetConsoleScope(cfg.systemFilter, cfg.discoveredSystems);
+  const tally = getOrComputePreflightCatalogTally(conn, compiled);
+
+  // Always compute index freshness live (<0.2ms) so console freshness updates immediately
+  // during delta indexing even when 0 catalog rows changed.
+  const freshness = classifySystemIndexFreshness(
+    targetSystems,
+    cfg.systemIndexState,
+    Date.now(),
+    DEFAULT_INDEX_STALE_MS,
+    tally.catalogCountsBySystem,
+  );
 
   return {
     generatedAt: new Date().toISOString(),
@@ -5590,17 +6366,17 @@ export function computeSyncPreflightSummary(): SyncPreflightSummary {
     staleConsoles: freshness.stale,
     unindexedConsoles: freshness.unindexed,
     oldestIndexedAt: freshness.oldestIndexedAt,
-    totalCataloged,
-    totalRuleMatched,
-    pendingDownloadCount,
-    availablePendingCount,
-    retryablePendingCount,
-    queuedCount,
-    alreadyDownloadedCount,
-    excludedByRulesCount,
-    estimatedPendingBytes,
-    topPendingConsoles,
-    samplePendingReleases,
+    totalCataloged: tally.totalCataloged,
+    totalRuleMatched: tally.totalRuleMatched,
+    pendingDownloadCount: tally.pendingDownloadCount,
+    availablePendingCount: tally.availablePendingCount,
+    retryablePendingCount: tally.retryablePendingCount,
+    queuedCount: tally.queuedCount,
+    alreadyDownloadedCount: tally.alreadyDownloadedCount,
+    excludedByRulesCount: tally.excludedByRulesCount,
+    estimatedPendingBytes: tally.estimatedPendingBytes,
+    topPendingConsoles: tally.topPendingConsoles,
+    samplePendingReleases: tally.samplePendingReleases,
     autoDownloadNewReleases: Boolean(cfg.autoDownloadNewReleases),
     lastWatermarkAt: cfg.lastWatermarkAt,
     scheduleEnabled: Boolean(cfg.scheduleEnabled),
@@ -7317,18 +8093,21 @@ export function appendActivityLog(
   runId: number | null = null,
 ): ActivityLogRecord {
   const createdAt = new Date().toISOString();
-  const info = getDb().prepare(`
-    INSERT INTO activity_logs (run_id, level, message, detail, created_at)
-    VALUES (?, ?, ?, ?, ?)
-  `).run(runId, level, message, detail, createdAt);
+  const info = runNonCatalogWrite(() => {
+    const insertInfo = getDb().prepare(`
+      INSERT INTO activity_logs (run_id, level, message, detail, created_at)
+      VALUES (?, ?, ?, ?, ?)
+    `).run(runId, level, message, detail, createdAt);
 
-  // Keep rolling ring buffer of latest 2000 logs
-  if (Number(info.lastInsertRowid) % 100 === 0) {
-    getDb().prepare(`
-      DELETE FROM activity_logs
-      WHERE id NOT IN (SELECT id FROM activity_logs ORDER BY id DESC LIMIT 2000)
-    `).run();
-  }
+    // Keep rolling ring buffer of latest 2000 logs
+    if (Number(insertInfo.lastInsertRowid) % 100 === 0) {
+      getDb().prepare(`
+        DELETE FROM activity_logs
+        WHERE id NOT IN (SELECT id FROM activity_logs ORDER BY id DESC LIMIT 2000)
+      `).run();
+    }
+    return insertInfo;
+  });
 
   return {
     id: Number(info.lastInsertRowid),
@@ -7361,12 +8140,14 @@ export function listActivityLogs(level?: string, limit = 150): ActivityLogRecord
 }
 
 export function clearActivityLogs(level?: string): number {
-  if (!level || level === 'all') {
-    const info = getDb().prepare('DELETE FROM activity_logs').run();
+  return runNonCatalogWrite(() => {
+    if (!level || level === 'all') {
+      const info = getDb().prepare('DELETE FROM activity_logs').run();
+      return info.changes;
+    }
+    const info = getDb().prepare('DELETE FROM activity_logs WHERE level = ?').run(level);
     return info.changes;
-  }
-  const info = getDb().prepare('DELETE FROM activity_logs WHERE level = ?').run(level);
-  return info.changes;
+  });
 }
 
 export function clearSyncRuns(): number {
@@ -7378,7 +8159,7 @@ export function clearSyncRuns(): number {
     }
     return info.changes;
   });
-  return tx();
+  return runNonCatalogWrite(() => tx());
 }
 
 export function deleteRepositoryItemsByIds(ids: number[]): RepositoryItemRecord[] {

@@ -299,6 +299,66 @@ export function classifyFileRoleToTypeKeys(
   return [classifyReleaseTagToTypeKey(fileRole)];
 }
 
+export interface CompiledAllowedReleaseTypes {
+  allowedTypes: string[];
+  allowedSet: ReadonlySet<string>;
+  isUnfiltered: boolean;
+  allowAllTranslations: boolean;
+  allowAnyTranslationKey: boolean;
+}
+
+export function compileAllowedReleaseTypes(
+  allowedTypes: readonly string[] | string | null | undefined,
+): CompiledAllowedReleaseTypes {
+  const normalized = normalizeAllowedReleaseTypes(allowedTypes);
+  const allowedSet = new Set<string>(normalized);
+  const allowAllTranslations = allowedSet.has(TRANSLATIONS_ALL_KEY);
+  let allowAnyTranslationKey = allowAllTranslations;
+  if (!allowAnyTranslationKey) {
+    for (const k of normalized) {
+      if (k.startsWith('translation:')) {
+        allowAnyTranslationKey = true;
+        break;
+      }
+    }
+  }
+  return {
+    allowedTypes: normalized,
+    allowedSet,
+    isUnfiltered: normalized.length === 0,
+    allowAllTranslations,
+    allowAnyTranslationKey,
+  };
+}
+
+export function isTypeKeyAllowedCompiled(
+  typeKey: string,
+  compiled: CompiledAllowedReleaseTypes,
+): boolean {
+  if (compiled.isUnfiltered) return true;
+  if (compiled.allowedSet.has(typeKey)) return true;
+  if (compiled.allowAllTranslations && typeKey.startsWith('translation:')) {
+    return true;
+  }
+  if (compiled.allowAnyTranslationKey && typeKey === TRANSLATIONS_ALL_KEY) {
+    return true;
+  }
+  return false;
+}
+
+export function isAnyTypeKeyAllowedCompiled(
+  detectedTypeKeys: readonly string[],
+  compiled: CompiledAllowedReleaseTypes,
+): boolean {
+  if (compiled.isUnfiltered) return true;
+  for (let i = 0; i < detectedTypeKeys.length; i += 1) {
+    if (isTypeKeyAllowedCompiled(detectedTypeKeys[i], compiled)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isTypeKeyAllowed(typeKey: string, allowedTypes: string[]): boolean {
   if (allowedTypes.length === 0) return true;
   if (allowedTypes.includes(typeKey)) return true;

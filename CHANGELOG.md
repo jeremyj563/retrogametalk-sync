@@ -4,6 +4,14 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.62.2] - 2026-12-07
+
+- Eliminated multi-second Node.js event-loop stalls (`6.5s–14.5s`) that caused Kubernetes `/healthz` and `/readyz` probe timeouts and false-positive `STORAGE_PROBE_TIMEOUT` (`503`) flaps during concurrent catalog indexing ("Update Targets") and large download queues:
+  - **Single-Pass Bitmask Catalog Query & Revision-Keyed Caching (`db.ts`, `syncRuleMatcher.ts`, `releaseTypeFilter.ts`)**: Replaced 8–10 redundant full-table SQLite scans (with `json_each` virtual tables and per-row sync-rule config reparsing) in `queryRepositoryItems` with a single narrow sequential pass using pre-compiled `Set`-based sync-rule matching, memoized JSON array parsing, and bitmask disjunctive facet tallying, plus exact SQLite `total_changes()`-tracked LRU caching (dropping 20,000-row filtered queries from ~7–8s to ~195ms cold / <1ms warm).
+  - **Fast Cached Sync Preflight (`db.ts`)**: Removed full-table SQLite sorting from `computeSyncPreflightSummary` (maintaining top-8 pending samples in a single pass with pre-compiled sync rules) and cached the catalog tally across non-catalog writes (activity logs, sync runs, console index cursors) while computing console freshness live (<2ms warm / ~78ms cold on 20k rows).
+  - **Quiet Indexer SSE & Request Coalescing (`orchestrator.ts`, `App.tsx`, `CatalogPanel.tsx`)**: Emitted lightweight `indexer_cursor_updated` (`catalogChanged: false`) events for consoles with zero new/updated items, throttled `indexer_page` broadcasts, coalesced in-flight `/api/sync/preflight` refreshes, and added `AbortController` cancellation to `CatalogPanel` `/api/items` fetches so no-op delta scans never trigger reload storms.
+  - **Event-Loop Lag Resilience in Storage Prober (`storageHealth.ts`)**: Allowed already-completed poll-phase filesystem I/O callbacks to settle before timing out when `setTimeout` wakes up late after transient CPU lag, and subtracted timer overshoot from confirmation elapsed time so healthy volumes do not flap to `STORAGE_PROBE_TIMEOUT` (`503`).
+
 ## [1.62.1] - 2026-12-07
 
 - Reconciled overall download queue progress counters and made every queue reference across the app open the **Download Queue Manager** immediately:

@@ -1187,16 +1187,31 @@ export class ScraperOrchestrator extends EventEmitter {
     this.emit('status', this.getStatusSnapshot());
   }
 
-  private emitCatalogUpdated(reason: string, itemId?: number): void {
+  private lastIndexerPageEmitAtMs = 0;
+
+  private emitCatalogUpdated(
+    reason: string,
+    itemId?: number,
+    options?: { catalogChanged?: boolean },
+  ): void {
     if (reason === 'file_downloaded' || reason === 'deleted' || reason === 'file_skipped') {
       this.diskStatsDirty = true;
     }
-    if (reason !== 'ratings_updated' && reason !== 'indexer_page') {
+    if (
+      reason !== 'ratings_updated' &&
+      reason !== 'indexer_page' &&
+      reason !== 'indexer_cursor_updated'
+    ) {
       this.queuedByteEntriesCache = null;
     }
+    const catalogChanged =
+      options?.catalogChanged !== undefined
+        ? options.catalogChanged
+        : reason !== 'indexer_cursor_updated';
     this.emit('catalog_updated', {
       reason,
       itemId: itemId ?? null,
+      catalogChanged,
       timestamp: new Date().toISOString(),
     });
   }
@@ -4777,7 +4792,9 @@ export class ScraperOrchestrator extends EventEmitter {
                 this.indexerState.remainingUnindexedSystems = this.computeRemainingUnindexedSystemsCount(
                   getInternalConfig(),
                 );
-                this.emitCatalogUpdated('indexer_system_completed');
+                this.emitCatalogUpdated('indexer_cursor_updated', undefined, {
+                  catalogChanged: false,
+                });
                 this.emitStatus();
                 continue;
               }
@@ -4841,7 +4858,13 @@ export class ScraperOrchestrator extends EventEmitter {
                   }
                   this.indexerState.currentPage = page;
                   this.indexerState.totalPages = totalPages;
-                  this.emitCatalogUpdated('indexer_page');
+                  if (posts.length > 0) {
+                    const nowMs = Date.now();
+                    if (nowMs - this.lastIndexerPageEmitAtMs >= 2_000 || page === totalPages) {
+                      this.lastIndexerPageEmitAtMs = nowMs;
+                      this.emitCatalogUpdated('indexer_page');
+                    }
+                  }
                   this.emitStatus();
                   await this.waitIfSyncDiscoveryBusy(systemSignal);
                 },
@@ -4895,7 +4918,13 @@ export class ScraperOrchestrator extends EventEmitter {
               this.indexerState.remainingUnindexedSystems = this.computeRemainingUnindexedSystemsCount(
                 getInternalConfig(),
               );
-              this.emitCatalogUpdated('indexer_system_completed');
+              if (postsForSystem > 0) {
+                this.emitCatalogUpdated('indexer_system_completed');
+              } else {
+                this.emitCatalogUpdated('indexer_cursor_updated', undefined, {
+                  catalogChanged: false,
+                });
+              }
               this.emitStatus();
             } catch (sysErr) {
               if (!signal.aborted && systemAbort.signal.aborted) {
@@ -4934,7 +4963,13 @@ export class ScraperOrchestrator extends EventEmitter {
                 `Catalog indexing complete: ${this.indexerState.indexedCount} release(s) cataloged across ${activeRun.systemsCompleted} console(s)`,
               );
             }
-            this.emitCatalogUpdated('indexer_system_completed');
+            if (this.indexerState.indexedCount > 0) {
+              this.emitCatalogUpdated('indexer_system_completed');
+            } else {
+              this.emitCatalogUpdated('indexer_cursor_updated', undefined, {
+                catalogChanged: false,
+              });
+            }
             this.evaluateAndEmitAchievements();
 
             // Seamlessly transition into Phase 2 (Users Scores) for consoles needing a score refresh.
@@ -5119,7 +5154,12 @@ export class ScraperOrchestrator extends EventEmitter {
           if (this.indexerAbortController === runAbortController) {
             this.indexerAbortController = null;
           }
-          this.emitCatalogUpdated('indexer_finished');
+          const hadCatalogChanges =
+            (this.indexerState.indexedCount ?? 0) > 0 ||
+            (this.indexerState.ratingsUpdatedCount ?? 0) > 0;
+          this.emitCatalogUpdated('indexer_finished', undefined, {
+            catalogChanged: hadCatalogChanges,
+          });
           this.emitStatus();
           this.evaluateAndEmitAchievements();
         }

@@ -61,6 +61,7 @@ export class StorageHealthProber {
     seq: number;
     downloadDir: string;
     startedAtMs: number;
+    settled: boolean;
     promise: Promise<StorageHealthSnapshot>;
   } | null = null;
   private probeSeq = 0;
@@ -203,10 +204,12 @@ export class StorageHealthProber {
       seq,
       downloadDir,
       startedAtMs: Date.now(),
+      settled: false,
       promise: rawPromise,
     };
     this.inFlightRaw = tracked;
     void rawPromise.finally(() => {
+      tracked.settled = true;
       if (this.inFlightRaw === tracked) {
         this.inFlightRaw = null;
       }
@@ -303,13 +306,38 @@ export class StorageHealthProber {
           })();
 
     let timer: ReturnType<typeof setTimeout> | null = null;
+    let lagYieldTimer: ReturnType<typeof setTimeout> | null = null;
+    const expectedFireAtMs = Date.now() + timeoutMs;
     try {
       const result = await Promise.race([
         activeTracked.promise,
         new Promise<StorageHealthSnapshot>((resolve) => {
           timer = setTimeout(() => {
-            const elapsedMs = Date.now() - activeTracked.startedAtMs;
-            resolve(resolveTimeoutSnapshot(activeTracked.seq, elapsedMs));
+            const firedAtMs = Date.now();
+            const timerOvershootMs = Math.max(0, firedAtMs - expectedFireAtMs);
+            const finalizeTimeout = (adjustedOvershootMs: number) => {
+              if (activeTracked.settled) {
+                void activeTracked.promise.then(resolve);
+                return;
+              }
+              const rawElapsedMs = Date.now() - activeTracked.startedAtMs;
+              // Subtract main-thread event-loop stall overshoot so a single JS CPU stall
+              // cannot instantaneously satisfy the 2x confirmation window and flap a healthy
+              // storage volume offline (/readyz HTTP 503).
+              const effectiveElapsedMs = Math.max(timeoutMs, rawElapsedMs - adjustedOvershootMs);
+              resolve(resolveTimeoutSnapshot(activeTracked.seq, effectiveElapsedMs));
+            };
+
+            // In Node.js/libuv, Timers run BEFORE Poll (I/O) after an event-loop stall.
+            // If this timer woke up significantly late (>500ms), yield briefly past the
+            // Poll phase so an already-finished statfs/writeFile probe can resolve online first.
+            if (timerOvershootMs > 500 && !activeTracked.settled) {
+              lagYieldTimer = setTimeout(() => {
+                finalizeTimeout(timerOvershootMs);
+              }, 25);
+              return;
+            }
+            finalizeTimeout(0);
           }, timeoutMs);
         }),
       ]);
@@ -317,6 +345,9 @@ export class StorageHealthProber {
     } finally {
       if (timer) {
         clearTimeout(timer);
+      }
+      if (lagYieldTimer) {
+        clearTimeout(lagYieldTimer);
       }
     }
   }

@@ -1017,7 +1017,15 @@ export default function App() {
     }
   }, [deviceUpdateSyncKey, bulkInstaller.refreshDeviceProfiles]);
 
+  const preflightInFlightRef = useRef(false);
+  const preflightQueuedRef = useRef(false);
+
   const loadPreflightSummary = useCallback(async () => {
+    if (preflightInFlightRef.current) {
+      preflightQueuedRef.current = true;
+      return;
+    }
+    preflightInFlightRef.current = true;
     try {
       const res = await fetch('/api/sync/preflight');
       if (res.ok) {
@@ -1026,6 +1034,12 @@ export default function App() {
       }
     } catch {
       // Non-fatal readiness refresh error
+    } finally {
+      preflightInFlightRef.current = false;
+      if (preflightQueuedRef.current) {
+        preflightQueuedRef.current = false;
+        void loadPreflightSummary();
+      }
     }
   }, []);
 
@@ -1133,6 +1147,7 @@ export default function App() {
     source.onerror = () => setSseConnected(false);
 
     const INDEX_CURSOR_REFRESH_REASONS = new Set([
+      'indexer_cursor_updated',
       'indexer_system_completed',
       'indexer_finished',
       'sync_system_indexed',
@@ -1140,26 +1155,38 @@ export default function App() {
     ]);
 
     let catalogBumpTimer: ReturnType<typeof setTimeout> | null = null;
+    let pendingItemsRefresh = false;
     let pendingIndexStateRefresh = false;
     let prevIndexerActive: boolean | null = null;
     let prevIndexerCompleted: number | null = null;
     let prevIndexerPhase: string | null = null;
 
-    const scheduleCatalogRefresh = (refreshIndexState = false) => {
+    const scheduleCatalogRefresh = (
+      refreshIndexState = false,
+      refreshItems = true,
+      delayMs = 500,
+    ) => {
       if (refreshIndexState) {
         pendingIndexStateRefresh = true;
+      }
+      if (refreshItems) {
+        pendingItemsRefresh = true;
       }
       if (catalogBumpTimer) return;
       catalogBumpTimer = setTimeout(() => {
         catalogBumpTimer = null;
+        const shouldRefreshItems = pendingItemsRefresh;
         const shouldRefreshIndexState = pendingIndexStateRefresh;
+        pendingItemsRefresh = false;
         pendingIndexStateRefresh = false;
-        setCatalogRevision((rev) => rev + 1);
+        if (shouldRefreshItems) {
+          setCatalogRevision((rev) => rev + 1);
+        }
         void loadPreflightSummary();
         if (shouldRefreshIndexState) {
           void refreshSystemIndexState();
         }
-      }, 250);
+      }, delayMs);
     };
 
     source.addEventListener('status', (ev) => {
@@ -1171,13 +1198,18 @@ export default function App() {
         const nextIndexerActive = Boolean(nextStatus.indexer?.active);
         const nextIndexerCompleted = Number(nextStatus.indexer?.systemsCompleted ?? 0);
         const nextIndexerPhase = nextStatus.indexer?.phase ?? null;
-        if (
-          prevIndexerActive !== null &&
-          ((prevIndexerActive && !nextIndexerActive) ||
+        if (prevIndexerActive !== null) {
+          const indexerJustFinished = prevIndexerActive && !nextIndexerActive;
+          const indexerProgressed =
             (prevIndexerPhase !== null && nextIndexerPhase !== prevIndexerPhase) ||
-            (prevIndexerCompleted !== null && nextIndexerCompleted !== prevIndexerCompleted))
-        ) {
-          scheduleCatalogRefresh(true);
+            (prevIndexerCompleted !== null && nextIndexerCompleted !== prevIndexerCompleted);
+          if (indexerJustFinished) {
+            scheduleCatalogRefresh(true, false, 350);
+          } else if (indexerProgressed) {
+            // Console cursor / freshness progressed; refresh preflight + index state without
+            // forcing a full Catalog /api/items reload unless catalog_updated reports changed items.
+            scheduleCatalogRefresh(true, false, 1_200);
+          }
         }
         prevIndexerActive = nextIndexerActive;
         prevIndexerCompleted = nextIndexerCompleted;
@@ -1314,15 +1346,26 @@ export default function App() {
 
     source.addEventListener('catalog_updated', (ev) => {
       let shouldRefreshIndexState = false;
+      let shouldRefreshItems = true;
+      let delayMs = 500;
       try {
-        const payload = JSON.parse((ev as MessageEvent).data) as { reason?: string };
+        const payload = JSON.parse((ev as MessageEvent).data) as {
+          reason?: string;
+          catalogChanged?: boolean;
+        };
         if (payload?.reason && INDEX_CURSOR_REFRESH_REASONS.has(payload.reason)) {
           shouldRefreshIndexState = true;
+        }
+        if (payload?.reason === 'indexer_cursor_updated' || payload?.catalogChanged === false) {
+          shouldRefreshItems = false;
+          delayMs = 1_000;
+        } else if (payload?.reason === 'indexer_page' || payload?.reason === 'ratings_updated') {
+          delayMs = 1_500;
         }
       } catch {
         // Ignore malformed payload; still refresh catalog + preflight
       }
-      scheduleCatalogRefresh(shouldRefreshIndexState);
+      scheduleCatalogRefresh(shouldRefreshIndexState, shouldRefreshItems, delayMs);
     });
 
     source.addEventListener('runs_cleared', () => {
