@@ -18,7 +18,6 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
-import { DownloadQueueDrawer } from './DownloadQueueDrawer';
 import { EphemeralInlineNotice, EphemeralNotice } from './EphemeralNotice';
 import type {
   BulkInstallKnownItemMeta,
@@ -116,6 +115,7 @@ interface OverviewPanelProps {
   onPauseQueueAutoResume?: () => Promise<void>;
   onClearDownloadQueue?: () => Promise<{ clearedCount?: number } | void>;
   onViewQueuedInCatalog?: () => void;
+  onOpenQueueManager?: () => void;
   onReclaimSpaceInCatalog?: () => void;
   onRetryItem: (itemId: number, fileId?: number, options?: { dryRun?: boolean }) => Promise<void>;
   onRetryAllFailed: (options?: { system?: string; ids?: number[]; dryRun?: boolean }) => Promise<void>;
@@ -562,6 +562,7 @@ export function OverviewPanel({
   onPauseQueueAutoResume,
   onClearDownloadQueue,
   onViewQueuedInCatalog,
+  onOpenQueueManager,
   onReclaimSpaceInCatalog,
   onRetryItem,
   onRetryAllFailed,
@@ -589,7 +590,6 @@ export function OverviewPanel({
   const [cutoffError, setCutoffError] = useState<string | null>(null);
   const [cutoffSavedNotice, setCutoffSavedNotice] = useState<string | null>(null);
   const [transferDetailsOpen, setTransferDetailsOpen] = useState(false);
-  const [queueManagerOpen, setQueueManagerOpen] = useState(false);
   const [queueingRuleMatches, setQueueingRuleMatches] = useState(false);
   const [confirmQueueRuleMatches, setConfirmQueueRuleMatches] = useState(false);
   const [monitorQueueNotice, setMonitorQueueNotice] = useState<string | null>(null);
@@ -1628,10 +1628,10 @@ export function OverviewPanel({
   );
 
   const manageQueueInlineButton =
-    queueManagerTotalCount > 0 ? (
+    queueManagerTotalCount > 0 && onOpenQueueManager ? (
       <button
         type="button"
-        onClick={() => setQueueManagerOpen(true)}
+        onClick={onOpenQueueManager}
         title="Inspect, filter, promote, or prune queued downloads"
         className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded-sm border bg-crt-bg/80 border-crt-border text-crt-text hover:text-crt-phosphor hover:border-crt-phosphor/65 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
       >
@@ -2132,9 +2132,22 @@ export function OverviewPanel({
                             <span aria-hidden="true" className="text-crt-border-strong select-none">
                               ·
                             </span>
-                            <span className="text-crt-muted font-medium whitespace-nowrap shrink-0">
-                              {parsedSyncHeader.syncType}
-                            </span>
+                            {parsedSyncHeader.syncType === 'Download Queue' &&
+                            queueManagerTotalCount > 0 &&
+                            onOpenQueueManager ? (
+                              <button
+                                type="button"
+                                onClick={onOpenQueueManager}
+                                title={`Open Download Queue Manager (${queueManagerTotalCount.toLocaleString()} remaining in queue)`}
+                                className="text-crt-muted hover:text-crt-phosphor hover:underline underline-offset-2 font-medium whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+                              >
+                                {parsedSyncHeader.syncType}
+                              </button>
+                            ) : (
+                              <span className="text-crt-muted font-medium whitespace-nowrap shrink-0">
+                                {parsedSyncHeader.syncType}
+                              </span>
+                            )}
                           </>
                         )}
 
@@ -2173,31 +2186,61 @@ export function OverviewPanel({
                         {queueDiskProjection.hasEstimate && (
                           <>
                             {' · '}
-                            <span
-                              title={`Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)}${
-                                queueDiskProjection.queuedUnsizedItems > 0
-                                  ? ` (${queueDiskProjection.queuedSizedItems}/${queueDiskProjection.queuedItems} sized)`
-                                  : ''
-                              } · Projected archive: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}${
-                                queueDiskProjection.projectedFreeBytes !== null
-                                  ? queueDiskProjection.projectedFreeBytes < 0
-                                    ? ` · Exceeds free space by ~${formatBytes(Math.abs(queueDiskProjection.projectedFreeBytes))}`
-                                    : ` · Projected free: ~${formatBytes(queueDiskProjection.projectedFreeBytes)}`
-                                  : ''
-                              }`}
-                              className={
-                                queueDiskProjection.severity === 'exceeds'
-                                  ? 'text-crt-crimson font-semibold'
-                                  : queueDiskProjection.severity === 'tight'
-                                    ? 'text-crt-amber'
-                                    : 'text-crt-muted'
-                              }
-                            >
-                              ~{formatBytes(queueDiskProjection.queuedRemainingBytes)} left
-                              {queueDiskProjection.shortfallBytes > 0
-                                ? ` (short ~${formatBytes(queueDiskProjection.shortfallBytes)})`
-                                : ''}
-                            </span>
+                            {onOpenQueueManager ? (
+                              <button
+                                type="button"
+                                onClick={onOpenQueueManager}
+                                title={`Click to open Download Queue Manager — Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)} across ${queueDiskProjection.queuedItems.toLocaleString()} release${queueDiskProjection.queuedItems === 1 ? '' : 's'}${
+                                  queueDiskProjection.queuedUnsizedItems > 0
+                                    ? ` (${queueDiskProjection.queuedSizedItems}/${queueDiskProjection.queuedItems} sized)`
+                                    : ''
+                                } · Projected archive: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}${
+                                  queueDiskProjection.projectedFreeBytes !== null
+                                    ? queueDiskProjection.projectedFreeBytes < 0
+                                      ? ` · Exceeds free space by ~${formatBytes(Math.abs(queueDiskProjection.projectedFreeBytes))}`
+                                      : ` · Projected free: ~${formatBytes(queueDiskProjection.projectedFreeBytes)}`
+                                    : ''
+                                }`}
+                                className={`hover:underline underline-offset-2 cursor-pointer transition-colors ${
+                                  queueDiskProjection.severity === 'exceeds'
+                                    ? 'text-crt-crimson font-semibold'
+                                    : queueDiskProjection.severity === 'tight'
+                                      ? 'text-crt-amber'
+                                      : 'text-crt-muted hover:text-crt-phosphor'
+                                }`}
+                              >
+                                ~{formatBytes(queueDiskProjection.queuedRemainingBytes)} left
+                                {queueDiskProjection.shortfallBytes > 0
+                                  ? ` (short ~${formatBytes(queueDiskProjection.shortfallBytes)})`
+                                  : ''}
+                              </button>
+                            ) : (
+                              <span
+                                title={`Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)}${
+                                  queueDiskProjection.queuedUnsizedItems > 0
+                                    ? ` (${queueDiskProjection.queuedSizedItems}/${queueDiskProjection.queuedItems} sized)`
+                                    : ''
+                                } · Projected archive: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}${
+                                  queueDiskProjection.projectedFreeBytes !== null
+                                    ? queueDiskProjection.projectedFreeBytes < 0
+                                      ? ` · Exceeds free space by ~${formatBytes(Math.abs(queueDiskProjection.projectedFreeBytes))}`
+                                      : ` · Projected free: ~${formatBytes(queueDiskProjection.projectedFreeBytes)}`
+                                    : ''
+                                }`}
+                                className={
+                                  queueDiskProjection.severity === 'exceeds'
+                                    ? 'text-crt-crimson font-semibold'
+                                    : queueDiskProjection.severity === 'tight'
+                                      ? 'text-crt-amber'
+                                      : 'text-crt-muted'
+                                }
+                              >
+                                ~{formatBytes(queueDiskProjection.queuedRemainingBytes)} left
+                                {queueDiskProjection.shortfallBytes > 0
+                                  ? ` (short ~${formatBytes(queueDiskProjection.shortfallBytes)})`
+                                  : ''}
+                              </span>
+                            )}
                           </>
                         )}
                       </div>
@@ -2260,18 +2303,52 @@ export function OverviewPanel({
                   </div>
 
                   {/* Dominant Primary Overall Progress Bar */}
-                  {overallSyncProgress && (
+                  {overallSyncProgress && (() => {
+                    const canOpenQueueFromOverall = Boolean(
+                      onOpenQueueManager &&
+                        queueManagerTotalCount > 0 &&
+                        (overallSyncProgress.scope === 'queue' ||
+                          status.activeRun?.triggerType === 'download' ||
+                          status.activeRun?.triggerType === 'retry'),
+                    );
+                    const overallQueueTooltip = canOpenQueueFromOverall
+                      ? overallSyncProgress.processed !== null && overallSyncProgress.total !== null
+                        ? `${overallSyncProgress.processed.toLocaleString()} completed of ${overallSyncProgress.total.toLocaleString()} in this run · ${queueManagerTotalCount.toLocaleString()} remaining in queue — click to inspect queue`
+                        : `Open Download Queue Manager (${queueManagerTotalCount.toLocaleString()} remaining in queue)`
+                      : undefined;
+                    return (
                     <div className="space-y-1.5 min-w-0">
                       <div className="flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5 min-w-0">
-                        <span className="text-xs font-mono font-medium text-crt-text/90 truncate">
-                          {overallSyncProgress.label}
-                        </span>
+                        {canOpenQueueFromOverall ? (
+                          <button
+                            type="button"
+                            onClick={onOpenQueueManager}
+                            title={overallQueueTooltip}
+                            className="text-xs font-mono font-medium text-crt-text/90 hover:text-crt-phosphor hover:underline underline-offset-2 truncate cursor-pointer transition-colors text-left"
+                          >
+                            {overallSyncProgress.label}
+                          </button>
+                        ) : (
+                          <span className="text-xs font-mono font-medium text-crt-text/90 truncate">
+                            {overallSyncProgress.label}
+                          </span>
+                        )}
                         <div className="flex items-baseline gap-2.5 tabular-nums whitespace-nowrap shrink-0">
-                          {overallSyncProgress.countLabel && (
-                            <span className="text-xs font-mono text-crt-muted">
-                              {overallSyncProgress.countLabel}
-                            </span>
-                          )}
+                          {overallSyncProgress.countLabel &&
+                            (canOpenQueueFromOverall ? (
+                              <button
+                                type="button"
+                                onClick={onOpenQueueManager}
+                                title={overallQueueTooltip}
+                                className="inline-flex items-center gap-1 text-xs font-mono text-crt-muted hover:text-crt-phosphor hover:underline underline-offset-2 cursor-pointer transition-colors"
+                              >
+                                <span>{overallSyncProgress.countLabel}</span>
+                              </button>
+                            ) : (
+                              <span className="text-xs font-mono text-crt-muted">
+                                {overallSyncProgress.countLabel}
+                              </span>
+                            ))}
                           {overallSyncProgress.displayPct && (
                             <span
                               className={`text-sm font-mono font-bold inline-block min-w-[4.5ch] text-right ${
@@ -2327,7 +2404,8 @@ export function OverviewPanel({
                         )}
                       </div>
                     </div>
-                  )}
+                    );
+                  })()}
                 </div>
               ) : (
                 <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs font-mono min-w-0">
@@ -2889,31 +2967,64 @@ export function OverviewPanel({
                           ? 'Auto-Resume Paused · Backoff Limit'
                           : 'Paused Download Queue'}
                   </span>
-                  <span className="font-mono text-crt-text tabular-nums">
-                    · {status.totals.queuedItems.toLocaleString()} release
-                    {status.totals.queuedItems === 1 ? '' : 's'} waiting
-                    {queueDiskProjection.hasEstimate && (
-                      <>
-                        {' · '}
-                        <span
-                          className={
-                            queueDiskProjection.severity === 'exceeds'
-                              ? 'text-crt-crimson font-semibold'
-                              : queueDiskProjection.severity === 'tight'
-                                ? 'text-crt-amber'
-                                : 'text-crt-muted'
-                          }
-                        >
-                          ~{formatBytes(queueDiskProjection.queuedRemainingBytes)}
-                          {queueDiskProjection.shortfallBytes > 0
-                            ? ` (exceeds free by ~${formatBytes(queueDiskProjection.shortfallBytes)})`
-                            : queueDiskProjection.projectedFreeBytes !== null
-                              ? ` (~${formatBytes(queueDiskProjection.projectedFreeBytes)} free after)`
-                              : ''}
-                        </span>
-                      </>
-                    )}
-                  </span>
+                  {onOpenQueueManager ? (
+                    <button
+                      type="button"
+                      onClick={onOpenQueueManager}
+                      title="Open Download Queue Manager to inspect or manage waiting releases"
+                      className="font-mono text-crt-text hover:text-crt-phosphor hover:underline underline-offset-2 tabular-nums cursor-pointer transition-colors text-left"
+                    >
+                      · {status.totals.queuedItems.toLocaleString()} release
+                      {status.totals.queuedItems === 1 ? '' : 's'} waiting
+                      {queueDiskProjection.hasEstimate && (
+                        <>
+                          {' · '}
+                          <span
+                            className={
+                              queueDiskProjection.severity === 'exceeds'
+                                ? 'text-crt-crimson font-semibold'
+                                : queueDiskProjection.severity === 'tight'
+                                  ? 'text-crt-amber'
+                                  : 'text-crt-muted'
+                            }
+                          >
+                            ~{formatBytes(queueDiskProjection.queuedRemainingBytes)}
+                            {queueDiskProjection.shortfallBytes > 0
+                              ? ` (exceeds free by ~${formatBytes(queueDiskProjection.shortfallBytes)})`
+                              : queueDiskProjection.projectedFreeBytes !== null
+                                ? ` (~${formatBytes(queueDiskProjection.projectedFreeBytes)} free after)`
+                                : ''}
+                          </span>
+                        </>
+                      )}
+                    </button>
+                  ) : (
+                    <span className="font-mono text-crt-text tabular-nums">
+                      · {status.totals.queuedItems.toLocaleString()} release
+                      {status.totals.queuedItems === 1 ? '' : 's'} waiting
+                      {queueDiskProjection.hasEstimate && (
+                        <>
+                          {' · '}
+                          <span
+                            className={
+                              queueDiskProjection.severity === 'exceeds'
+                                ? 'text-crt-crimson font-semibold'
+                                : queueDiskProjection.severity === 'tight'
+                                  ? 'text-crt-amber'
+                                  : 'text-crt-muted'
+                            }
+                          >
+                            ~{formatBytes(queueDiskProjection.queuedRemainingBytes)}
+                            {queueDiskProjection.shortfallBytes > 0
+                              ? ` (exceeds free by ~${formatBytes(queueDiskProjection.shortfallBytes)})`
+                              : queueDiskProjection.projectedFreeBytes !== null
+                                ? ` (~${formatBytes(queueDiskProjection.projectedFreeBytes)} free after)`
+                                : ''}
+                          </span>
+                        </>
+                      )}
+                    </span>
+                  )}
                 </div>
                 <p className="text-xs font-mono text-crt-muted tabular-nums">
                   {isScheduled
@@ -2993,15 +3104,17 @@ export function OverviewPanel({
                     <span>Pause</span>
                   </button>
                 )}
-                <button
-                  type="button"
-                  onClick={() => setQueueManagerOpen(true)}
-                  title="Inspect, filter, promote, or remove items in the paused download queue"
-                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono border border-crt-phosphor/55 bg-crt-bg hover:border-crt-phosphor hover:text-crt-phosphor text-crt-text rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
-                >
-                  <ListChecks className="h-3.5 w-3.5 shrink-0" />
-                  <span>Manage Queue ({status.totals.queuedItems.toLocaleString()})</span>
-                </button>
+                {onOpenQueueManager && (
+                  <button
+                    type="button"
+                    onClick={onOpenQueueManager}
+                    title="Inspect, filter, promote, or remove items in the paused download queue"
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono border border-crt-phosphor/55 bg-crt-bg hover:border-crt-phosphor hover:text-crt-phosphor text-crt-text rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+                  >
+                    <ListChecks className="h-3.5 w-3.5 shrink-0" />
+                    <span>Manage Queue ({status.totals.queuedItems.toLocaleString()})</span>
+                  </button>
+                )}
                 {onViewQueuedInCatalog && (
                   <button
                     type="button"
@@ -3081,14 +3194,20 @@ export function OverviewPanel({
                     {preflight.queuedCount > 0 && (
                       <>
                         {' · '}
-                        <button
-                          type="button"
-                          onClick={() => setQueueManagerOpen(true)}
-                          title="Open Download Queue Manager"
-                          className="text-crt-text hover:text-crt-phosphor hover:underline cursor-pointer"
-                        >
-                          {preflight.queuedCount.toLocaleString()} queued
-                        </button>
+                        {onOpenQueueManager ? (
+                          <button
+                            type="button"
+                            onClick={onOpenQueueManager}
+                            title="Open Download Queue Manager"
+                            className="text-crt-text hover:text-crt-phosphor hover:underline underline-offset-2 cursor-pointer transition-colors"
+                          >
+                            {preflight.queuedCount.toLocaleString()} queued
+                          </button>
+                        ) : (
+                          <span className="text-crt-text">
+                            {preflight.queuedCount.toLocaleString()} queued
+                          </span>
+                        )}
                       </>
                     )}
                     {' · '}
@@ -3535,28 +3654,55 @@ export function OverviewPanel({
                     : 'Volume writable'}
               </p>
               {status.storage.writable && queueDiskProjection.hasEstimate && (
-                <p
-                  title={`Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)} across ${queueDiskProjection.queuedItems.toLocaleString()} release${queueDiskProjection.queuedItems === 1 ? '' : 's'}${
-                    queueDiskProjection.queuedUnsizedItems > 0
-                      ? ` (${queueDiskProjection.queuedSizedItems.toLocaleString()} sized · ${queueDiskProjection.queuedUnsizedItems.toLocaleString()} size pending)`
-                      : ''
-                  }. Projected archive footprint: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}.`}
-                  className={`text-[11px] font-mono tabular-nums ${
-                    queueDiskProjection.severity === 'exceeds'
-                      ? 'text-crt-crimson font-medium'
-                      : queueDiskProjection.severity === 'tight'
-                        ? 'text-crt-amber'
-                        : 'text-crt-phosphor/85'
-                  }`}
-                >
-                  {queueDiskProjection.shortfallBytes > 0
-                    ? `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} · short ~${formatBytes(queueDiskProjection.shortfallBytes)}`
-                    : queueDiskProjection.projectedFreeBytes !== null
-                      ? `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} (~${formatBytes(queueDiskProjection.projectedFreeBytes)} free${
-                          footprintGuardrail.exceedsUsable ? ' · below reserve' : ''
-                        })`
-                      : `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} (+~${formatBytes(queueDiskProjection.queuedRemainingBytes)})`}
-                </p>
+                onOpenQueueManager ? (
+                  <button
+                    type="button"
+                    onClick={onOpenQueueManager}
+                    title={`Click to open Download Queue Manager — Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)} across ${queueDiskProjection.queuedItems.toLocaleString()} release${queueDiskProjection.queuedItems === 1 ? '' : 's'}${
+                      queueDiskProjection.queuedUnsizedItems > 0
+                        ? ` (${queueDiskProjection.queuedSizedItems.toLocaleString()} sized · ${queueDiskProjection.queuedUnsizedItems.toLocaleString()} size pending)`
+                        : ''
+                    }. Projected archive footprint: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}.`}
+                    className={`block text-left text-[11px] font-mono tabular-nums hover:underline underline-offset-2 cursor-pointer transition-colors ${
+                      queueDiskProjection.severity === 'exceeds'
+                        ? 'text-crt-crimson font-medium'
+                        : queueDiskProjection.severity === 'tight'
+                          ? 'text-crt-amber'
+                          : 'text-crt-phosphor/85 hover:text-crt-phosphor'
+                    }`}
+                  >
+                    {queueDiskProjection.shortfallBytes > 0
+                      ? `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} · short ~${formatBytes(queueDiskProjection.shortfallBytes)}`
+                      : queueDiskProjection.projectedFreeBytes !== null
+                        ? `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} (~${formatBytes(queueDiskProjection.projectedFreeBytes)} free${
+                            footprintGuardrail.exceedsUsable ? ' · below reserve' : ''
+                          })`
+                        : `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} (+~${formatBytes(queueDiskProjection.queuedRemainingBytes)})`}
+                  </button>
+                ) : (
+                  <p
+                    title={`Queued remaining: ~${formatBytes(queueDiskProjection.queuedRemainingBytes)} across ${queueDiskProjection.queuedItems.toLocaleString()} release${queueDiskProjection.queuedItems === 1 ? '' : 's'}${
+                      queueDiskProjection.queuedUnsizedItems > 0
+                        ? ` (${queueDiskProjection.queuedSizedItems.toLocaleString()} sized · ${queueDiskProjection.queuedUnsizedItems.toLocaleString()} size pending)`
+                        : ''
+                    }. Projected archive footprint: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)}.`}
+                    className={`text-[11px] font-mono tabular-nums ${
+                      queueDiskProjection.severity === 'exceeds'
+                        ? 'text-crt-crimson font-medium'
+                        : queueDiskProjection.severity === 'tight'
+                          ? 'text-crt-amber'
+                          : 'text-crt-phosphor/85'
+                    }`}
+                  >
+                    {queueDiskProjection.shortfallBytes > 0
+                      ? `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} · short ~${formatBytes(queueDiskProjection.shortfallBytes)}`
+                      : queueDiskProjection.projectedFreeBytes !== null
+                        ? `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} (~${formatBytes(queueDiskProjection.projectedFreeBytes)} free${
+                            footprintGuardrail.exceedsUsable ? ' · below reserve' : ''
+                          })`
+                        : `After queue ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} (+~${formatBytes(queueDiskProjection.queuedRemainingBytes)})`}
+                  </p>
+                )
               )}
             </div>
           );
@@ -3843,16 +3989,6 @@ export function OverviewPanel({
           </div>
         </div>
       </section>
-
-      <DownloadQueueDrawer
-        open={queueManagerOpen}
-        status={status}
-        catalogRevision={catalogRevision}
-        hasNestedDetailOpen={Boolean(activeDetailItem)}
-        onClose={() => setQueueManagerOpen(false)}
-        onInspectItem={openSyncItemDetail}
-        onRefreshStatus={onRefreshStatus}
-      />
 
       <GameDetailDrawer
         item={activeDetailItem}

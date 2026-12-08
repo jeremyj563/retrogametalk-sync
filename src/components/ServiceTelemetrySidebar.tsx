@@ -32,6 +32,7 @@ interface ServiceTelemetrySidebarProps {
   sseConnected: boolean;
   onReclaimSpaceInCatalog?: () => void;
   onOpenFailedQueue?: () => void;
+  onOpenQueueManager?: () => void;
 }
 
 function formatPacingCompact(ms: number): string {
@@ -47,6 +48,7 @@ export function ServiceTelemetrySidebar({
   sseConnected,
   onReclaimSpaceInCatalog,
   onOpenFailedQueue,
+  onOpenQueueManager,
 }: ServiceTelemetrySidebarProps) {
   const [activeTopic, setActiveTopic] = useState<TelemetryTopicKey | null>(null);
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
@@ -316,21 +318,63 @@ export function ServiceTelemetrySidebar({
                     : formatStorageStatusLabel(status.storage, 'short')}
                 </span>
               </div>
-              {status.storage.writable && queueDiskProjection.hasEstimate && (
-                <div {...bindTopicHandlers('storage')} className={rowClass('storage')}>
-                  <span className="truncate">After Queue</span>
-                  <span
-                    className={`tabular-nums shrink-0 ${
-                      queueDiskProjection.severity === 'exceeds'
-                        ? 'text-crt-crimson font-semibold'
-                        : queueDiskProjection.severity === 'tight'
-                          ? 'text-crt-amber'
-                          : 'text-crt-phosphor/90'
-                    }`}
+              {status.totals.queuedItems > 0 && (
+                onOpenQueueManager ? (
+                  <button
+                    type="button"
+                    {...bindTopicHandlers('storage')}
+                    onClick={() => {
+                      setActiveTopic(null);
+                      onOpenQueueManager();
+                    }}
+                    title={`Open Download Queue Manager (${status.totals.queuedItems.toLocaleString()} queued/active)`}
+                    aria-label={
+                      status.storage.writable && queueDiskProjection.hasEstimate
+                        ? `After Queue: ~${formatBytes(queueDiskProjection.projectedArchiveBytes)} across ${status.totals.queuedItems.toLocaleString()} queued releases — open Download Queue Manager`
+                        : `Download Queue: ${status.totals.queuedItems.toLocaleString()} queued releases — open Download Queue Manager`
+                    }
+                    className={`group w-[calc(100%+0.5rem)] text-left ${rowClass('storage')} cursor-pointer hover:border-crt-phosphor/45 focus-visible:border-crt-phosphor/70`}
                   >
-                    ~{formatBytes(queueDiskProjection.projectedArchiveBytes)}
-                  </span>
-                </div>
+                    <span className="truncate">
+                      {status.storage.writable && queueDiskProjection.hasEstimate
+                        ? 'After Queue'
+                        : 'Download Queue'}
+                    </span>
+                    <span
+                      className={`inline-flex items-center gap-0.5 tabular-nums whitespace-nowrap shrink-0 group-hover:underline underline-offset-2 ${
+                        status.storage.writable && queueDiskProjection.hasEstimate
+                          ? queueDiskProjection.severity === 'exceeds'
+                            ? 'text-crt-crimson font-semibold decoration-crt-crimson/80'
+                            : queueDiskProjection.severity === 'tight'
+                              ? 'text-crt-amber decoration-crt-amber/80'
+                              : 'text-crt-phosphor/90 decoration-crt-phosphor/80'
+                          : 'text-crt-amber decoration-crt-amber/80'
+                      }`}
+                    >
+                      <span>
+                        {status.storage.writable && queueDiskProjection.hasEstimate
+                          ? `~${formatBytes(queueDiskProjection.projectedArchiveBytes)}`
+                          : `${status.totals.queuedItems.toLocaleString()} queued`}
+                      </span>
+                      <ArrowUpRight className="h-3 w-3 shrink-0 opacity-80 group-hover:opacity-100 transition-opacity" />
+                    </span>
+                  </button>
+                ) : status.storage.writable && queueDiskProjection.hasEstimate ? (
+                  <div {...bindTopicHandlers('storage')} className={rowClass('storage')}>
+                    <span className="truncate">After Queue</span>
+                    <span
+                      className={`tabular-nums shrink-0 ${
+                        queueDiskProjection.severity === 'exceeds'
+                          ? 'text-crt-crimson font-semibold'
+                          : queueDiskProjection.severity === 'tight'
+                            ? 'text-crt-amber'
+                            : 'text-crt-phosphor/90'
+                      }`}
+                    >
+                      ~{formatBytes(queueDiskProjection.projectedArchiveBytes)}
+                    </span>
+                  </div>
+                ) : null
               )}
               {status.storage.totalBytesOnDisk > 0 && onReclaimSpaceInCatalog && (
                 <div className="pt-1.5 mt-1 border-t border-crt-border/70 flex items-center justify-between gap-2 px-1.5">
@@ -982,6 +1026,12 @@ export function ServiceTelemetrySidebar({
                         : 'Projected usage exceeds 90% of volume capacity.'}
                   </div>
                 )}
+              {queueDiskProjection.hasQueue && onOpenQueueManager && (
+                <div className="mt-2.5 pt-2 border-t border-crt-border flex items-center justify-between gap-2 text-[11px] font-mono text-crt-phosphor">
+                  <span>Click After Queue to open Queue Manager</span>
+                  <ArrowUpRight className="h-3 w-3 shrink-0" />
+                </div>
+              )}
             </>
           )}
         </div>

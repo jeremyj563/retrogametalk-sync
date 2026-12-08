@@ -521,6 +521,18 @@ export function DownloadQueueDrawer({
                   </span>
                 </>
               )}
+              {status.activeRun &&
+                status.runProgress?.scope === 'queue' &&
+                status.runProgress.processed > 0 && (
+                  <>
+                    <span aria-hidden="true">·</span>
+                    <span
+                      title={`Run #${status.activeRun.id} started with ${status.runProgress.total.toLocaleString()} games: ${status.runProgress.processed.toLocaleString()} completed + ${totalCount.toLocaleString()} remaining in queue`}
+                    >
+                      {status.runProgress.processed.toLocaleString()} done this run
+                    </span>
+                  </>
+                )}
               {data && data.estimatedRemainingBytes > 0 && (
                 <>
                   <span aria-hidden="true">·</span>

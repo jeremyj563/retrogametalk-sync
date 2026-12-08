@@ -15,7 +15,9 @@ import { CatalogPanel } from './components/CatalogPanel';
 import { CrtDisplayControl } from './components/CrtDisplayControl';
 import { DeviceExportPanel } from './components/DeviceExportPanel';
 import { DevicesFleetDrawer } from './components/DevicesFleetDrawer';
+import { DownloadQueueDrawer } from './components/DownloadQueueDrawer';
 import { EphemeralFloatingToast } from './components/EphemeralNotice';
+import { GameDetailDrawer } from './components/GameDetailDrawer';
 import { HeaderSoundDeck } from './components/HeaderSoundDeck';
 import { IdentifyDeviceModal } from './components/IdentifyDeviceModal';
 import { LivingNavIcon } from './components/LivingNavIcon';
@@ -29,7 +31,10 @@ import { SyncRulesPanel } from './components/SyncRulesPanel';
 import { SystemSettingsPanel } from './components/SystemSettingsPanel';
 import { TrophyCaseDrawer } from './components/TrophyCaseDrawer';
 import { TrophyToastStack } from './components/TrophyToastStack';
-import { useBulkStorageInstaller } from './hooks/useBulkStorageInstaller';
+import {
+  type BulkInstallKnownItemMeta,
+  useBulkStorageInstaller,
+} from './hooks/useBulkStorageInstaller';
 import { useSoundtrackPlayer } from './hooks/useSoundtrackPlayer';
 import {
   computeOperatorRank,
@@ -85,15 +90,19 @@ import type {
   ConfigPanelHandle,
   ConfigPatchPayload,
   ConfigSectionTarget,
+  EvictLocalFilesResult,
   LogLevel,
   NavSection,
   OutdatedInstalledSummary,
+  RepositoryItemRecord,
   ScraperConfigPublic,
   ServiceStatusSnapshot,
   SyncPreflightSummary,
   SyncRunRecord,
   SyncScope,
 } from './types';
+import { resolveItemDeviceInstallState } from './utils/deviceInstallView';
+import { isFileSystemAccessSupported } from './utils/sdCardFs';
 import {
   fetchAchievementsSnapshot,
   loadAchievementsQuietMode,
@@ -503,6 +512,9 @@ export default function App() {
     nonce: number;
   } | null>(null);
   const [devicesDrawerOpen, setDevicesDrawerOpen] = useState(false);
+  const [queueManagerOpen, setQueueManagerOpen] = useState(false);
+  const [queueInspectItem, setQueueInspectItem] = useState<RepositoryItemRecord | null>(null);
+  const queueInspectReqSeqRef = useRef(0);
   const [selectedScope, setSelectedScope] = useState<SyncScope>(() => loadInitialSyncScope());
   const [dryRunEnabled, setDryRunEnabled] = useState<boolean>(() => loadInitialDryRunEnabled());
   const [crtSettings, setCrtSettings] = useState<CrtDisplaySettings>(() =>
@@ -2231,6 +2243,105 @@ export default function App() {
     commitNavigation('monitor', null, { openFailedQueue: true });
   }, [section, configDirty.isDirty, commitNavigation]);
 
+  const handleOpenQueueManager = useCallback(() => {
+    setQueueManagerOpen(true);
+  }, []);
+
+  const handleInspectQueueItem = useCallback(async (itemId: number) => {
+    if (!Number.isInteger(itemId) || itemId <= 0) return;
+    const reqId = ++queueInspectReqSeqRef.current;
+    try {
+      const res = await fetch(`/api/items/${itemId}`);
+      if (!res.ok) return;
+      const data = (await res.json()) as { item?: RepositoryItemRecord };
+      if (reqId === queueInspectReqSeqRef.current && data.item) {
+        setQueueInspectItem(data.item);
+      }
+    } catch {
+      // Ignore transient network errors while inspecting a queued game
+    }
+  }, []);
+
+  const handleCloseQueueInspectItem = useCallback(() => {
+    queueInspectReqSeqRef.current += 1;
+    setQueueInspectItem(null);
+  }, []);
+
+  useEffect(() => {
+    if (!queueInspectItem) return;
+    let cancelled = false;
+    const targetId = queueInspectItem.id;
+    void (async () => {
+      try {
+        const res = await fetch(`/api/items/${targetId}`);
+        if (cancelled) return;
+        if (res.status === 404) {
+          setQueueInspectItem((current) => (current?.id === targetId ? null : current));
+          return;
+        }
+        if (!res.ok) return;
+        const data = (await res.json()) as { item?: RepositoryItemRecord };
+        if (!cancelled && data.item) {
+          setQueueInspectItem((current) => (current?.id === targetId ? data.item! : current));
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [catalogRevision, queueInspectItem?.id]);
+
+  const handleDeleteQueueInspectItem = useCallback(
+    async (id: number) => {
+      const res = await fetch('/api/items', {
+        method: 'DELETE',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'RetroGameTalkSync',
+        },
+        body: JSON.stringify({ ids: [id] }),
+      });
+      if (res.ok) {
+        handleCloseQueueInspectItem();
+        await loadInitialData();
+      }
+    },
+    [handleCloseQueueInspectItem, loadInitialData],
+  );
+
+  const handleEvictQueueInspectLocalFiles = useCallback(
+    async (
+      id: number,
+      options?: { ignoreInSync?: boolean },
+    ): Promise<EvictLocalFilesResult> => {
+      const res = await fetch('/api/items/evict-files', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'RetroGameTalkSync',
+        },
+        body: JSON.stringify({
+          ids: [id],
+          ignoreInSync: Boolean(options?.ignoreInSync),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as EvictLocalFilesResult & {
+        error?: string;
+      };
+      if (!res.ok) {
+        throw new Error(data.error || `Failed to remove local files (HTTP ${res.status})`);
+      }
+      if (Array.isArray(data.items) && data.items[0]) {
+        setQueueInspectItem((current) => (current?.id === id ? data.items[0] : current));
+      }
+      await loadInitialData();
+      return data;
+    },
+    [loadInitialData],
+  );
+
   const handleUpdateOutdatedOnDevice = useCallback(async () => {
     if (bulkInstaller.isBusy && !bulkInstaller.canAppendToQueue) {
       bulkInstaller.openModal();
@@ -2833,6 +2944,7 @@ export default function App() {
                 sseConnected={sseConnected}
                 onReclaimSpaceInCatalog={handleOpenReclaimSpaceInCatalog}
                 onOpenFailedQueue={handleOpenFailedQueue}
+                onOpenQueueManager={handleOpenQueueManager}
               />
             )}
 
@@ -2933,6 +3045,7 @@ export default function App() {
                   onPauseQueueAutoResume={handlePauseQueueAutoResume}
                   onClearDownloadQueue={handleClearDownloadQueue}
                   onViewQueuedInCatalog={handleViewQueuedInCatalog}
+                  onOpenQueueManager={handleOpenQueueManager}
                   onReclaimSpaceInCatalog={handleOpenReclaimSpaceInCatalog}
                   onRetryItem={handleRetryItem}
                   onRetryAllFailed={handleRetryAllFailed}
@@ -2950,6 +3063,7 @@ export default function App() {
                   activeRetryItemId={activeRetryItemId}
                   filterPreset={catalogPresetIntent}
                   onOpenDevicesDrawer={() => setDevicesDrawerOpen(true)}
+                  onOpenQueueManager={handleOpenQueueManager}
                   onRetryItem={handleRetryItem}
                   onQueueDownload={handleQueueDownload}
                   onResumeDownloadQueue={handleResumeDownloadQueue}
@@ -2976,6 +3090,7 @@ export default function App() {
                   onStartCatalogIndex={handleStartCatalogIndex}
                   onStopCatalogIndex={handleStopCatalogIndex}
                   onPreviewRuleMatchesInCatalog={() => handleOpenRuleMatchesInCatalog(false)}
+                  onOpenQueueManager={handleOpenQueueManager}
                   onNavigateToAuth={() => requestSectionChange('settings', 'auth')}
                 />
               )}
@@ -3047,6 +3162,128 @@ export default function App() {
         }}
         onClose={() => setDevicesDrawerOpen(false)}
       />
+
+      {/* Global Download Queue Manager Slide-Over Drawer (accessible from every screen) */}
+      {status && (
+        <DownloadQueueDrawer
+          open={queueManagerOpen}
+          status={status}
+          catalogRevision={catalogRevision}
+          hasNestedDetailOpen={Boolean(queueInspectItem)}
+          onClose={() => setQueueManagerOpen(false)}
+          onInspectItem={handleInspectQueueItem}
+          onRefreshStatus={loadInitialData}
+        />
+      )}
+
+      {/* Nested Game Detail Drawer for inspecting releases clicked inside the global Queue Manager */}
+      {status && config && (() => {
+        const inspectTransfers: ActiveTransferState[] = queueInspectItem
+          ? (status.activeTransfers && status.activeTransfers.length > 0
+              ? status.activeTransfers
+              : status.activeTransfer
+                ? [status.activeTransfer]
+                : []
+            ).filter((t) => t.itemId === queueInspectItem.id)
+          : [];
+        const mountedDeviceName =
+          bulkInstaller.activeDeviceName || bulkInstaller.sdRootHandle?.name || null;
+        const inspectInstallState = queueInspectItem
+          ? resolveItemDeviceInstallState(
+              queueInspectItem.id,
+              bulkInstaller.job,
+              bulkInstaller.metrics,
+              mountedDeviceName,
+            )
+          : null;
+        const inspectMetaMap = new Map<number, BulkInstallKnownItemMeta>();
+        if (queueInspectItem) {
+          inspectMetaMap.set(queueInspectItem.id, {
+            title: queueInspectItem.title,
+            systemName: queueInspectItem.systemName,
+            previousInstalledFilename: queueInspectItem.installedFilename,
+          });
+        }
+        const inspectSmartCtx = { syncIncludeTags: config.allowedReleaseTypes };
+        const fsSupported = isFileSystemAccessSupported().supported;
+        return (
+          <GameDetailDrawer
+            item={queueInspectItem}
+            activeRun={Boolean(status.activeRun)}
+            activeRunRecord={status.activeRun}
+            activeTransfer={inspectTransfers[0] ?? null}
+            activeTransfers={inspectTransfers}
+            canSync={Boolean(status.auth.hasCompletedLogin)}
+            retryingItem={activeRetryItemId === queueInspectItem?.id}
+            mountedDeviceName={mountedDeviceName}
+            mountedDeviceId={bulkInstaller.activeDeviceProfile?.id ?? null}
+            isInstallingToDevice={Boolean(inspectInstallState?.isActive)}
+            isAnotherDeviceInstallBusy={Boolean(
+              bulkInstaller.isBusy &&
+                !bulkInstaller.canAppendToQueue &&
+                !inspectInstallState?.isActive,
+            )}
+            canQueueDeviceInstall={Boolean(
+              bulkInstaller.canAppendToQueue && !inspectInstallState?.isActive,
+            )}
+            deviceInstallState={inspectInstallState}
+            uninstallingFromDevice={Boolean(
+              queueInspectItem && bulkInstaller.uninstallingItemIds.has(queueInspectItem.id),
+            )}
+            onClose={handleCloseQueueInspectItem}
+            onItemUpdated={(updated) => setQueueInspectItem(updated)}
+            onRetryItem={handleRetryItem}
+            onQueueDownload={(ids) => handleQueueDownload({ ids })}
+            onExpressInstallToDevice={(id) => {
+              if (bulkInstaller.isBusy && !bulkInstaller.canAppendToQueue) {
+                if (bulkInstaller.job?.itemIds.includes(id)) {
+                  bulkInstaller.openModal();
+                }
+                return;
+              }
+              if (bulkInstaller.sdRootHandle || fsSupported) {
+                void bulkInstaller.startExpressInstall([id], inspectSmartCtx, inspectMetaMap);
+              } else {
+                void bulkInstaller.openReviewQueue([id], inspectSmartCtx, inspectMetaMap);
+              }
+            }}
+            onUpgradeOnDevice={(id) => {
+              if (bulkInstaller.isBusy && !bulkInstaller.canAppendToQueue) {
+                if (bulkInstaller.job?.itemIds.includes(id)) {
+                  bulkInstaller.openModal();
+                }
+                return;
+              }
+              if (bulkInstaller.sdRootHandle || fsSupported) {
+                void bulkInstaller.upgradeOutdatedItems([id], inspectSmartCtx, inspectMetaMap);
+              } else {
+                void bulkInstaller.openReviewQueue([id], inspectSmartCtx, inspectMetaMap);
+              }
+            }}
+            onExportToSdCard={(id) => {
+              void bulkInstaller.openReviewQueue([id], inspectSmartCtx, inspectMetaMap);
+            }}
+            onUninstallFromDevice={async (targetItem) => {
+              const res = await bulkInstaller.uninstallItemsFromMountedDevice([targetItem]);
+              if (res.uninstalledCount > 0) {
+                const updated = res.updatedItems.find((row) => row.id === targetItem.id);
+                if (updated) {
+                  setQueueInspectItem((current) =>
+                    current?.id === targetItem.id ? updated : current,
+                  );
+                }
+                await loadInitialData();
+              }
+              return res;
+            }}
+            onCancelDeviceInstall={bulkInstaller.cancelInstall}
+            onDismissDeviceInstall={bulkInstaller.dismissJob}
+            onViewDeviceInstallQueue={bulkInstaller.openModal}
+            onEvictLocalFiles={handleEvictQueueInspectLocalFiles}
+            onDeleteItem={handleDeleteQueueInspectItem}
+          />
+        );
+      })()}
 
       {/* Identify / Link Unmarked Storage Device Modal */}
       <IdentifyDeviceModal installer={bulkInstaller} />

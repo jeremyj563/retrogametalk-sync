@@ -22,6 +22,7 @@ import {
   Layers,
   LayoutGrid,
   List,
+  ListChecks,
   Loader2,
   Pause,
   Pencil,
@@ -151,6 +152,7 @@ interface CatalogPanelProps {
     nonce: number;
   } | null;
   onOpenDevicesDrawer?: () => void;
+  onOpenQueueManager?: () => void;
   onRetryItem: (itemId: number, fileId?: number, options?: { dryRun?: boolean }) => Promise<void>;
   onQueueDownload?: (payload: {
     ids?: number[];
@@ -584,6 +586,7 @@ export function CatalogPanel({
   activeRetryItemId = null,
   filterPreset = null,
   onOpenDevicesDrawer,
+  onOpenQueueManager,
   onRetryItem,
   onQueueDownload,
   onResumeDownloadQueue,
@@ -4777,10 +4780,22 @@ export function CatalogPanel({
                         ? 'Auto-Resume Paused'
                         : 'Paused Queue'}
                   </span>
-                  <span className="text-crt-text tabular-nums">
-                    {status.totals.queuedItems.toLocaleString()} release
-                    {status.totals.queuedItems === 1 ? '' : 's'} waiting
-                  </span>
+                  {onOpenQueueManager ? (
+                    <button
+                      type="button"
+                      onClick={onOpenQueueManager}
+                      title="Open Download Queue Manager to inspect, promote, or remove waiting releases"
+                      className="text-crt-text hover:text-crt-phosphor hover:underline underline-offset-2 tabular-nums cursor-pointer transition-colors text-left"
+                    >
+                      {status.totals.queuedItems.toLocaleString()} release
+                      {status.totals.queuedItems === 1 ? '' : 's'} waiting
+                    </button>
+                  ) : (
+                    <span className="text-crt-text tabular-nums">
+                      {status.totals.queuedItems.toLocaleString()} release
+                      {status.totals.queuedItems === 1 ? '' : 's'} waiting
+                    </span>
+                  )}
                   <span className="text-crt-muted hidden md:inline tabular-nums">
                     {isScheduled
                       ? `· ${causeLabel} — resuming in ${formatAutoResumeDuration(remainingMs)}${attemptSuffix}`
@@ -4858,6 +4873,17 @@ export function CatalogPanel({
                         <Pause className="h-3 w-3 shrink-0" />
                       )}
                       <span>Pause</span>
+                    </button>
+                  )}
+                  {onOpenQueueManager && (
+                    <button
+                      type="button"
+                      onClick={onOpenQueueManager}
+                      title="Inspect, filter, promote, or remove items in the download queue"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-mono border border-crt-phosphor/55 bg-crt-bg text-crt-text hover:text-crt-phosphor hover:border-crt-phosphor rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+                    >
+                      <ListChecks className="h-3 w-3 shrink-0" />
+                      <span>Manage Queue ({status.totals.queuedItems.toLocaleString()})</span>
                     </button>
                   )}
                   <button

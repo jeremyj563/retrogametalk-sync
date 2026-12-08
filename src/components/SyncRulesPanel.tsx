@@ -86,6 +86,7 @@ interface SyncRulesPanelProps {
   ) => Promise<void>;
   onStopCatalogIndex?: () => Promise<void>;
   onPreviewRuleMatchesInCatalog?: () => void;
+  onOpenQueueManager?: () => void;
   onNavigateToAuth?: () => void;
 }
 
@@ -132,6 +133,7 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
       onStartCatalogIndex,
       onStopCatalogIndex,
       onPreviewRuleMatchesInCatalog,
+      onOpenQueueManager,
       onNavigateToAuth,
     },
     ref,
@@ -1185,9 +1187,23 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
                     <span aria-hidden="true" className="text-crt-muted">{' · '}</span>
                     <span className="text-crt-muted">
                       {preflight.pendingDownloadCount.toLocaleString()} pending
-                      {preflight.queuedCount > 0
-                        ? ` · ${preflight.queuedCount.toLocaleString()} queued`
-                        : ''}
+                      {preflight.queuedCount > 0 && (
+                        <>
+                          {' · '}
+                          {onOpenQueueManager ? (
+                            <button
+                              type="button"
+                              onClick={onOpenQueueManager}
+                              title="Open Download Queue Manager"
+                              className="text-crt-text hover:text-crt-phosphor hover:underline underline-offset-2 cursor-pointer transition-colors"
+                            >
+                              {preflight.queuedCount.toLocaleString()} queued
+                            </button>
+                          ) : (
+                            <span>{preflight.queuedCount.toLocaleString()} queued</span>
+                          )}
+                        </>
+                      )}
                     </span>
                   </>
                 )}

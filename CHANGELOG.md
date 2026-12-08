@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.62.1] - 2026-12-07
+
+- Reconciled overall download queue progress counters and made every queue reference across the app open the **Download Queue Manager** immediately:
+  - **Exact Queue Run Progress Accounting (`orchestrator.ts`, `DownloadQueueDrawer.tsx`)**: Incremented download queue run completion progress only when each release finishes (instead of when a worker picks it up) and decremented the run's batch total when an actively downloading item is canceled mid-run, ensuring `completed + remaining in queue = batch total` at every point in a run; added a `done this run` indicator in the Queue Manager subtitle during active runs.
+  - **App-Wide Clickable Queue References (`App.tsx`, `OverviewPanel.tsx`, `ServiceTelemetrySidebar.tsx`, `CatalogPanel.tsx`, `SyncRulesPanel.tsx`)**: Lifted `DownloadQueueDrawer` (and nested `GameDetailDrawer` inspection) globally to `App.tsx` and wired every queue mention — Sync header (`Download Queue`), remaining size (`~X TB left`), overall queue progress (`Overall queue progress` and `X of Y games`), paused queue waiting counts, Sync Rule Readiness (`X queued`), Local Archive Footprint (`After queue`), left sidebar (`After Queue` / `Download Queue`), Catalog paused queue banner, and Sync Rules Scope (`X queued`) — to open the Queue Manager in one click.
+
 ## [1.62.0] - 2026-12-07
 
 - Added a **Download Queue Manager** drawer on the **Sync** screen and expanded **Catalog** bulk queue & Auto-Sync override controls for managing multi-thousand-game download queues:

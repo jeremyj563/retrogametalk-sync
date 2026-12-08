@@ -253,6 +253,8 @@ test('orchestrator.promoteQueuedItems and cancelCatalogItemDownloads update live
     priorityDownloadQueueSet: Set<number>;
     pendingDownloadQueueIds: number[];
     pendingDownloadQueueSet: Set<number>;
+    activeDownloadQueueTotal: number;
+    activeRunProgress: { processed: number; total: number; scope: 'queue' | 'system'; systemName: string | null } | null;
     itemAbortControllers: Map<number, Set<AbortController>>;
     activeTransfers: Map<string, { itemId: number; localPath: string; bytesReceived: number; totalBytes: number; bytesPerSec: number }>;
   };
@@ -260,6 +262,8 @@ test('orchestrator.promoteQueuedItems and cancelCatalogItemDownloads update live
   internal.inFlightDownloadIds.add(activeItem.id);
   internal.pendingDownloadQueueIds = [q1.id, q2.id];
   internal.pendingDownloadQueueSet = new Set([q1.id, q2.id]);
+  internal.activeDownloadQueueTotal = 3;
+  internal.activeRunProgress = { processed: 0, total: 3, scope: 'queue', systemName: null };
   internal.itemAbortControllers.set(activeItem.id, new Set([controller]));
   internal.activeTransfers.set(`worker-${activeItem.id}`, {
     itemId: activeItem.id,
@@ -284,6 +288,10 @@ test('orchestrator.promoteQueuedItems and cancelCatalogItemDownloads update live
   assert.equal(bulkRes.activeCanceledCount, 1);
   assert.equal(bulkRes.removedPartialFiles, 1);
   assert.equal(bulkRes.ignoredInSyncCount, 0);
+  // Both canceled active and canceled pending items drop out of activeDownloadQueueTotal (3 -> 1)
+  assert.equal(internal.activeDownloadQueueTotal, 1);
+  assert.equal(internal.activeRunProgress?.total, 1);
+  assert.equal(internal.activeRunProgress?.processed, 0);
   assert.equal(fs.existsSync(partPath), false);
   assert.equal(fs.existsSync(metaPath), false);
   assert.equal(getRepositoryItemById(activeItem.id)?.status, 'available');
@@ -299,6 +307,7 @@ test('orchestrator.promoteQueuedItems and cancelCatalogItemDownloads update live
   assert.equal(ignoreRes.ignoredInSyncCount, 1);
   assert.equal(getRepositoryItemById(q2.id)?.syncOverride, 'ignore');
   assert.equal(internal.priorityDownloadQueueIds.length, 0);
+  assert.equal(internal.activeDownloadQueueTotal, 0);
 });
 
 test('catalogSelection tracks queuedOrDownloadingIds and queuedOnlyIds across active and paused queue states', async () => {

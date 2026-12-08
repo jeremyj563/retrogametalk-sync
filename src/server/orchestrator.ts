@@ -2234,20 +2234,25 @@ export class ScraperOrchestrator extends EventEmitter {
       }
     }
 
-    if (removedFromDownloadQueue && this.activeDownloadQueueTotal > 0) {
-      const floor = Math.max(0, this.activeRunProgress?.processed ?? 0);
-      this.activeDownloadQueueTotal = Math.max(floor, this.activeDownloadQueueTotal - 1);
-      if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
-        this.setRunProgress(
-          this.activeRunProgress.processed,
-          this.activeDownloadQueueTotal,
-          'queue',
-          null,
-        );
-      }
+    if (removedFromDownloadQueue) {
+      this.decrementActiveDownloadQueueTotal(1);
     }
 
     return removedFromDownloadQueue || removedFromRetryQueue;
+  }
+
+  private decrementActiveDownloadQueueTotal(count: number): void {
+    if (count <= 0 || this.activeDownloadQueueTotal <= 0) return;
+    const floor = Math.max(0, this.activeRunProgress?.processed ?? 0);
+    this.activeDownloadQueueTotal = Math.max(floor, this.activeDownloadQueueTotal - count);
+    if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
+      this.setRunProgress(
+        this.activeRunProgress.processed,
+        this.activeDownloadQueueTotal,
+        'queue',
+        null,
+      );
+    }
   }
 
   private async abortAndDrainItemTransfers(
@@ -2377,6 +2382,7 @@ export class ScraperOrchestrator extends EventEmitter {
     const root = path.resolve(cfg.downloadDir);
     const ignoreInSync = options?.ignoreInSync === true;
 
+    const wasInFlightDownload = this.inFlightDownloadIds.has(itemId);
     const removedFromQueue = this.removeItemFromPendingQueues(itemId);
     const wasQueued =
       removedFromQueue ||
@@ -2387,6 +2393,9 @@ export class ScraperOrchestrator extends EventEmitter {
       itemId,
       'canceled',
     );
+    if (wasInFlightDownload) {
+      this.decrementActiveDownloadQueueTotal(1);
+    }
 
     const candidatePaths = new Set<string>(activeLocalPaths);
     for (const f of existing.files) {
@@ -2655,27 +2664,20 @@ export class ScraperOrchestrator extends EventEmitter {
       });
     }
 
-    if (removedFromDownloadQueueCount > 0 && this.activeDownloadQueueTotal > 0) {
-      const floor = Math.max(0, this.activeRunProgress?.processed ?? 0);
-      this.activeDownloadQueueTotal = Math.max(
-        floor,
-        this.activeDownloadQueueTotal - removedFromDownloadQueueCount,
-      );
-      if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
-        this.setRunProgress(
-          this.activeRunProgress.processed,
-          this.activeDownloadQueueTotal,
-          'queue',
-          null,
-        );
-      }
+    if (removedFromDownloadQueueCount > 0) {
+      this.decrementActiveDownloadQueueTotal(removedFromDownloadQueueCount);
     }
 
     // 2. Abort & drain any actively downloading items among target IDs
     const activeTargetIds: number[] = [];
+    let inFlightDownloadCanceledCount = 0;
     for (const id of validIds) {
+      const isInFlightDownload = this.inFlightDownloadIds.has(id);
+      if (isInFlightDownload) {
+        inFlightDownloadCanceledCount += 1;
+      }
       const hasTransfer =
-        this.inFlightDownloadIds.has(id) ||
+        isInFlightDownload ||
         this.inFlightRetryItemIds.has(id) ||
         (this.itemAbortControllers.get(id)?.size ?? 0) > 0 ||
         (this.itemTransferPromises.get(id)?.size ?? 0) > 0 ||
@@ -2683,6 +2685,9 @@ export class ScraperOrchestrator extends EventEmitter {
       if (hasTransfer) {
         activeTargetIds.push(id);
       }
+    }
+    if (inFlightDownloadCanceledCount > 0) {
+      this.decrementActiveDownloadQueueTotal(inFlightDownloadCanceledCount);
     }
 
     const candidatePartialPaths = new Set<string>();
@@ -5696,7 +5701,7 @@ export class ScraperOrchestrator extends EventEmitter {
         this.client.setPersistedLastAuthenticatedAt(ts);
       }
 
-      let processedReleases = 0;
+      let completedReleases = 0;
       const hasQueuedWork = (): boolean =>
         this.priorityDownloadQueueIds.length > 0 || this.pendingDownloadQueueIds.length > 0;
       const takeNextQueuedItem = (): number | undefined => {
@@ -5757,11 +5762,10 @@ export class ScraperOrchestrator extends EventEmitter {
               }
             }
 
-            processedReleases += 1;
-            const liveQueueTotal = Math.max(processedReleases, this.activeDownloadQueueTotal);
+            const liveQueueTotal = Math.max(completedReleases, this.activeDownloadQueueTotal);
             this.setActiveSyncItemFromRecord(item);
-            this.setRunProgress(processedReleases, liveQueueTotal, 'queue', null);
-            this.currentPhase = `Queue (${processedReleases}/${liveQueueTotal}): ${item.systemName} / ${item.title}`;
+            this.setRunProgress(completedReleases, liveQueueTotal, 'queue', null);
+            this.currentPhase = `Queue (${completedReleases}/${liveQueueTotal}): ${item.systemName} / ${item.title}`;
             this.emitStatus();
 
             try {
@@ -5816,6 +5820,12 @@ export class ScraperOrchestrator extends EventEmitter {
               }
               runLogger('error', `Download failed for ${item.title}: ${errMsg}`, item.remoteUrl);
               this.emitCatalogUpdated('file_failed', item.id);
+            }
+
+            if (!signal.aborted && this.getItemCancelReason(item.id) === null) {
+              completedReleases += 1;
+              const updatedQueueTotal = Math.max(completedReleases, this.activeDownloadQueueTotal);
+              this.setRunProgress(completedReleases, updatedQueueTotal, 'queue', null);
             }
 
             this.activeRun = updateSyncRun(run.id, {
