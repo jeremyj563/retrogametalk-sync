@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.63.0] - 2026-12-07
+
+- Added a **Ready to Queue** Catalog status filter and clickable **View list** preview inside **Download Filtered**:
+  - **1-to-1 Queueable Filter & Disjunctive Facet (`db.ts`, `catalogDownloadFilter.ts`)**: Added `status=ready_to_queue` support to `queryRepositoryItems` and `queryRepositoryItemIds` (plus live disjunctive `facets.counts.statuses.ready_to_queue`) matching the exact `Download Filtered (N)` set across active queues (`available`, `failed`, `partial`), paused queues (`includePausedQueued`), and Sync Rules partial mirror coverage.
+  - **Catalog Status Dropdown & Confirmation Strip Preview (`CatalogPanel.tsx`)**: Added **Ready to Queue (Not Queued)** as the top option in the Catalog **Status** dropdown and turned the queueable count in the **Download Filtered** confirmation strip into a clickable **View list** action that filters the catalog directly to those exact games before queueing (along with a clickable **already queued skipped** link to open the Queue Manager).
+
 ## [1.62.2] - 2026-12-07
 
 - Eliminated multi-second Node.js event-loop stalls (`6.5s–14.5s`) that caused Kubernetes `/healthz` and `/readyz` probe timeouts and false-positive `STORAGE_PROBE_TIMEOUT` (`503`) flaps during concurrent catalog indexing ("Update Targets") and large download queues:

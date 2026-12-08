@@ -326,6 +326,7 @@ const VALID_STATUS_VALUES = GRANULAR_STATUS_VALUES;
 const VALID_VIEW_MODES = new Set(['catalog', 'stats', 'filesystem']);
 
 const STATUS_LABELS: Record<string, string> = {
+  ready_to_queue: 'Ready to Queue',
   needs_retry: 'Needs Attention',
   partial: 'Partial',
   failed: 'Failed',
@@ -3218,9 +3219,27 @@ export function CatalogPanel({
     [downloadedFilter],
   );
 
+  const isViewingReadyToQueueOnly =
+    statuses.length === 1 && statuses[0] === 'ready_to_queue';
+
+  const handleFilterToReadyToQueue = useCallback(() => {
+    setStatuses(['ready_to_queue']);
+    if (downloadedFilter === 'only') {
+      setDownloadedFilter('all');
+    }
+    setFilteredDownloadConfirm((prev) =>
+      prev.open ? { ...prev, open: false, error: null } : prev,
+    );
+  }, [downloadedFilter]);
+
   const statusOptions = useMemo<FilterDropdownOption[]>(() => {
     const counts = facets.counts?.statuses;
     const base: FilterDropdownOption[] = [
+      {
+        value: 'ready_to_queue',
+        label: 'Ready to Queue (Not Queued)',
+        count: counts ? (counts.ready_to_queue ?? 0) : undefined,
+      },
       {
         value: 'needs_retry',
         label: 'Needs Attention (Failed & Partial)',
@@ -5019,10 +5038,28 @@ export function CatalogPanel({
                           </span>
                         ) : (
                           <div className="font-mono text-crt-text tabular-nums flex flex-wrap items-center gap-x-2 gap-y-1">
-                            <span className="text-crt-phosphor font-semibold">
-                              {filteredDownloadConfirm.queueableIds.length.toLocaleString()} un-downloaded release
-                              {filteredDownloadConfirm.queueableIds.length === 1 ? '' : 's'}
-                            </span>
+                            {isViewingReadyToQueueOnly ? (
+                              <span className="inline-flex items-center gap-1.5">
+                                <span className="text-crt-phosphor font-semibold">
+                                  {filteredDownloadConfirm.queueableIds.length.toLocaleString()} ready to queue
+                                </span>
+                                <span className="text-crt-muted">(shown below)</span>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={handleFilterToReadyToQueue}
+                                title={`Filter the catalog below to show only these ${filteredDownloadConfirm.queueableIds.length.toLocaleString()} games ready to queue`}
+                                className="inline-flex items-center gap-1.5 text-crt-phosphor font-semibold hover:brightness-125 transition-colors cursor-pointer group"
+                              >
+                                <span className="underline decoration-crt-phosphor/60 decoration-dotted underline-offset-2 group-hover:decoration-solid">
+                                  {filteredDownloadConfirm.queueableIds.length.toLocaleString()} ready to queue
+                                </span>
+                                <span className="text-[10px] uppercase tracking-wider px-1.5 py-0.5 rounded border border-crt-phosphor/45 bg-crt-phosphor/10 group-hover:bg-crt-phosphor/20">
+                                  View list
+                                </span>
+                              </button>
+                            )}
                             {filteredDownloadConfirm.estimatedQueueBytes > 0 && (
                               <>
                                 <span aria-hidden="true" className="text-crt-muted">·</span>
@@ -5032,9 +5069,20 @@ export function CatalogPanel({
                             {filteredDownloadConfirm.alreadyQueuedCount > 0 && (
                               <>
                                 <span aria-hidden="true" className="text-crt-muted">·</span>
-                                <span className="text-crt-muted">
-                                  {filteredDownloadConfirm.alreadyQueuedCount.toLocaleString()} already queued skipped
-                                </span>
+                                {onOpenQueueManager ? (
+                                  <button
+                                    type="button"
+                                    onClick={onOpenQueueManager}
+                                    title="Open Queue Manager to inspect queued downloads"
+                                    className="text-crt-muted hover:text-crt-phosphor underline decoration-dotted underline-offset-2 transition-colors cursor-pointer"
+                                  >
+                                    {filteredDownloadConfirm.alreadyQueuedCount.toLocaleString()} already queued skipped
+                                  </button>
+                                ) : (
+                                  <span className="text-crt-muted">
+                                    {filteredDownloadConfirm.alreadyQueuedCount.toLocaleString()} already queued skipped
+                                  </span>
+                                )}
                               </>
                             )}
                             {filteredDownloadConfirm.alreadyDownloadedCount > 0 && (

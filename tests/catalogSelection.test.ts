@@ -207,6 +207,110 @@ test('queryRepositoryItems returns exact queueableFiltered count and queryReposi
     assert.equal(idsRes.alreadyQueuedIds.length, 2); // queued, downloading
     assert.equal(idsRes.alreadyQueuedCount, 2);
     assert.equal(idsRes.alreadyDownloadedCount, 2);
+
+    // Status facet exposes ready_to_queue count matching queueableFiltered 1-to-1
+    assert.equal(allRes.facets.counts?.statuses?.ready_to_queue, 3);
+
+    // Filtering by status=ready_to_queue isolates ONLY the 3 unqueued queueable games (available, failed, partial)
+    const readyRes = db.queryRepositoryItems({ system: 'game-gear', status: ['ready_to_queue'] });
+    assert.equal(readyRes.total, 3);
+    assert.equal(readyRes.facets.counts?.queueableFiltered, 3);
+    assert.equal(readyRes.facets.counts?.statuses?.ready_to_queue, 3);
+    assert.deepEqual(
+      readyRes.items.map((item) => item.status).sort(),
+      ['available', 'failed', 'partial'],
+    );
+    const readyIdsRes = db.queryRepositoryItemIds({ system: 'game-gear', status: ['ready_to_queue'] });
+    assert.equal(readyIdsRes.total, 3);
+    assert.deepEqual(
+      [...readyIdsRes.ids].sort((a, b) => a - b),
+      [...idsRes.queueableIds].sort((a, b) => a - b),
+    );
+
+    // When download worker is idle (includePausedQueued: true), paused queued item is also included in ready_to_queue
+    const pausedReadyRes = db.queryRepositoryItems({
+      system: 'game-gear',
+      status: ['ready_to_queue'],
+      includePausedQueued: true,
+    });
+    assert.equal(pausedReadyRes.total, 4);
+    assert.equal(pausedReadyRes.facets.counts?.queueableFiltered, 4);
+    assert.equal(pausedReadyRes.facets.counts?.statuses?.ready_to_queue, 4);
+    assert.deepEqual(
+      pausedReadyRes.items.map((item) => item.status).sort(),
+      ['available', 'failed', 'partial', 'queued'],
+    );
+    const pausedReadyIds = db.queryRepositoryItemIds({
+      system: 'game-gear',
+      status: ['ready_to_queue'],
+      includePausedQueued: true,
+    });
+    assert.equal(pausedReadyIds.total, 4);
+    assert.equal(pausedReadyIds.queueableIds.length, 4);
+
+    // Disjunctive status facet preserves ready_to_queue count even when viewing another status (e.g. queued)
+    const queuedOnlyRes = db.queryRepositoryItems({ system: 'game-gear', status: ['queued'] });
+    assert.equal(queuedOnlyRes.total, 1);
+    assert.equal(queuedOnlyRes.facets.counts?.queueableFiltered, 0);
+    assert.equal(queuedOnlyRes.facets.counts?.statuses?.ready_to_queue, 3);
+
+    // Under Sync Rules, a downloaded release with unmirrored eligible sibling files is also included in ready_to_queue
+    db.updateConfig({
+      systemFilter: 'game-gear',
+      allowedReleaseTypes: ['retail', 'hack'],
+    });
+    const downloadedRow = sqlite
+      .prepare("SELECT id FROM catalog_releases WHERE title = 'Game Gear Downloaded 1'")
+      .get() as { id: number };
+    db.upsertReleaseFile({
+      releaseId: downloadedRow.id,
+      remoteUrl: 'https://example.invalid/game-gear/item-0#rom',
+      downloadUrl: 'https://cdn.example.invalid/gg-rom.zip',
+      remotePath: 'game-gear/item-0',
+      localPath: path.join(tmpDir, 'repository', 'game-gear', 'gg-rom.zip'),
+      filename: 'gg-rom.zip',
+      fileRole: 'Retail ROM',
+      fileSizeBytes: 2048,
+      status: 'downloaded',
+      downloadedAt: now,
+    });
+    db.upsertReleaseFile({
+      releaseId: downloadedRow.id,
+      remoteUrl: 'https://example.invalid/game-gear/item-0#hack',
+      downloadUrl: 'https://cdn.example.invalid/gg-hack.zip',
+      remotePath: 'game-gear/item-0',
+      localPath: path.join(tmpDir, 'repository', 'game-gear', 'gg-hack.zip'),
+      filename: 'gg-hack.zip',
+      fileRole: 'Hack',
+      fileSizeBytes: 512,
+      status: 'available',
+    });
+    // Simulate a legacy/prior-policy downloaded release whose status remained 'downloaded' after enabling Hacks
+    sqlite
+      .prepare("UPDATE catalog_releases SET status = 'downloaded' WHERE id = ?")
+      .run(downloadedRow.id);
+
+    const syncRulesAll = db.queryRepositoryItems({ system: 'game-gear', syncRules: true });
+    assert.equal(syncRulesAll.facets.counts?.queueableFiltered, 4); // available, failed, partial + partially-mirrored downloaded
+    assert.equal(syncRulesAll.facets.counts?.statuses?.ready_to_queue, 4);
+
+    const syncRulesReady = db.queryRepositoryItems({
+      system: 'game-gear',
+      syncRules: true,
+      status: ['ready_to_queue'],
+    });
+    assert.equal(syncRulesReady.total, 4);
+    assert.equal(syncRulesReady.facets.counts?.queueableFiltered, 4);
+    assert.ok(syncRulesReady.items.some((item) => item.id === downloadedRow.id));
+
+    const syncRulesReadyIds = db.queryRepositoryItemIds({
+      system: 'game-gear',
+      syncRules: true,
+      status: ['ready_to_queue'],
+    });
+    assert.equal(syncRulesReadyIds.total, 4);
+    assert.equal(syncRulesReadyIds.queueableIds.length, 4);
+    assert.ok(syncRulesReadyIds.ids.includes(downloadedRow.id));
   } finally {
     if (prevDataDir === undefined) {
       delete process.env.DATA_DIR;

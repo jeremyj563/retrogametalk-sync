@@ -1,6 +1,7 @@
 import type { CatalogDownloadedFilter } from '../types';
 
 export const GRANULAR_STATUS_VALUES = new Set([
+  'ready_to_queue',
   'needs_retry',
   'partial',
   'failed',

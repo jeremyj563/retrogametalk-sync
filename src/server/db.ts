@@ -3642,6 +3642,7 @@ function tallyStatusFacetCountsFromRows(rows: readonly FacetCandidateRow[]): Rec
     ...raw,
     available: raw.available || 0,
     downloaded: (raw.downloaded || 0) + (raw.skipped || 0),
+    ready_to_queue: (raw.available || 0) + (raw.failed || 0) + (raw.partial || 0),
     needs_retry: (raw.failed || 0) + (raw.partial || 0),
     partial: raw.partial || 0,
     failed: raw.failed || 0,
@@ -5135,7 +5136,19 @@ function buildCatalogWhereAndOrder(
   if (rawStatuses.length > 0) {
     const expandedSet = new Set<string>();
     for (const st of rawStatuses) {
-      if (st === 'needs_retry') {
+      if (st === 'ready_to_queue') {
+        expandedSet.add('available');
+        expandedSet.add('failed');
+        expandedSet.add('partial');
+        if (params.includePausedQueued) {
+          expandedSet.add('queued');
+        }
+        if (params.syncRules) {
+          // Under Sync Rules, downloaded releases with unmirrored eligible sibling files are also queueable;
+          // refined via mirror coverage in queryRepositoryItemIds.
+          expandedSet.add('downloaded');
+        }
+      } else if (st === 'needs_retry') {
         expandedSet.add('failed');
         expandedSet.add('partial');
       } else if (st === 'downloaded') {
@@ -5244,6 +5257,8 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
     )
     .all(...args, ...orderArgs) as RuleFilterRow[];
 
+  const queueabilityOpts = { includePausedQueued: Boolean(params.includePausedQueued) };
+
   if (params.syncRules && cfg && ruleIndexMap) {
     rows = filterRuleMatchedRowsByDownloadedState(
       filterCandidateRowsBySyncRules(rows, cfg, ruleIndexMap),
@@ -5251,6 +5266,29 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
       allowedTypes,
       ruleIndexMap,
     );
+    const rawStatuses = normalizeFilterList(params.status);
+    if (rawStatuses.includes('ready_to_queue')) {
+      const explicitOtherStatuses = new Set<string>();
+      for (const st of rawStatuses) {
+        if (st === 'ready_to_queue') continue;
+        if (st === 'needs_retry') {
+          explicitOtherStatuses.add('failed');
+          explicitOtherStatuses.add('partial');
+        } else if (st === 'downloaded') {
+          explicitOtherStatuses.add('downloaded');
+          explicitOtherStatuses.add('skipped');
+        } else {
+          explicitOtherStatuses.add(st);
+        }
+      }
+      rows = rows.filter((row) => {
+        const st = String(row.status || 'available');
+        if (explicitOtherStatuses.has(st)) return true;
+        const effectiveTypes = normalizeSyncOverride(row.sync_override) === 'pin' ? [] : allowedTypes;
+        const coverage = evaluateReleaseRuleMirrorCoverage(st, ruleIndexMap.get(Number(row.id)), effectiveTypes);
+        return !coverage.fullyMirrored && (isCatalogStatusQueueable(st, queueabilityOpts) || st === 'downloaded');
+      });
+    }
   }
 
   const ids: number[] = [];
@@ -5261,8 +5299,6 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
   let estimatedQueueBytes = 0;
   let alreadyDownloadedCount = 0;
   let alreadyQueuedCount = 0;
-
-  const queueabilityOpts = { includePausedQueued: Boolean(params.includePausedQueued) };
 
   for (const row of rows) {
     const numId = Number(row.id);
@@ -5537,8 +5573,11 @@ export function queryRepositoryItems(
 
   const rawStatuses = normalizeFilterList(params.status);
   const statusFilterSet = new Set<string>();
+  let filterReadyToQueue = false;
   for (const st of rawStatuses) {
-    if (st === 'needs_retry') {
+    if (st === 'ready_to_queue') {
+      filterReadyToQueue = true;
+    } else if (st === 'needs_retry') {
       statusFilterSet.add('failed');
       statusFilterSet.add('partial');
     } else if (st === 'downloaded') {
@@ -5548,7 +5587,7 @@ export function queryRepositoryItems(
       statusFilterSet.add(st);
     }
   }
-  const hasStatusFilter = statusFilterSet.size > 0;
+  const hasStatusFilter = statusFilterSet.size > 0 || filterReadyToQueue;
 
   const hasCollectionFilter =
     params.collectionId !== undefined && Number.isInteger(params.collectionId) && params.collectionId > 0;
@@ -5641,6 +5680,7 @@ export function queryRepositoryItems(
   const languageCounts: Record<string, number> = {};
   const sourceCounts: Record<string, number> = {};
   const rawStatusCounts: Record<string, number> = {};
+  let readyToQueueStatusCount = 0;
   let downloadedYes = 0;
   let downloadedNo = 0;
   let installedYes = 0;
@@ -5672,7 +5712,7 @@ export function queryRepositoryItems(
     if (hasSystemFilter && !systemFilterSet.has(rawSystemName)) {
       failMask |= BIT_SYSTEM;
     }
-    if (hasStatusFilter && !statusFilterSet.has(status)) {
+    if (hasStatusFilter && !filterReadyToQueue && !statusFilterSet.has(status)) {
       failMask |= BIT_STATUS;
     }
     if (collectionFilterIds && !collectionFilterIds.has(rid)) {
@@ -5790,6 +5830,24 @@ export function queryRepositoryItems(
       return coverageVal;
     };
 
+    let isReadyToQueueVal: boolean | undefined;
+    const getIsReadyToQueue = (): boolean => {
+      if (isReadyToQueueVal === undefined) {
+        if (syncRulesActive) {
+          isReadyToQueueVal =
+            !getCoverage().fullyMirrored &&
+            (isCatalogStatusQueueable(status, queueabilityOpts) || status === 'downloaded');
+        } else {
+          isReadyToQueueVal = isCatalogStatusQueueable(status, queueabilityOpts);
+        }
+      }
+      return isReadyToQueueVal;
+    };
+
+    if (filterReadyToQueue && !statusFilterSet.has(status) && !getIsReadyToQueue()) {
+      failMask |= BIT_STATUS;
+    }
+
     if (syncRulesActive) {
       if (!getMatchesSyncRules()) {
         failMask |= BIT_SYNC_RULES;
@@ -5815,17 +5873,10 @@ export function queryRepositoryItems(
     // 1. Primary match (failMask === 0)
     if (failMask === 0) {
       matchedIds.push(rid);
-      if (syncRulesActive) {
-        const cov = getCoverage();
-        if (!cov.fullyMirrored) {
-          if (status === 'downloaded') {
-            incompleteRuleCoverageSet.add(rid);
-          }
-          if (isCatalogStatusQueueable(status, queueabilityOpts) || status === 'downloaded') {
-            queueableFiltered += 1;
-          }
-        }
-      } else if (isCatalogStatusQueueable(status, queueabilityOpts)) {
+      if (syncRulesActive && status === 'downloaded' && !getCoverage().fullyMirrored) {
+        incompleteRuleCoverageSet.add(rid);
+      }
+      if (getIsReadyToQueue()) {
         queueableFiltered += 1;
       }
     }
@@ -5866,6 +5917,9 @@ export function queryRepositoryItems(
 
     if ((failMask & ~BIT_STATUS) === 0 && status) {
       rawStatusCounts[status] = (rawStatusCounts[status] || 0) + 1;
+      if (getIsReadyToQueue()) {
+        readyToQueueStatusCount += 1;
+      }
     }
 
     if (membershipsByRelease && (failMask & ~BIT_COLLECTION) === 0) {
@@ -6000,6 +6054,7 @@ export function queryRepositoryItems(
     ...rawStatusCounts,
     available: rawStatusCounts.available || 0,
     downloaded: (rawStatusCounts.downloaded || 0) + (rawStatusCounts.skipped || 0),
+    ready_to_queue: readyToQueueStatusCount,
     needs_retry: (rawStatusCounts.failed || 0) + (rawStatusCounts.partial || 0),
     partial: rawStatusCounts.partial || 0,
     failed: rawStatusCounts.failed || 0,
