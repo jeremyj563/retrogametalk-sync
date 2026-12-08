@@ -569,6 +569,61 @@ export interface CancelDownloadResult {
   ignoredInSync: boolean;
 }
 
+export type DownloadQueueSort =
+  | 'queue_order'
+  | 'size_desc'
+  | 'size_asc'
+  | 'title_asc'
+  | 'newest';
+
+export interface DownloadQueueSystemFacet {
+  systemName: string;
+  count: number;
+  estimatedBytes: number;
+}
+
+export interface DownloadQueueItemRecord extends RepositoryItemRecord {
+  queueState: 'downloading' | 'queued';
+  isPriority: boolean;
+  queuePriorityAt: string | null;
+  queuePosition: number | null;
+  liveProgressPct: number | null;
+  liveBytesReceived: number | null;
+  liveTotalBytes: number | null;
+  liveBytesPerSec: number | null;
+}
+
+export interface DownloadQueuePageResult {
+  items: DownloadQueueItemRecord[];
+  total: number;
+  filteredTotal: number;
+  activeCount: number;
+  waitingCount: number;
+  priorityCount: number;
+  estimatedRemainingBytes: number;
+  filteredEstimatedBytes: number;
+  page: number;
+  pageSize: number;
+  isQueueActive: boolean;
+  systems: DownloadQueueSystemFacet[];
+}
+
+export interface BulkCancelDownloadsResult {
+  canceledCount: number;
+  canceledIds: number[];
+  activeCanceledCount: number;
+  queuedCanceledCount: number;
+  removedPartialFiles: number;
+  ignoredInSyncCount: number;
+}
+
+export interface PromoteQueueItemsResult {
+  promotedCount: number;
+  promotedIds: number[];
+  skippedActiveIds: number[];
+  skippedNotQueuedIds: number[];
+}
+
 export interface TransferSpeedSample {
   timestamp: string;
   bytesPerSec: number;

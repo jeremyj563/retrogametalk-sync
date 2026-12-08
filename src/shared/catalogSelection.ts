@@ -5,12 +5,15 @@ export interface CatalogIdsStatusPayload {
   queueableIds?: number[];
   downloadableIds?: number[];
   alreadyQueuedIds?: number[];
+  queuedOrDownloadingIds?: number[];
 }
 
 export interface CatalogSelectionSummary {
   totalSelected: number;
   queueableIds: number[];
   installableIds: number[];
+  queuedOrDownloadingIds: number[];
+  queuedOnlyIds: number[];
   alreadyDownloadedCount: number;
   alreadyQueuedCount: number;
   notYetDownloadedCount: number;
@@ -72,7 +75,10 @@ export function deriveStatusMapFromIdsPayload(
 ): Map<number, ItemStatus> {
   const queueableSet = new Set(payload.queueableIds ?? []);
   const downloadableSet = new Set(payload.downloadableIds ?? []);
-  const alreadyQueuedSet = new Set(payload.alreadyQueuedIds ?? []);
+  const alreadyQueuedSet = new Set([
+    ...(payload.alreadyQueuedIds ?? []),
+    ...(payload.queuedOrDownloadingIds ?? []),
+  ]);
   const allIds = new Set<number>([
     ...(payload.ids ?? []),
     ...queueableSet,
@@ -108,6 +114,8 @@ export function summarizeCatalogSelection(
 ): CatalogSelectionSummary {
   const queueableIds: number[] = [];
   const installableIds: number[] = [];
+  const queuedOrDownloadingIds: number[] = [];
+  const queuedOnlyIds: number[] = [];
   let totalSelected = 0;
   let alreadyDownloadedCount = 0;
   let alreadyQueuedCount = 0;
@@ -122,6 +130,13 @@ export function summarizeCatalogSelection(
       queueableIds.push(id);
       installableIds.push(id);
       continue;
+    }
+
+    if (status === 'queued' || status === 'downloading') {
+      queuedOrDownloadingIds.push(id);
+      if (status === 'queued') {
+        queuedOnlyIds.push(id);
+      }
     }
 
     if (isCatalogStatusQueueable(status, options)) {
@@ -145,6 +160,8 @@ export function summarizeCatalogSelection(
     totalSelected,
     queueableIds,
     installableIds,
+    queuedOrDownloadingIds,
+    queuedOnlyIds,
     alreadyDownloadedCount,
     alreadyQueuedCount,
     notYetDownloadedCount,

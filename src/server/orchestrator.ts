@@ -34,6 +34,7 @@ import {
   getSystemRatingsSyncState,
   listCatalogReleasesForRuleSync,
   listCatalogSystemsWithItems,
+  listDownloadQueueMatchingIds,
   listKnownDownloadMirrorHosts,
   listPausedQueuedReleaseIds,
   listPinnedCatalogReleases,
@@ -46,6 +47,7 @@ import {
   markReleaseFileQueuedForRetry,
   mergeCatalogReleaseDetailMetadata,
   persistDiscoveredReleaseDownloadHints,
+  queryDownloadQueueReleases,
   queryRepositoryItemIds,
   recomputeReleaseRollup,
   recordSuccessfulLogin,
@@ -53,6 +55,7 @@ import {
   releaseExistsInCatalog,
   saveDiscoveredSystems,
   saveQueueRecoveryState,
+  setCatalogItemsQueuePriority,
   setWatermark,
   updateCatalogCoverPath,
   updateCatalogReleaseMetadata,
@@ -65,6 +68,7 @@ import {
   upsertReleaseFile,
   wasLastDownloadRunStoppedByUser,
   type CatalogQueryFilterParams,
+  type LiveQueueOrderingContext,
 } from './db.ts';
 import { AdaptiveRateLimiter } from './rateLimiter.ts';
 import {
@@ -179,14 +183,18 @@ import type {
   ArchiveInspectResult,
   ArchiveTextPreviewResult,
   AuthTestResult,
+  BulkCancelDownloadsResult,
   CancelDownloadResult,
   CatalogIndexerStatus,
   ConfigUpdateInput,
+  DownloadQueuePageResult,
+  DownloadQueueSort,
   DryRunConsoleBreakdown,
   DryRunSampleRelease,
   EvictLocalFilesResult,
   FsTreeNode,
   LogLevel,
+  PromoteQueueItemsResult,
   RatingsSyncStatus,
   ReleaseFileRecord,
   ReleaseMetadata,
@@ -2419,6 +2427,350 @@ export class ScraperOrchestrator extends EventEmitter {
       wasQueued,
       removedPartialFiles,
       ignoredInSync: ignoreInSync,
+    };
+  }
+
+  private buildLiveQueueOrderingContext(): LiveQueueOrderingContext {
+    const activeIds: number[] = [];
+    const seenActive = new Set<number>();
+    const liveTransferByItemId = new Map<
+      number,
+      { bytesReceived: number; totalBytes: number | null; bytesPerSec: number }
+    >();
+
+    for (const transfer of this.activeTransfers.values()) {
+      const id = transfer.itemId;
+      if (id && id > 0) {
+        if (!seenActive.has(id)) {
+          seenActive.add(id);
+          activeIds.push(id);
+        }
+        const prev = liveTransferByItemId.get(id);
+        const bytesReceived = Math.max(0, Number(transfer.bytesReceived || 0));
+        const totalBytes =
+          transfer.totalBytes && transfer.totalBytes > 0 ? Number(transfer.totalBytes) : null;
+        const bytesPerSec = Math.max(0, Number(transfer.bytesPerSec || 0));
+        if (prev) {
+          prev.bytesReceived += bytesReceived;
+          prev.bytesPerSec += bytesPerSec;
+          if (prev.totalBytes !== null && totalBytes !== null) {
+            prev.totalBytes += totalBytes;
+          } else {
+            prev.totalBytes = null;
+          }
+        } else {
+          liveTransferByItemId.set(id, {
+            bytesReceived,
+            totalBytes,
+            bytesPerSec,
+          });
+        }
+      }
+    }
+
+    for (const id of this.inFlightDownloadIds) {
+      if (!seenActive.has(id)) {
+        seenActive.add(id);
+        activeIds.push(id);
+      }
+    }
+    for (const id of this.inFlightRetryItemIds) {
+      if (!seenActive.has(id)) {
+        seenActive.add(id);
+        activeIds.push(id);
+      }
+    }
+
+    const pendingIds = [
+      ...this.pendingDownloadQueueIds,
+      ...this.pendingRetryQueueEntries.map((entry) => entry.itemId),
+    ];
+
+    const isQueueActive = Boolean(
+      this.activeRun &&
+        (this.activeRun.triggerType === 'download' ||
+          this.activeRun.triggerType === 'retry' ||
+          activeIds.length > 0 ||
+          this.priorityDownloadQueueIds.length > 0 ||
+          pendingIds.length > 0),
+    );
+
+    return {
+      isQueueActive,
+      activeIds,
+      priorityIds: [...this.priorityDownloadQueueIds],
+      pendingIds,
+      liveTransferByItemId,
+    };
+  }
+
+  getDownloadQueuePage(options: {
+    search?: string;
+    system?: string;
+    sort?: DownloadQueueSort;
+    page?: number;
+    pageSize?: number;
+  }): DownloadQueuePageResult {
+    return queryDownloadQueueReleases(options, this.buildLiveQueueOrderingContext());
+  }
+
+  getDownloadQueueMatchingIds(options: {
+    search?: string;
+    system?: string;
+    sort?: DownloadQueueSort;
+  }): { ids: number[]; total: number; filteredTotal: number; estimatedBytes: number } {
+    return listDownloadQueueMatchingIds(options, this.buildLiveQueueOrderingContext());
+  }
+
+  promoteQueuedItems(ids: number[]): PromoteQueueItemsResult {
+    const validIds = Array.from(
+      new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
+    );
+    if (validIds.length === 0) {
+      return {
+        promotedCount: 0,
+        promotedIds: [],
+        skippedActiveIds: [],
+        skippedNotQueuedIds: [],
+      };
+    }
+
+    const dbRes = setCatalogItemsQueuePriority(validIds);
+    const promotedSet = new Set(dbRes.promotedIds);
+
+    // If a download queue run is currently active, move promoted items straight to the
+    // front of priorityDownloadQueueIds so the very next free worker picks them up first.
+    if (
+      dbRes.promotedIds.length > 0 &&
+      (this.priorityDownloadQueueIds.length > 0 ||
+        this.pendingDownloadQueueIds.length > 0 ||
+        this.inFlightDownloadIds.size > 0)
+    ) {
+      const movableIds = dbRes.promotedIds.filter(
+        (id) => !this.inFlightDownloadIds.has(id) && !this.inFlightRetryItemIds.has(id),
+      );
+      if (movableIds.length > 0) {
+        const movableSet = new Set(movableIds);
+        this.pendingDownloadQueueIds = this.pendingDownloadQueueIds.filter(
+          (id) => !movableSet.has(id),
+        );
+        this.priorityDownloadQueueIds = [
+          ...movableIds,
+          ...this.priorityDownloadQueueIds.filter((id) => !movableSet.has(id)),
+        ];
+        for (const id of movableIds) {
+          this.pendingDownloadQueueSet.add(id);
+          this.priorityDownloadQueueSet.add(id);
+          this.ruleFilteredDownloadIds.delete(id);
+          this.canceledItemReasons.delete(id);
+        }
+      }
+    }
+
+    if (promotedSet.size > 0) {
+      this.log(
+        'info',
+        `Promoted ${dbRes.promotedCount} queued release${dbRes.promotedCount === 1 ? '' : 's'} to Download Next`,
+        null,
+        this.activeRun?.id ?? null,
+      );
+      this.emitCatalogUpdated('queue_promoted');
+      this.emitStatus();
+    }
+
+    return dbRes;
+  }
+
+  async cancelCatalogItemDownloads(
+    ids: number[],
+    options?: { ignoreInSync?: boolean },
+  ): Promise<BulkCancelDownloadsResult> {
+    const validIds = Array.from(
+      new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
+    );
+    if (validIds.length === 0) {
+      return {
+        canceledCount: 0,
+        canceledIds: [],
+        activeCanceledCount: 0,
+        queuedCanceledCount: 0,
+        removedPartialFiles: 0,
+        ignoredInSyncCount: 0,
+      };
+    }
+
+    const cfg = getInternalConfig();
+    const root = path.resolve(cfg.downloadDir);
+    const ignoreInSync = options?.ignoreInSync === true;
+    const targetSet = new Set(validIds);
+
+    // 1. Prune all target IDs from live in-memory download/retry queues in one O(N) pass
+    let removedFromDownloadQueueCount = 0;
+    const removedQueueIdSet = new Set<number>();
+
+    if (this.priorityDownloadQueueIds.length > 0) {
+      const nextPriority: number[] = [];
+      for (const id of this.priorityDownloadQueueIds) {
+        if (targetSet.has(id)) {
+          this.priorityDownloadQueueSet.delete(id);
+          if (!removedQueueIdSet.has(id)) {
+            removedQueueIdSet.add(id);
+            removedFromDownloadQueueCount += 1;
+          }
+        } else {
+          nextPriority.push(id);
+        }
+      }
+      this.priorityDownloadQueueIds = nextPriority;
+    }
+
+    if (this.pendingDownloadQueueIds.length > 0) {
+      const nextPending: number[] = [];
+      for (const id of this.pendingDownloadQueueIds) {
+        if (targetSet.has(id)) {
+          this.pendingDownloadQueueSet.delete(id);
+          if (!removedQueueIdSet.has(id)) {
+            removedQueueIdSet.add(id);
+            removedFromDownloadQueueCount += 1;
+          }
+        } else {
+          nextPending.push(id);
+        }
+      }
+      this.pendingDownloadQueueIds = nextPending;
+    }
+
+    for (const id of validIds) {
+      this.priorityDownloadQueueSet.delete(id);
+      this.pendingDownloadQueueSet.delete(id);
+      this.ruleFilteredDownloadIds.delete(id);
+    }
+
+    if (this.pendingRetryQueueEntries.length > 0) {
+      this.pendingRetryQueueEntries = this.pendingRetryQueueEntries.filter((entry) => {
+        if (!targetSet.has(entry.itemId)) return true;
+        this.pendingRetryQueueKeySet.delete(`${entry.itemId}:${entry.fileId ?? 'all'}`);
+        removedQueueIdSet.add(entry.itemId);
+        return false;
+      });
+    }
+
+    if (removedFromDownloadQueueCount > 0 && this.activeDownloadQueueTotal > 0) {
+      const floor = Math.max(0, this.activeRunProgress?.processed ?? 0);
+      this.activeDownloadQueueTotal = Math.max(
+        floor,
+        this.activeDownloadQueueTotal - removedFromDownloadQueueCount,
+      );
+      if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
+        this.setRunProgress(
+          this.activeRunProgress.processed,
+          this.activeDownloadQueueTotal,
+          'queue',
+          null,
+        );
+      }
+    }
+
+    // 2. Abort & drain any actively downloading items among target IDs
+    const activeTargetIds: number[] = [];
+    for (const id of validIds) {
+      const hasTransfer =
+        this.inFlightDownloadIds.has(id) ||
+        this.inFlightRetryItemIds.has(id) ||
+        (this.itemAbortControllers.get(id)?.size ?? 0) > 0 ||
+        (this.itemTransferPromises.get(id)?.size ?? 0) > 0 ||
+        Array.from(this.activeTransfers.values()).some((t) => t.itemId === id);
+      if (hasTransfer) {
+        activeTargetIds.push(id);
+      }
+    }
+
+    const candidatePartialPaths = new Set<string>();
+    let activeCanceledCount = 0;
+
+    if (activeTargetIds.length > 0) {
+      const results = await Promise.all(
+        activeTargetIds.map(async (id) => {
+          const existing = getRepositoryItemById(id);
+          const drained = await this.abortAndDrainItemTransfers(id, 'canceled');
+          return { id, existing, drained };
+        }),
+      );
+      for (const { id, existing, drained } of results) {
+        if (drained.wasActive) activeCanceledCount += 1;
+        for (const p of drained.activeLocalPaths) {
+          candidatePartialPaths.add(p);
+        }
+        if (existing) {
+          for (const f of existing.files) {
+            if (f.localPath) candidatePartialPaths.add(f.localPath);
+          }
+          if (existing.localPath) candidatePartialPaths.add(existing.localPath);
+        }
+        if ((this.itemTransferPromises.get(id)?.size ?? 0) === 0) {
+          this.canceledItemReasons.delete(id);
+        }
+      }
+    }
+
+    // For smaller non-active selections (<= 200 items), also sweep any lingering .part sidecars
+    // left over from earlier paused transfers on disk.
+    if (validIds.length <= 200) {
+      const activeSet = new Set(activeTargetIds);
+      for (const id of validIds) {
+        if (activeSet.has(id)) continue;
+        const existing = getRepositoryItemById(id);
+        if (!existing) continue;
+        for (const f of existing.files) {
+          if (f.localPath) candidatePartialPaths.add(f.localPath);
+        }
+        if (existing.localPath) candidatePartialPaths.add(existing.localPath);
+      }
+    }
+
+    const removedPartialFiles =
+      candidatePartialPaths.size > 0
+        ? await this.removePartialSidecarsInsideRoot(candidatePartialPaths, root)
+        : 0;
+
+    // 3. Reset DB download/queue state in one chunked transaction
+    const dbRes = cancelCatalogItemsDownloadState(validIds, {
+      ignoreInSync,
+      returnItems: false,
+    });
+
+    const canceledCount = dbRes.canceledIds.length;
+    const queuedCanceledCount = Math.max(0, canceledCount - activeCanceledCount);
+
+    const notes: string[] = [];
+    if (activeCanceledCount > 0) {
+      notes.push(`${activeCanceledCount} active aborted`);
+    }
+    if (removedPartialFiles > 0) {
+      notes.push(`${removedPartialFiles} partial file(s) discarded`);
+    }
+    if (ignoreInSync && dbRes.ignoredCount > 0) {
+      notes.push(`${dbRes.ignoredCount} marked Ignore in Auto-Sync`);
+    }
+
+    if (canceledCount > 0) {
+      this.log(
+        'info',
+        `Removed ${canceledCount} release${canceledCount === 1 ? '' : 's'} from download queue${notes.length > 0 ? ` (${notes.join(' · ')})` : ''}`,
+        null,
+        this.activeRun?.id ?? null,
+      );
+      this.emitCatalogUpdated('download_canceled');
+      this.emitStatus();
+    }
+
+    return {
+      canceledCount,
+      canceledIds: dbRes.canceledIds,
+      activeCanceledCount,
+      queuedCanceledCount,
+      removedPartialFiles,
+      ignoredInSyncCount: dbRes.ignoredCount,
     };
   }
 
@@ -6218,7 +6570,6 @@ export class ScraperOrchestrator extends EventEmitter {
           continue;
         }
         this.canceledItemReasons.delete(id);
-        this.canceledItemReasons.delete(id);
         this.pendingDownloadQueueSet.add(id);
         this.priorityDownloadQueueIds.push(id);
         this.priorityDownloadQueueSet.add(id);
@@ -6349,7 +6700,6 @@ export class ScraperOrchestrator extends EventEmitter {
         skippedInFlightIds.push(entry.itemId);
         continue;
       }
-      this.canceledItemReasons.delete(entry.itemId);
       this.canceledItemReasons.delete(entry.itemId);
       if (this.pendingRetryQueueKeySet.has(key)) {
         // Still ensure DB queued status is synced in case a partial release needed rollup refresh
@@ -6792,9 +7142,6 @@ export class ScraperOrchestrator extends EventEmitter {
     this.activeRun = run;
     this.abortController = new AbortController();
     this.activeSyncItem = null;
-    for (const t of targets) {
-      this.canceledItemReasons.delete(t.id);
-    }
     for (const t of targets) {
       this.canceledItemReasons.delete(t.id);
     }

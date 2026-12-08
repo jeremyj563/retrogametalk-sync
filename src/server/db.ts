@@ -101,6 +101,10 @@ import type {
   ConfigUpdateInput,
   DatabaseMigrationReport,
   DeviceRomNamingOverrides,
+  DownloadQueueItemRecord,
+  DownloadQueuePageResult,
+  DownloadQueueSort,
+  DownloadQueueSystemFacet,
   DownloadTrendDailyPoint,
   DownloadTrendRunPoint,
   DryRunConsoleBreakdown,
@@ -112,6 +116,7 @@ import type {
   LogLevel,
   OutdatedInstalledItemSummary,
   OutdatedInstalledSummary,
+  PromoteQueueItemsResult,
   ReleaseDeviceInstallRecord,
   ReleaseFileRecord,
   ReleaseMetadata,
@@ -1592,7 +1597,8 @@ export function recomputeReleaseRollup(releaseId: number): RepositoryItemRecord 
       status = ?,
       error_message = ?,
       downloaded_at = ?,
-      metadata_json = ?
+      metadata_json = ?,
+      queue_priority_at = CASE WHEN ? IN ('queued', 'downloading') THEN queue_priority_at ELSE NULL END
     WHERE id = ?
   `).run(
     primaryType,
@@ -1607,6 +1613,7 @@ export function recomputeReleaseRollup(releaseId: number): RepositoryItemRecord 
         : null,
     latestDownloadedAt,
     metadataJson,
+    status,
     releaseId,
   );
 
@@ -2236,10 +2243,17 @@ export function markReleaseFileQueuedForRetry(
 export function listPausedQueuedReleaseIds(): number[] {
   const rows = getDb()
     .prepare(
-      `SELECT id FROM catalog_releases WHERE status = 'queued'
-       UNION
-       SELECT DISTINCT release_id AS id FROM catalog_release_files WHERE status = 'queued'
-       ORDER BY id ASC`,
+      `SELECT r.id
+       FROM catalog_releases r
+       WHERE r.status = 'queued'
+          OR EXISTS (
+            SELECT 1 FROM catalog_release_files f
+            WHERE f.release_id = r.id AND f.status = 'queued'
+          )
+       ORDER BY
+         CASE WHEN r.queue_priority_at IS NOT NULL THEN 0 ELSE 1 END ASC,
+         r.queue_priority_at DESC,
+         r.id ASC`,
     )
     .all() as { id: number }[];
   return rows.map((row) => Number(row.id));
@@ -2273,7 +2287,7 @@ export function clearPausedQueuedReleases(): { clearedCount: number } {
     getDb()
       .prepare(
         `UPDATE catalog_releases
-         SET status = 'available', error_message = NULL
+         SET status = 'available', error_message = NULL, queue_priority_at = NULL
          WHERE status = 'queued'`,
       )
       .run();
@@ -2299,11 +2313,12 @@ export function releaseExistsInCatalog(releaseId: number): boolean {
 /**
  * Resets downloading/queued state for specific catalog releases back to `available`
  * (or `partial` / `downloaded` via rollup if sibling files in a multi-file release are
- * already on disk), clearing stale error text and optionally marking `sync_override = 'ignore'`.
+ * already on disk), clearing stale error text, priority markers, and optionally marking
+ * `sync_override = 'ignore'`. Chunks SQL parameters in batches of 500 for multi-thousand queues.
  */
 export function cancelCatalogItemsDownloadState(
   ids: number[],
-  options?: { ignoreInSync?: boolean },
+  options?: { ignoreInSync?: boolean; returnItems?: boolean },
 ): { canceledIds: number[]; ignoredCount: number; items: RepositoryItemRecord[] } {
   const validIds = Array.from(
     new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
@@ -2313,65 +2328,530 @@ export function cancelCatalogItemsDownloadState(
   }
 
   const ignoreInSync = options?.ignoreInSync === true;
+  const returnItems = options?.returnItems !== false;
+  const CHUNK_SIZE = 500;
   const conn = getDb();
+
   const tx = conn.transaction(() => {
-    const placeholders = validIds.map(() => '?').join(', ');
-    const existingRows = conn
-      .prepare(`SELECT id, sync_override FROM catalog_releases WHERE id IN (${placeholders})`)
-      .all(...validIds) as Array<{ id: number; sync_override: string | null }>;
-    if (existingRows.length === 0) {
+    const existingIds: number[] = [];
+    for (let i = 0; i < validIds.length; i += CHUNK_SIZE) {
+      const chunk = validIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const existingRows = conn
+        .prepare(`SELECT id FROM catalog_releases WHERE id IN (${placeholders})`)
+        .all(...chunk) as Array<{ id: number }>;
+      for (const r of existingRows) {
+        existingIds.push(Number(r.id));
+      }
+    }
+
+    if (existingIds.length === 0) {
       return { canceledIds: [] as number[], ignoredCount: 0, items: [] as RepositoryItemRecord[] };
     }
-    const existingIds = existingRows.map((r) => Number(r.id));
-    const existingPlaceholders = existingIds.map(() => '?').join(', ');
 
-    conn
-      .prepare(
-        `UPDATE catalog_release_files
-         SET status = 'available', error_message = NULL
-         WHERE release_id IN (${existingPlaceholders})
-           AND status IN ('downloading', 'queued')`,
-      )
-      .run(...existingIds);
+    for (let i = 0; i < existingIds.length; i += CHUNK_SIZE) {
+      const chunk = existingIds.slice(i, i + CHUNK_SIZE);
+      const existingPlaceholders = chunk.map(() => '?').join(', ');
 
-    conn
-      .prepare(
-        `UPDATE catalog_releases
-         SET status = 'available', error_message = NULL
-         WHERE id IN (${existingPlaceholders})
-           AND status IN ('downloading', 'queued')`,
-      )
-      .run(...existingIds);
+      conn
+        .prepare(
+          `UPDATE catalog_release_files
+           SET status = 'available', error_message = NULL
+           WHERE release_id IN (${existingPlaceholders})
+             AND status IN ('downloading', 'queued')`,
+        )
+        .run(...chunk);
 
-    let ignoredCount = 0;
-    if (ignoreInSync) {
       conn
         .prepare(
           `UPDATE catalog_releases
-           SET sync_override = 'ignore'
-           WHERE id IN (${existingPlaceholders})`,
+           SET status = 'available', error_message = NULL, queue_priority_at = NULL
+           WHERE id IN (${existingPlaceholders})
+             AND status IN ('downloading', 'queued')`,
         )
-        .run(...existingIds);
-      ignoredCount = existingIds.length;
+        .run(...chunk);
+
+      if (ignoreInSync) {
+        conn
+          .prepare(
+            `UPDATE catalog_releases
+             SET sync_override = 'ignore'
+             WHERE id IN (${existingPlaceholders})`,
+          )
+          .run(...chunk);
+      }
     }
 
     const updatedItems: RepositoryItemRecord[] = [];
     for (const id of existingIds) {
       recomputeReleaseRollup(id);
-      const full = getRepositoryItemById(id);
-      if (full) {
-        updatedItems.push(full);
+      if (returnItems) {
+        const full = getRepositoryItemById(id);
+        if (full) {
+          updatedItems.push(full);
+        }
       }
     }
 
     return {
       canceledIds: existingIds,
-      ignoredCount,
+      ignoredCount: ignoreInSync ? existingIds.length : 0,
       items: updatedItems,
     };
   });
 
   return tx();
+}
+
+/**
+ * Persists priority ordering ("Promote to Download Next") for queued releases so
+ * they stay at the front of the queue even if paused or restarted.
+ * Preserves the caller's relative order: the first ID in `ids` gets the highest priority.
+ */
+export function setCatalogItemsQueuePriority(ids: number[]): PromoteQueueItemsResult {
+  const validIds = Array.from(
+    new Set(ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
+  );
+  if (validIds.length === 0) {
+    return {
+      promotedCount: 0,
+      promotedIds: [],
+      skippedActiveIds: [],
+      skippedNotQueuedIds: [],
+    };
+  }
+
+  const CHUNK_SIZE = 500;
+  const conn = getDb();
+  const tx = conn.transaction(() => {
+    const statusById = new Map<number, string>();
+    for (let i = 0; i < validIds.length; i += CHUNK_SIZE) {
+      const chunk = validIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const rows = conn
+        .prepare(`SELECT id, status FROM catalog_releases WHERE id IN (${placeholders})`)
+        .all(...chunk) as Array<{ id: number; status: string }>;
+      for (const r of rows) {
+        statusById.set(Number(r.id), String(r.status || ''));
+      }
+    }
+
+    const promotedIds: number[] = [];
+    const skippedActiveIds: number[] = [];
+    const skippedNotQueuedIds: number[] = [];
+
+    for (const id of validIds) {
+      const st = statusById.get(id);
+      if (st === 'queued') {
+        promotedIds.push(id);
+      } else if (st === 'downloading') {
+        skippedActiveIds.push(id);
+      } else {
+        skippedNotQueuedIds.push(id);
+      }
+    }
+
+    if (promotedIds.length > 0) {
+      const baseMs = Date.now();
+      const updateStmt = conn.prepare(
+        `UPDATE catalog_releases SET queue_priority_at = ? WHERE id = ? AND status = 'queued'`,
+      );
+      for (let i = 0; i < promotedIds.length; i += 1) {
+        // First ID in promotedIds gets the newest timestamp so DESC ordering puts it #1
+        const stamp = new Date(baseMs + (promotedIds.length - i)).toISOString();
+        updateStmt.run(stamp, promotedIds[i]);
+      }
+    }
+
+    return {
+      promotedCount: promotedIds.length,
+      promotedIds,
+      skippedActiveIds,
+      skippedNotQueuedIds,
+    };
+  });
+
+  return tx();
+}
+
+export interface LiveQueueOrderingContext {
+  isQueueActive: boolean;
+  activeIds: number[];
+  priorityIds: number[];
+  pendingIds: number[];
+  liveTransferByItemId?: Map<
+    number,
+    {
+      bytesReceived: number;
+      totalBytes: number | null;
+      bytesPerSec: number;
+    }
+  >;
+}
+
+interface LightweightQueueRow {
+  id: number;
+  system_name: string;
+  title: string;
+  release_type: string;
+  remote_path: string;
+  local_path: string;
+  status: string;
+  file_size_bytes: number;
+  published_at: string | null;
+  discovered_at: string;
+  queue_priority_at: string | null;
+}
+
+function normalizeDownloadQueueSort(raw: unknown): DownloadQueueSort {
+  if (
+    raw === 'queue_order' ||
+    raw === 'size_desc' ||
+    raw === 'size_asc' ||
+    raw === 'title_asc' ||
+    raw === 'newest'
+  ) {
+    return raw;
+  }
+  return 'queue_order';
+}
+
+function buildFilteredOrderedQueueRows(
+  options: {
+    search?: string;
+    system?: string;
+    sort?: DownloadQueueSort;
+  },
+  liveCtx: LiveQueueOrderingContext,
+): {
+  total: number;
+  activeCount: number;
+  waitingCount: number;
+  priorityCount: number;
+  estimatedRemainingBytes: number;
+  filteredEstimatedBytes: number;
+  systems: DownloadQueueSystemFacet[];
+  filtered: Array<{
+    row: LightweightQueueRow;
+    queueState: 'downloading' | 'queued';
+    isPriority: boolean;
+    queuePosition: number;
+    estimatedBytes: number;
+  }>;
+} {
+  const conn = getDb();
+  const rows = conn
+    .prepare(
+      `SELECT
+         id,
+         system_name,
+         title,
+         release_type,
+         remote_path,
+         local_path,
+         status,
+         file_size_bytes,
+         published_at,
+         discovered_at,
+         queue_priority_at
+       FROM catalog_releases
+       WHERE status IN ('downloading', 'queued')`,
+    )
+    .all() as LightweightQueueRow[];
+
+  const activeIndexMap = new Map<number, number>();
+  liveCtx.activeIds.forEach((id, idx) => {
+    if (!activeIndexMap.has(id)) activeIndexMap.set(id, idx);
+  });
+  const priorityIndexMap = new Map<number, number>();
+  liveCtx.priorityIds.forEach((id, idx) => {
+    if (!priorityIndexMap.has(id)) priorityIndexMap.set(id, idx);
+  });
+  const pendingIndexMap = new Map<number, number>();
+  liveCtx.pendingIds.forEach((id, idx) => {
+    if (!pendingIndexMap.has(id)) pendingIndexMap.set(id, idx);
+  });
+
+  // Sort ALL queue items into authoritative queue order first so queuePosition (#1..#N)
+  // stays accurate even when the user sorts the table by Largest Size First or Title A-Z.
+  const enrichedAll = rows.map((row) => {
+    const id = Number(row.id);
+    const isActive =
+      row.status === 'downloading' ||
+      activeIndexMap.has(id) ||
+      Boolean(liveCtx.liveTransferByItemId?.has(id));
+    const queueState: 'downloading' | 'queued' = isActive ? 'downloading' : 'queued';
+    const isPriority =
+      !isActive && (priorityIndexMap.has(id) || Boolean(row.queue_priority_at));
+    const liveTransfer = liveCtx.liveTransferByItemId?.get(id);
+    const estimatedBytes =
+      liveTransfer?.totalBytes && liveTransfer.totalBytes > 0
+        ? Math.max(0, liveTransfer.totalBytes)
+        : Math.max(0, Number(row.file_size_bytes || 0));
+
+    return {
+      row,
+      queueState,
+      isPriority,
+      queuePosition: 0,
+      estimatedBytes,
+    };
+  });
+
+  enrichedAll.sort((a, b) => {
+    const aId = Number(a.row.id);
+    const bId = Number(b.row.id);
+
+    // Tier 0: Actively downloading
+    // Tier 1: Priority ("Up Next")
+    // Tier 2: Regular queued
+    const tierA = a.queueState === 'downloading' ? 0 : a.isPriority ? 1 : 2;
+    const tierB = b.queueState === 'downloading' ? 0 : b.isPriority ? 1 : 2;
+    if (tierA !== tierB) return tierA - tierB;
+
+    if (tierA === 0) {
+      const idxA = activeIndexMap.get(aId) ?? Number.MAX_SAFE_INTEGER;
+      const idxB = activeIndexMap.get(bId) ?? Number.MAX_SAFE_INTEGER;
+      if (idxA !== idxB) return idxA - idxB;
+      return aId - bId;
+    }
+
+    if (tierA === 1) {
+      if (liveCtx.isQueueActive) {
+        const idxA = priorityIndexMap.get(aId);
+        const idxB = priorityIndexMap.get(bId);
+        if (idxA !== undefined && idxB !== undefined && idxA !== idxB) return idxA - idxB;
+        if (idxA !== undefined && idxB === undefined) return -1;
+        if (idxA === undefined && idxB !== undefined) return 1;
+      }
+      const pA = a.row.queue_priority_at || '';
+      const pB = b.row.queue_priority_at || '';
+      if (pA !== pB) return pB.localeCompare(pA);
+      return aId - bId;
+    }
+
+    if (liveCtx.isQueueActive) {
+      const idxA = pendingIndexMap.get(aId);
+      const idxB = pendingIndexMap.get(bId);
+      if (idxA !== undefined && idxB !== undefined && idxA !== idxB) return idxA - idxB;
+      if (idxA !== undefined && idxB === undefined) return -1;
+      if (idxA === undefined && idxB !== undefined) return 1;
+    }
+    return aId - bId;
+  });
+
+  let activeCount = 0;
+  let waitingCount = 0;
+  let priorityCount = 0;
+  let estimatedRemainingBytes = 0;
+  const systemFacetMap = new Map<string, DownloadQueueSystemFacet>();
+
+  const searchLower = typeof options.search === 'string' ? options.search.trim().toLowerCase() : '';
+  const systemFilter =
+    typeof options.system === 'string' && options.system.trim() && options.system !== 'all'
+      ? options.system.trim().toLowerCase()
+      : null;
+
+  const matchesSearch = (row: LightweightQueueRow): boolean => {
+    if (!searchLower) return true;
+    return (
+      row.title.toLowerCase().includes(searchLower) ||
+      row.system_name.toLowerCase().includes(searchLower) ||
+      row.release_type.toLowerCase().includes(searchLower) ||
+      row.remote_path.toLowerCase().includes(searchLower) ||
+      row.local_path.toLowerCase().includes(searchLower)
+    );
+  };
+
+  for (let i = 0; i < enrichedAll.length; i += 1) {
+    const entry = enrichedAll[i];
+    entry.queuePosition = i + 1;
+    if (entry.queueState === 'downloading') {
+      activeCount += 1;
+    } else {
+      waitingCount += 1;
+      if (entry.isPriority) priorityCount += 1;
+    }
+    estimatedRemainingBytes += entry.estimatedBytes;
+
+    // System facets reflect current keyword search so dropdown counts stay intuitive
+    if (matchesSearch(entry.row)) {
+      const sysKey = entry.row.system_name;
+      const existing = systemFacetMap.get(sysKey);
+      if (existing) {
+        existing.count += 1;
+        existing.estimatedBytes += entry.estimatedBytes;
+      } else {
+        systemFacetMap.set(sysKey, {
+          systemName: sysKey,
+          count: 1,
+          estimatedBytes: entry.estimatedBytes,
+        });
+      }
+    }
+  }
+
+  const systems = Array.from(systemFacetMap.values()).sort(
+    (a, b) => b.count - a.count || a.systemName.localeCompare(b.systemName),
+  );
+
+  const filtered = enrichedAll.filter((entry) => {
+    if (systemFilter && entry.row.system_name.toLowerCase() !== systemFilter) {
+      return false;
+    }
+    return matchesSearch(entry.row);
+  });
+
+  const sort = normalizeDownloadQueueSort(options.sort);
+  if (sort === 'size_desc') {
+    filtered.sort(
+      (a, b) =>
+        b.estimatedBytes - a.estimatedBytes ||
+        a.queuePosition - b.queuePosition,
+    );
+  } else if (sort === 'size_asc') {
+    filtered.sort((a, b) => {
+      const aHas = a.estimatedBytes > 0 ? 0 : 1;
+      const bHas = b.estimatedBytes > 0 ? 0 : 1;
+      if (aHas !== bHas) return aHas - bHas;
+      return a.estimatedBytes - b.estimatedBytes || a.queuePosition - b.queuePosition;
+    });
+  } else if (sort === 'title_asc') {
+    filtered.sort(
+      (a, b) =>
+        a.row.title.localeCompare(b.row.title, undefined, { sensitivity: 'base' }) ||
+        a.queuePosition - b.queuePosition,
+    );
+  } else if (sort === 'newest') {
+    filtered.sort((a, b) => {
+      const dA = a.row.published_at || a.row.discovered_at || '';
+      const dB = b.row.published_at || b.row.discovered_at || '';
+      if (dA !== dB) return dB.localeCompare(dA);
+      return a.queuePosition - b.queuePosition;
+    });
+  }
+
+  const filteredEstimatedBytes = filtered.reduce((sum, entry) => sum + entry.estimatedBytes, 0);
+
+  return {
+    total: enrichedAll.length,
+    activeCount,
+    waitingCount,
+    priorityCount,
+    estimatedRemainingBytes,
+    filteredEstimatedBytes,
+    systems,
+    filtered,
+  };
+}
+
+export function queryDownloadQueueReleases(
+  options: {
+    search?: string;
+    system?: string;
+    sort?: DownloadQueueSort;
+    page?: number;
+    pageSize?: number;
+  },
+  liveCtx: LiveQueueOrderingContext,
+): DownloadQueuePageResult {
+  const pageSize = Math.max(10, Math.min(200, Math.floor(Number(options.pageSize) || 50)));
+  const requestedPage = Math.max(1, Math.floor(Number(options.page) || 1));
+
+  const computed = buildFilteredOrderedQueueRows(options, liveCtx);
+  const filteredTotal = computed.filtered.length;
+  const maxPage = Math.max(1, Math.ceil(filteredTotal / pageSize));
+  const page = Math.min(requestedPage, maxPage);
+  const offset = (page - 1) * pageSize;
+  const pageEntries = computed.filtered.slice(offset, offset + pageSize);
+
+  if (pageEntries.length === 0) {
+    return {
+      items: [],
+      total: computed.total,
+      filteredTotal,
+      activeCount: computed.activeCount,
+      waitingCount: computed.waitingCount,
+      priorityCount: computed.priorityCount,
+      estimatedRemainingBytes: computed.estimatedRemainingBytes,
+      filteredEstimatedBytes: computed.filteredEstimatedBytes,
+      page,
+      pageSize,
+      isQueueActive: liveCtx.isQueueActive,
+      systems: computed.systems,
+    };
+  }
+
+  const pageIds = pageEntries.map((e) => Number(e.row.id));
+  const placeholders = pageIds.map(() => '?').join(', ');
+  const fullRows = getDb()
+    .prepare(`SELECT * FROM catalog_releases WHERE id IN (${placeholders})`)
+    .all(...pageIds) as Record<string, unknown>[];
+  const fullRowMap = new Map(fullRows.map((r) => [Number(r.id), r]));
+  const filesMap = loadFilesByReleaseIds(pageIds);
+  const collectionsMap = loadCollectionIdsByReleaseIds(pageIds);
+  const deviceInstallsMap = loadDeviceInstallsByReleaseIds(pageIds);
+
+  const items: DownloadQueueItemRecord[] = [];
+  for (const entry of pageEntries) {
+    const id = Number(entry.row.id);
+    const fullRow = fullRowMap.get(id);
+    if (!fullRow) continue;
+    const base = mapReleaseRow(
+      fullRow,
+      filesMap.get(id) || [],
+      collectionsMap.get(id) || [],
+      deviceInstallsMap.get(id) || [],
+    );
+    const live = liveCtx.liveTransferByItemId?.get(id);
+    const liveProgressPct =
+      live && live.totalBytes && live.totalBytes > 0
+        ? Math.min(100, Math.round((live.bytesReceived / live.totalBytes) * 100))
+        : null;
+    items.push({
+      ...base,
+      queueState: entry.queueState,
+      isPriority: entry.isPriority,
+      queuePriorityAt: entry.row.queue_priority_at ? String(entry.row.queue_priority_at) : null,
+      queuePosition: entry.queuePosition,
+      liveProgressPct,
+      liveBytesReceived: live ? live.bytesReceived : null,
+      liveTotalBytes: live ? live.totalBytes : null,
+      liveBytesPerSec: live ? live.bytesPerSec : null,
+    });
+  }
+
+  return {
+    items,
+    total: computed.total,
+    filteredTotal,
+    activeCount: computed.activeCount,
+    waitingCount: computed.waitingCount,
+    priorityCount: computed.priorityCount,
+    estimatedRemainingBytes: computed.estimatedRemainingBytes,
+    filteredEstimatedBytes: computed.filteredEstimatedBytes,
+    page,
+    pageSize,
+    isQueueActive: liveCtx.isQueueActive,
+    systems: computed.systems,
+  };
+}
+
+export function listDownloadQueueMatchingIds(
+  options: {
+    search?: string;
+    system?: string;
+    sort?: DownloadQueueSort;
+  },
+  liveCtx: LiveQueueOrderingContext,
+): { ids: number[]; total: number; filteredTotal: number; estimatedBytes: number } {
+  const computed = buildFilteredOrderedQueueRows(options, liveCtx);
+  return {
+    ids: computed.filtered.map((e) => Number(e.row.id)),
+    total: computed.total,
+    filteredTotal: computed.filtered.length,
+    estimatedBytes: computed.filteredEstimatedBytes,
+  };
 }
 
 export function markCatalogReleaseFailed(
@@ -4572,6 +5052,7 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
   downloadableIds: number[];
   queueableIds: number[];
   alreadyQueuedIds: number[];
+  queuedOrDownloadingIds: number[];
   installedOnMountedIds: number[];
   estimatedQueueBytes: number;
   alreadyDownloadedCount: number;
@@ -4602,6 +5083,7 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
   const downloadableIds: number[] = [];
   const queueableIds: number[] = [];
   const alreadyQueuedIds: number[] = [];
+  const queuedOrDownloadingIds: number[] = [];
   let estimatedQueueBytes = 0;
   let alreadyDownloadedCount = 0;
   let alreadyQueuedCount = 0;
@@ -4611,6 +5093,9 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
   for (const row of rows) {
     const numId = Number(row.id);
     ids.push(numId);
+    if (row.status === 'queued' || row.status === 'downloading') {
+      queuedOrDownloadingIds.push(numId);
+    }
     if (isCatalogStatusInstallable(row.status)) {
       downloadableIds.push(numId);
     }
@@ -4674,6 +5159,7 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
     downloadableIds,
     queueableIds,
     alreadyQueuedIds,
+    queuedOrDownloadingIds,
     installedOnMountedIds,
     estimatedQueueBytes,
     alreadyDownloadedCount,
@@ -5847,6 +6333,7 @@ export function setCatalogItemsFavorite(options: {
 export function setCatalogItemsSyncOverride(options: {
   ids: number[];
   syncOverride: SyncOverrideMode;
+  returnItems?: boolean;
 }): { updated: number; items: RepositoryItemRecord[] } {
   const cleanIds = Array.from(
     new Set(options.ids.map((id) => Number(id)).filter((id) => Number.isInteger(id) && id > 0)),
@@ -5856,28 +6343,53 @@ export function setCatalogItemsSyncOverride(options: {
   }
 
   const normalized = normalizeSyncOverride(options.syncOverride);
-  const placeholders = cleanIds.map(() => '?').join(', ');
-  const info = getDb()
-    .prepare(`UPDATE catalog_releases SET sync_override = ? WHERE id IN (${placeholders})`)
-    .run(normalized, ...cleanIds);
+  const shouldReturnItems = options.returnItems ?? cleanIds.length <= 250;
+  const CHUNK_SIZE = 500;
+  const conn = getDb();
 
-  const rows = getDb()
-    .prepare(`SELECT * FROM catalog_releases WHERE id IN (${placeholders})`)
-    .all(...cleanIds) as Record<string, unknown>[];
-  const filesMap = loadFilesByReleaseIds(cleanIds);
-  const collectionsMap = loadCollectionIdsByReleaseIds(cleanIds);
-  const deviceInstallsMap = loadDeviceInstallsByReleaseIds(cleanIds);
+  const updated = conn.transaction(() => {
+    let totalChanges = 0;
+    for (let i = 0; i < cleanIds.length; i += CHUNK_SIZE) {
+      const chunk = cleanIds.slice(i, i + CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const info = conn
+        .prepare(`UPDATE catalog_releases SET sync_override = ? WHERE id IN (${placeholders})`)
+        .run(normalized, ...chunk);
+      totalChanges += info.changes;
+    }
+    return totalChanges;
+  })();
+
+  if (!shouldReturnItems) {
+    return { updated, items: [] };
+  }
+
+  const items: RepositoryItemRecord[] = [];
+  for (let i = 0; i < cleanIds.length; i += CHUNK_SIZE) {
+    const chunk = cleanIds.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    const rows = conn
+      .prepare(`SELECT * FROM catalog_releases WHERE id IN (${placeholders})`)
+      .all(...chunk) as Record<string, unknown>[];
+    const filesMap = loadFilesByReleaseIds(chunk);
+    const collectionsMap = loadCollectionIdsByReleaseIds(chunk);
+    const deviceInstallsMap = loadDeviceInstallsByReleaseIds(chunk);
+
+    for (const r of rows) {
+      items.push(
+        mapReleaseRow(
+          r,
+          filesMap.get(Number(r.id)) || [],
+          collectionsMap.get(Number(r.id)) || [],
+          deviceInstallsMap.get(Number(r.id)) || [],
+        ),
+      );
+    }
+  }
 
   return {
-    updated: info.changes,
-    items: rows.map((r) =>
-      mapReleaseRow(
-        r,
-        filesMap.get(Number(r.id)) || [],
-        collectionsMap.get(Number(r.id)) || [],
-        deviceInstallsMap.get(Number(r.id)) || [],
-      ),
-    ),
+    updated,
+    items,
   };
 }
 

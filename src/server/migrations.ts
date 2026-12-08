@@ -1524,6 +1524,20 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       }
     },
   },
+  {
+    version: 35,
+    name: 'download_queue_priority',
+    description:
+      'Add queue_priority_at column and index to catalog_releases for persistent Promote to Download Next ordering',
+    up: (db) => {
+      if (!tableHasColumn(db, 'catalog_releases', 'queue_priority_at')) {
+        db.exec(`ALTER TABLE catalog_releases ADD COLUMN queue_priority_at TEXT;`);
+      }
+      db.exec(
+        `CREATE INDEX IF NOT EXISTS idx_catalog_releases_queue_priority ON catalog_releases(status, queue_priority_at DESC, id ASC);`,
+      );
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = SCHEMA_MIGRATIONS.reduce((max, m) => Math.max(max, m.version), 0);

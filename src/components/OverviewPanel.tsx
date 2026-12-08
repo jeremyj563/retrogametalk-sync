@@ -10,6 +10,7 @@ import {
   Download,
   FlaskConical,
   Gamepad2,
+  ListChecks,
   Loader2,
   Pause,
   Play,
@@ -17,6 +18,7 @@ import {
   Trash2,
   XCircle,
 } from 'lucide-react';
+import { DownloadQueueDrawer } from './DownloadQueueDrawer';
 import { EphemeralInlineNotice, EphemeralNotice } from './EphemeralNotice';
 import type {
   BulkInstallKnownItemMeta,
@@ -587,6 +589,7 @@ export function OverviewPanel({
   const [cutoffError, setCutoffError] = useState<string | null>(null);
   const [cutoffSavedNotice, setCutoffSavedNotice] = useState<string | null>(null);
   const [transferDetailsOpen, setTransferDetailsOpen] = useState(false);
+  const [queueManagerOpen, setQueueManagerOpen] = useState(false);
   const [queueingRuleMatches, setQueueingRuleMatches] = useState(false);
   const [confirmQueueRuleMatches, setConfirmQueueRuleMatches] = useState(false);
   const [monitorQueueNotice, setMonitorQueueNotice] = useState<string | null>(null);
@@ -1619,6 +1622,24 @@ export function OverviewPanel({
     </button>
   );
 
+  const queueManagerTotalCount = Math.max(
+    status.totals.queuedItems,
+    parallelReleaseCards.length,
+  );
+
+  const manageQueueInlineButton =
+    queueManagerTotalCount > 0 ? (
+      <button
+        type="button"
+        onClick={() => setQueueManagerOpen(true)}
+        title="Inspect, filter, promote, or prune queued downloads"
+        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-mono rounded-sm border bg-crt-bg/80 border-crt-border text-crt-text hover:text-crt-phosphor hover:border-crt-phosphor/65 transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+      >
+        <ListChecks className="h-3 w-3 shrink-0" />
+        <span>Manage Queue ({queueManagerTotalCount.toLocaleString()})</span>
+      </button>
+    ) : null;
+
   // Compact 1-line summary below ParallelReleaseDeck — avoids a competing second full-width progress bar
   const activeBatchSummaryRow = combinedTransfer ? (
     <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1.5 text-xs font-mono min-w-0">
@@ -1672,7 +1693,10 @@ export function OverviewPanel({
         </span>
       </div>
 
-      {detailsToggleButton}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {manageQueueInlineButton}
+        {detailsToggleButton}
+      </div>
     </div>
   ) : heldTransferForActiveRun ? (
     <div className="flex items-center justify-between gap-3 text-xs font-mono min-w-0">
@@ -1687,7 +1711,10 @@ export function OverviewPanel({
           </span>
         )}
       </div>
-      {detailsToggleButton}
+      <div className="flex items-center gap-1.5 shrink-0">
+        {manageQueueInlineButton}
+        {detailsToggleButton}
+      </div>
     </div>
   ) : null;
 
@@ -1745,7 +1772,10 @@ export function OverviewPanel({
               </span>
             </>
           )}
-          <span className="ml-0.5">{detailsToggleButton}</span>
+          <span className="ml-0.5 inline-flex items-center gap-1.5">
+            {manageQueueInlineButton}
+            {detailsToggleButton}
+          </span>
         </div>
       </div>
 
@@ -1821,7 +1851,10 @@ export function OverviewPanel({
           <span className="text-crt-phosphor/80 font-semibold inline-block min-w-[3.5ch] text-right">
             100%
           </span>
-          <span className="ml-0.5">{detailsToggleButton}</span>
+          <span className="ml-0.5 inline-flex items-center gap-1.5">
+            {manageQueueInlineButton}
+            {detailsToggleButton}
+          </span>
         </div>
       </div>
 
@@ -2960,13 +2993,22 @@ export function OverviewPanel({
                     <span>Pause</span>
                   </button>
                 )}
+                <button
+                  type="button"
+                  onClick={() => setQueueManagerOpen(true)}
+                  title="Inspect, filter, promote, or remove items in the paused download queue"
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-mono border border-crt-phosphor/55 bg-crt-bg hover:border-crt-phosphor hover:text-crt-phosphor text-crt-text rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+                >
+                  <ListChecks className="h-3.5 w-3.5 shrink-0" />
+                  <span>Manage Queue ({status.totals.queuedItems.toLocaleString()})</span>
+                </button>
                 {onViewQueuedInCatalog && (
                   <button
                     type="button"
                     onClick={onViewQueuedInCatalog}
                     className="px-2.5 py-1.5 text-xs font-mono border border-crt-border bg-crt-bg hover:border-crt-border-strong text-crt-text rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                   >
-                    View Queued
+                    View in Catalog
                   </button>
                 )}
               {onClearDownloadQueue && (
@@ -3039,9 +3081,14 @@ export function OverviewPanel({
                     {preflight.queuedCount > 0 && (
                       <>
                         {' · '}
-                        <span className="text-crt-text">
+                        <button
+                          type="button"
+                          onClick={() => setQueueManagerOpen(true)}
+                          title="Open Download Queue Manager"
+                          className="text-crt-text hover:text-crt-phosphor hover:underline cursor-pointer"
+                        >
                           {preflight.queuedCount.toLocaleString()} queued
-                        </span>
+                        </button>
                       </>
                     )}
                     {' · '}
@@ -3796,6 +3843,16 @@ export function OverviewPanel({
           </div>
         </div>
       </section>
+
+      <DownloadQueueDrawer
+        open={queueManagerOpen}
+        status={status}
+        catalogRevision={catalogRevision}
+        hasNestedDetailOpen={Boolean(activeDetailItem)}
+        onClose={() => setQueueManagerOpen(false)}
+        onInspectItem={openSyncItemDetail}
+        onRefreshStatus={onRefreshStatus}
+      />
 
       <GameDetailDrawer
         item={activeDetailItem}

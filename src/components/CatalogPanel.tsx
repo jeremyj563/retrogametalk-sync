@@ -6,6 +6,7 @@ import {
   ArrowUp,
   ArrowUpCircle,
   ArrowUpDown,
+  ArrowUpToLine,
   Ban,
   BarChart3,
   Check,
@@ -14,6 +15,7 @@ import {
   ChevronRight,
   Cloud,
   Download,
+  EyeOff,
   FileArchive,
   Gamepad2,
   HardDrive,
@@ -792,6 +794,13 @@ export function CatalogPanel({
   const [bulkEvictIgnoreInSync, setBulkEvictIgnoreInSync] = useState(false);
   const [evictingLocalFiles, setEvictingLocalFiles] = useState(false);
   const [evictProgress, setEvictProgress] = useState<{ done: number; total: number } | null>(null);
+  const [confirmBulkCancelQueue, setConfirmBulkCancelQueue] = useState(false);
+  const [bulkCancelQueueIgnoreInSync, setBulkCancelQueueIgnoreInSync] = useState(false);
+  const [bulkCancelingQueue, setBulkCancelingQueue] = useState(false);
+  const [bulkPromotingQueue, setBulkPromotingQueue] = useState(false);
+  const [bulkSyncOverrideOpen, setBulkSyncOverrideOpen] = useState(false);
+  const [bulkSyncOverrideBusy, setBulkSyncOverrideBusy] = useState(false);
+  const bulkSyncOverrideMenuRef = useRef<HTMLDivElement | null>(null);
 
   // On-demand download queueing & background indexer UI state
   const [queueingIds, setQueueingIds] = useState<Set<number>>(new Set());
@@ -2028,6 +2037,7 @@ export function CatalogPanel({
           queueableIds?: number[];
           downloadableIds?: number[];
           alreadyQueuedIds?: number[];
+          queuedOrDownloadingIds?: number[];
           installedOnMountedIds?: number[];
         };
         if (Array.isArray(data.ids) && data.ids.length > 0) {
@@ -2241,6 +2251,29 @@ export function CatalogPanel({
     }
   };
 
+  useEffect(() => {
+    if (!bulkSyncOverrideOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        bulkSyncOverrideMenuRef.current &&
+        event.target instanceof Node &&
+        !bulkSyncOverrideMenuRef.current.contains(event.target)
+      ) {
+        setBulkSyncOverrideOpen(false);
+      }
+    };
+    window.addEventListener('mousedown', handlePointerDown);
+    return () => window.removeEventListener('mousedown', handlePointerDown);
+  }, [bulkSyncOverrideOpen]);
+
+  useEffect(() => {
+    if (selectedCatalogIds.size === 0) {
+      setConfirmBulkCancelQueue(false);
+      setBulkCancelQueueIgnoreInSync(false);
+      setBulkSyncOverrideOpen(false);
+    }
+  }, [selectedCatalogIds.size]);
+
   const handleBulkSetSyncOverride = async (ids: number[], syncOverride: SyncOverrideMode) => {
     if (ids.length === 0) return;
     const res = await fetch('/api/items/sync-override', {
@@ -2251,7 +2284,11 @@ export function CatalogPanel({
       },
       body: JSON.stringify({ ids, syncOverride }),
     });
-    const parsed = await readJsonSafely<{ items?: RepositoryItemRecord[]; error?: string }>(res);
+    const parsed = await readJsonSafely<{
+      updated?: number;
+      items?: RepositoryItemRecord[];
+      error?: string;
+    }>(res);
     if (!parsed.ok) {
       throw new Error(parsed.errorMessage || 'Failed to update sync rule override');
     }
@@ -2261,6 +2298,122 @@ export function CatalogPanel({
       setActiveDetailItem((current) => (current ? (byId.get(current.id) ?? current) : current));
     }
     await loadCatalog(true);
+    await onRefreshStatus();
+  };
+
+  const handleBulkSyncOverrideAction = async (mode: SyncOverrideMode) => {
+    const ids = Array.from(selectedCatalogIds);
+    if (ids.length === 0 || bulkSyncOverrideBusy) return;
+    setBulkSyncOverrideOpen(false);
+    setBulkSyncOverrideBusy(true);
+    try {
+      await handleBulkSetSyncOverride(ids, mode);
+      const label =
+        mode === 'ignore'
+          ? 'Ignore in Auto-Sync'
+          : mode === 'pin'
+            ? 'Pin in Auto-Sync'
+            : 'Default Auto-Sync rules';
+      setQueueNotice(
+        `Updated ${ids.length.toLocaleString()} release${ids.length === 1 ? '' : 's'} to ${label}.`,
+      );
+    } catch (err) {
+      setQueueNotice(
+        `Could not update Auto-Sync override: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setBulkSyncOverrideBusy(false);
+    }
+  };
+
+  const handleBulkPromoteQueued = async (ids: number[]) => {
+    if (ids.length === 0 || bulkPromotingQueue) return;
+    setBulkPromotingQueue(true);
+    try {
+      const res = await fetch('/api/queue/promote', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'rgt-sync',
+        },
+        body: JSON.stringify({ ids }),
+      });
+      const parsed = await readJsonSafely<{
+        promotedCount?: number;
+        skippedActiveIds?: number[];
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        throw new Error(parsed.data?.error || parsed.errorMessage || `HTTP ${res.status}`);
+      }
+      const promotedCount = parsed.data?.promotedCount ?? 0;
+      setQueueNotice(
+        promotedCount > 0
+          ? `Promoted ${promotedCount.toLocaleString()} queued release${promotedCount === 1 ? '' : 's'} to Download Next.`
+          : 'No waiting queued releases were eligible to promote.',
+      );
+      await Promise.all([loadCatalog(true), onRefreshStatus()]);
+    } catch (err) {
+      setQueueNotice(
+        `Could not promote queued downloads: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setBulkPromotingQueue(false);
+    }
+  };
+
+  const handleBulkCancelQueuedDownloads = async (ids: number[], ignoreInSync: boolean) => {
+    if (ids.length === 0 || bulkCancelingQueue) return;
+    setBulkCancelingQueue(true);
+    try {
+      const res = await fetch('/api/items/cancel-downloads', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'rgt-sync',
+        },
+        body: JSON.stringify({ ids, ignoreInSync }),
+      });
+      const parsed = await readJsonSafely<{
+        canceledCount?: number;
+        canceledIds?: number[];
+        activeCanceledCount?: number;
+        removedPartialFiles?: number;
+        ignoredInSyncCount?: number;
+        error?: string;
+      }>(res);
+      if (!parsed.ok || !parsed.data) {
+        throw new Error(parsed.data?.error || parsed.errorMessage || `HTTP ${res.status}`);
+      }
+      const count = parsed.data.canceledCount ?? 0;
+      const activeCount = parsed.data.activeCanceledCount ?? 0;
+      const partials = parsed.data.removedPartialFiles ?? 0;
+      const ignored = parsed.data.ignoredInSyncCount ?? 0;
+      const parts = [
+        `Removed ${count.toLocaleString()} release${count === 1 ? '' : 's'} from download queue`,
+      ];
+      if (activeCount > 0) {
+        parts.push(`${activeCount} active transfer${activeCount === 1 ? '' : 's'} stopped`);
+      }
+      if (partials > 0) {
+        parts.push(`${partials} partial file${partials === 1 ? '' : 's'} discarded`);
+      }
+      if (ignored > 0) {
+        parts.push(`${ignored.toLocaleString()} marked Ignore in Auto-Sync`);
+      }
+      setQueueNotice(`${parts.join(' · ')}.`);
+      setConfirmBulkCancelQueue(false);
+      setBulkCancelQueueIgnoreInSync(false);
+      setSelectedCatalogIds(new Set());
+      setSelectedStatusById(new Map());
+      await Promise.all([loadCatalog(true), onRefreshStatus()]);
+    } catch (err) {
+      setQueueNotice(
+        `Could not remove from queue: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setBulkCancelingQueue(false);
+    }
   };
 
   const handleCreateCollection = async (name: string): Promise<UserCollectionRecord | null> => {
@@ -5417,7 +5570,7 @@ export function CatalogPanel({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              {!confirmCatalogBulk && !confirmBulkUninstall && (
+              {!confirmCatalogBulk && !confirmBulkUninstall && !confirmBulkEvict && !confirmBulkCancelQueue && (
                 <>
                   {onQueueDownload && selectionSummary.queueableIds.length > 0 && (
                     <button
@@ -5439,6 +5592,44 @@ export function CatalogPanel({
                       {queueingBulk
                         ? 'Queueing...'
                         : `Queue Downloads (${selectionSummary.queueableIds.length.toLocaleString()})`}
+                    </button>
+                  )}
+                  {selectionSummary.queuedOnlyIds.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={bulkPromotingQueue || bulkCancelingQueue}
+                      title="Move selected queued releases to the front of the queue to download next"
+                      onClick={() => void handleBulkPromoteQueued(selectionSummary.queuedOnlyIds)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold border border-crt-phosphor/65 bg-crt-phosphor/10 text-crt-phosphor hover:bg-crt-phosphor/20 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer tabular-nums"
+                    >
+                      {bulkPromotingQueue ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <ArrowUpToLine className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>
+                        Promote to Next ({selectionSummary.queuedOnlyIds.length.toLocaleString()})
+                      </span>
+                    </button>
+                  )}
+                  {selectionSummary.queuedOrDownloadingIds.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={bulkCancelingQueue}
+                      title="Remove selected queued or actively downloading releases from the download queue (optionally ignore in future Auto-Syncs)"
+                      onClick={() => {
+                        setConfirmCatalogBulk(false);
+                        setConfirmBulkUninstall(false);
+                        setConfirmBulkEvict(false);
+                        setBulkCancelQueueIgnoreInSync(false);
+                        setConfirmBulkCancelQueue(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-crt-crimson/60 bg-crt-crimson/10 text-crt-crimson hover:bg-crt-crimson/20 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer tabular-nums"
+                    >
+                      <XCircle className="h-3.5 w-3.5 shrink-0" />
+                      <span>
+                        Remove from Queue ({selectionSummary.queuedOrDownloadingIds.length.toLocaleString()})
+                      </span>
                     </button>
                   )}
                   {selectionSummary.installableIds.length > 0 && (
@@ -5490,6 +5681,7 @@ export function CatalogPanel({
                         onClick={() => {
                           setConfirmCatalogBulk(false);
                           setConfirmBulkUninstall(false);
+                          setConfirmBulkCancelQueue(false);
                           setConfirmBulkEvict(true);
                         }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-crt-amber/60 bg-crt-amber/10 text-crt-amber hover:bg-crt-amber/20 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer tabular-nums"
@@ -5515,6 +5707,7 @@ export function CatalogPanel({
                         onClick={() => {
                           setConfirmCatalogBulk(false);
                           setConfirmBulkEvict(false);
+                          setConfirmBulkCancelQueue(false);
                           setConfirmBulkUninstall(true);
                         }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-crt-amber/60 bg-crt-amber/10 text-crt-amber hover:bg-crt-amber/20 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-45 cursor-pointer"
@@ -5526,6 +5719,58 @@ export function CatalogPanel({
                         </span>
                       </button>
                     )}
+                  <div ref={bulkSyncOverrideMenuRef} className="relative">
+                    <button
+                      type="button"
+                      disabled={bulkSyncOverrideBusy}
+                      onClick={() => setBulkSyncOverrideOpen((prev) => !prev)}
+                      title="Bulk set Auto-Sync override (Ignore, Pin, or Default) for all selected releases"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium border border-crt-border text-crt-text hover:border-crt-phosphor hover:text-crt-phosphor rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer"
+                    >
+                      {bulkSyncOverrideBusy ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <SlidersHorizontal className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      <span>Auto-Sync</span>
+                      <ChevronDown className="h-3 w-3 opacity-75 shrink-0" />
+                    </button>
+                    {bulkSyncOverrideOpen && (
+                      <div
+                        role="menu"
+                        className="absolute right-0 mt-1.5 w-52 bg-crt-surface border border-crt-border-strong rounded shadow-xl py-1 z-30 text-xs font-mono"
+                      >
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void handleBulkSyncOverrideAction('ignore')}
+                          className="w-full px-3 py-2 text-left flex items-center gap-2 text-crt-crimson hover:bg-crt-crimson/10 transition-colors cursor-pointer"
+                        >
+                          <EyeOff className="h-3.5 w-3.5 shrink-0" />
+                          <span>Ignore in Auto-Sync</span>
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void handleBulkSyncOverrideAction('pin')}
+                          className="w-full px-3 py-2 text-left flex items-center gap-2 text-crt-phosphor hover:bg-crt-phosphor/10 transition-colors cursor-pointer"
+                        >
+                          <Pin className="h-3.5 w-3.5 shrink-0" />
+                          <span>Pin in Auto-Sync</span>
+                        </button>
+                        <div className="my-0.5 border-t border-crt-border/70" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => void handleBulkSyncOverrideAction('default')}
+                          className="w-full px-3 py-2 text-left flex items-center gap-2 text-crt-muted hover:text-crt-text hover:bg-crt-elevated/60 transition-colors cursor-pointer"
+                        >
+                          <RotateCcw className="h-3.5 w-3.5 shrink-0" />
+                          <span>Reset to Default</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
                   <CollectionPickerPopover
                     mode="bulk"
                     align="right"
@@ -5569,7 +5814,62 @@ export function CatalogPanel({
                   )}
                 </>
               )}
-              {confirmBulkEvict ? (
+              {confirmBulkCancelQueue ? (
+                <>
+                  <span className="text-xs font-mono text-crt-crimson tabular-nums">
+                    Remove {selectionSummary.queuedOrDownloadingIds.length.toLocaleString()} release
+                    {selectionSummary.queuedOrDownloadingIds.length === 1 ? '' : 's'} from download queue?
+                    Active transfers stop immediately; catalog metadata stays intact.
+                  </span>
+                  <label className="inline-flex items-center gap-1.5 text-xs font-mono text-crt-text cursor-pointer select-none whitespace-nowrap">
+                    <input
+                      type="checkbox"
+                      checked={bulkCancelQueueIgnoreInSync}
+                      disabled={bulkCancelingQueue}
+                      onChange={(e) => setBulkCancelQueueIgnoreInSync(e.target.checked)}
+                      className="h-3.5 w-3.5 accent-crt-crimson cursor-pointer"
+                    />
+                    <span>Also ignore in future Auto-Syncs</span>
+                  </label>
+                  <button
+                    type="button"
+                    disabled={
+                      bulkCancelingQueue || selectionSummary.queuedOrDownloadingIds.length === 0
+                    }
+                    onClick={() =>
+                      void handleBulkCancelQueuedDownloads(
+                        selectionSummary.queuedOrDownloadingIds,
+                        bulkCancelQueueIgnoreInSync,
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-crt-bg bg-crt-crimson hover:brightness-110 rounded transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
+                  >
+                    {bulkCancelingQueue ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                    ) : (
+                      <XCircle className="h-3.5 w-3.5 shrink-0" />
+                    )}
+                    <span>
+                      {bulkCancelingQueue
+                        ? 'Removing…'
+                        : bulkCancelQueueIgnoreInSync
+                          ? `Remove & Ignore (${selectionSummary.queuedOrDownloadingIds.length.toLocaleString()})`
+                          : `Confirm Remove (${selectionSummary.queuedOrDownloadingIds.length.toLocaleString()})`}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={bulkCancelingQueue}
+                    onClick={() => {
+                      setConfirmBulkCancelQueue(false);
+                      setBulkCancelQueueIgnoreInSync(false);
+                    }}
+                    className="px-3 py-1.5 text-xs border border-crt-border text-crt-muted hover:text-crt-text rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </>
+              ) : confirmBulkEvict ? (
                 <>
                   <span className="text-xs font-mono text-crt-amber tabular-nums">
                     Remove local files
@@ -5701,6 +6001,7 @@ export function CatalogPanel({
                     onClick={() => {
                       setConfirmBulkUninstall(false);
                       setConfirmBulkEvict(false);
+                      setConfirmBulkCancelQueue(false);
                       setConfirmCatalogBulk(true);
                     }}
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border border-crt-crimson/60 text-crt-crimson hover:bg-crt-crimson/10 rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer"

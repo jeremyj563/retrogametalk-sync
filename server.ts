@@ -1644,7 +1644,7 @@ async function bootstrap() {
               .map(Number)
               .filter((id: number) => Number.isInteger(id) && id > 0),
           ),
-        ).slice(0, 5000)
+        ).slice(0, 10000)
       : [];
     if (rawIds.length === 0) {
       res.status(400).json({ error: 'Provide one or more valid catalog item IDs' });
@@ -1658,6 +1658,65 @@ async function bootstrap() {
     const result = setCatalogItemsSyncOverride({ ids: rawIds, syncOverride });
     orchestrator.notifyInstalledStateChanged();
     res.json(result);
+  });
+
+  // Download Queue Manager endpoints (paginated live queue, filtered IDs, promote-to-next)
+  app.get('/api/queue', (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 200) : undefined;
+    const system = typeof req.query.system === 'string' ? req.query.system.slice(0, 100) : undefined;
+    const rawSort = typeof req.query.sort === 'string' ? req.query.sort : 'queue_order';
+    const sort =
+      rawSort === 'queue_order' ||
+      rawSort === 'size_desc' ||
+      rawSort === 'size_asc' ||
+      rawSort === 'title_asc' ||
+      rawSort === 'newest'
+        ? rawSort
+        : 'queue_order';
+    const page = Number(req.query.page) || 1;
+    const pageSize = Number(req.query.pageSize) || 50;
+    try {
+      res.json(orchestrator.getDownloadQueuePage({ search, system, sort, page, pageSize }));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/queue/ids', (req, res) => {
+    const search = typeof req.query.search === 'string' ? req.query.search.slice(0, 200) : undefined;
+    const system = typeof req.query.system === 'string' ? req.query.system.slice(0, 100) : undefined;
+    const rawSort = typeof req.query.sort === 'string' ? req.query.sort : 'queue_order';
+    const sort =
+      rawSort === 'queue_order' ||
+      rawSort === 'size_desc' ||
+      rawSort === 'size_asc' ||
+      rawSort === 'title_asc' ||
+      rawSort === 'newest'
+        ? rawSort
+        : 'queue_order';
+    try {
+      res.json(orchestrator.getDownloadQueueMatchingIds({ search, system, sort }));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/queue/promote', (req, res) => {
+    const rawList = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const ids: number[] = Array.from(
+      new Set<number>(
+        rawList.map(Number).filter((id: number) => Number.isInteger(id) && id > 0),
+      ),
+    ).slice(0, 5000);
+    if (ids.length === 0) {
+      res.status(400).json({ error: 'Provide one or more valid catalog item IDs to promote' });
+      return;
+    }
+    try {
+      res.json(orchestrator.promoteQueuedItems(ids));
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // User Collections CRUD & membership
@@ -1809,22 +1868,22 @@ async function bootstrap() {
     }
   });
 
-  app.post('/api/items/:id/cancel-download', async (req, res) => {
-    const itemId = Number(req.params.id);
-    if (!Number.isInteger(itemId) || itemId <= 0) {
-      res.status(400).json({ error: 'Invalid item ID' });
+  app.post('/api/items/cancel-downloads', async (req, res) => {
+    const rawList = Array.isArray(req.body?.ids) ? req.body.ids : [];
+    const ids: number[] = Array.from(
+      new Set<number>(
+        rawList.map(Number).filter((id: number) => Number.isInteger(id) && id > 0),
+      ),
+    ).slice(0, 10000);
+    if (ids.length === 0) {
+      res.status(400).json({ error: 'Provide one or more valid item IDs to remove from the queue' });
       return;
     }
     const ignoreInSync = req.body?.ignoreInSync === true;
     try {
-      const result = await orchestrator.cancelCatalogItemDownload(itemId, { ignoreInSync });
-      res.json(result);
+      res.json(await orchestrator.cancelCatalogItemDownloads(ids, { ignoreInSync }));
     } catch (err) {
-      const statusCode =
-        err && typeof err === 'object' && 'statusCode' in err && typeof (err as { statusCode?: unknown }).statusCode === 'number'
-          ? (err as { statusCode: number }).statusCode
-          : 500;
-      res.status(statusCode).json({ error: err instanceof Error ? err.message : String(err) });
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
     }
   });
 

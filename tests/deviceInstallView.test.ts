@@ -782,6 +782,8 @@ test('queue-aware tooltips clearly indicate adding to an active install queue', 
       {
         totalSelected: 3,
         queueableIds: [],
+        queuedOrDownloadingIds: [],
+        queuedOnlyIds: [],
         installableIds: [1, 2, 3],
         alreadyDownloadedCount: 3,
         alreadyQueuedCount: 0,
