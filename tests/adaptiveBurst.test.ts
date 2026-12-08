@@ -415,6 +415,25 @@ test('Config persistence (SQLite v36), runtime diff, and Config Backup round-tri
     const loadedProfile = db.getAdaptiveBurstHourlyProfile();
     assert.deepEqual(loadedProfile['3'], { successProbes: 4, throttleHits: 0, peakWorkers: 7 });
 
+    // Download thread history persistence in runtime_state
+    const sampleHistory = [
+      {
+        timestamp: '2026-12-08T01:00:00.000Z',
+        activeWorkers: 3,
+        targetWorkers: 3,
+        baseWorkers: 2,
+        bonusWorkers: 1,
+        maxBurstWorkers: 6,
+        effectiveChunks: 2,
+        bytesPerSec: 4_500_000,
+        phase: 'steady',
+        event: 'confirmed',
+      },
+    ];
+    db.saveAdaptiveBurstHistory(sampleHistory);
+    const loadedHistory = db.getAdaptiveBurstHistory();
+    assert.equal(loadedHistory.length, 1);
+
     // Runtime sync diff marks concurrencyChanged on adaptiveBurst changes
     const diff = diffRuntimeSyncSettings(initial, updated);
     assert.equal(diff.changed, true);
@@ -422,7 +441,7 @@ test('Config persistence (SQLite v36), runtime diff, and Config Backup round-tri
     assert.match(diff.changeSummary, /Bonus Threads/i);
 
     // Config Backup export & restore plan preserves adaptiveBurstEnabled & adaptiveBurstMax
-    const doc = buildConfigBackupSnapshot(updated, '1.64.0');
+    const doc = buildConfigBackupSnapshot(updated, '1.65.0');
     assert.equal(doc.settings.pacing.adaptiveBurstEnabled, true);
     assert.equal(doc.settings.pacing.adaptiveBurstMax, 8);
 
@@ -442,3 +461,78 @@ test('Config persistence (SQLite v36), runtime diff, and Config Backup round-tri
     fs.rmSync(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('AdaptiveConcurrencyController: records persisted thread history across probes, confirmations, throttles, and fixed-mode runs', () => {
+  const clock = createClock(Date.UTC(2026, 11, 8, 5, 0, 0));
+  const persistedSnapshots: number[] = [];
+  const ctrl = new AdaptiveConcurrencyController(
+    {
+      enabled: true,
+      baseWorkers: 2,
+      maxBurstWorkers: 6,
+      configuredChunks: 3,
+    },
+    {
+      now: clock.now,
+      historySampleIntervalMs: 20_000,
+      historyPersistIntervalMs: 30_000,
+      onHistoryChange: (hist) => persistedSnapshots.push(hist.length),
+    },
+  );
+
+  // Ramp to +1 probe (90s)
+  feedSamples(ctrl, clock, 90_000, 5_000, () => ({
+    totalActiveBps: 2.0 * 1024 * 1024,
+    activeWorkers: ctrl.getEffectiveWorkerLimit(),
+    queuedRemaining: 25,
+  }));
+
+  // Confirm +1 bonus slot (30s)
+  clock.advance(5_000);
+  feedSamples(ctrl, clock, 30_000, 5_000, () => ({
+    totalActiveBps: 3.0 * 1024 * 1024,
+    activeWorkers: 3,
+    queuedRemaining: 20,
+  }));
+
+  // Trigger mirror throttle backoff
+  clock.advance(5_000);
+  ctrl.recordMirrorThrottle('mirror.rgt.test', 503, 120);
+
+  const tel = ctrl.getTelemetry();
+  assert.ok(tel.history.length >= 4, 'expected periodic and event-driven history samples');
+  assert.ok(
+    tel.history.some((s) => s.event === 'probe' && s.targetWorkers === 3),
+    'expected probe event sample at 3 target workers',
+  );
+  assert.ok(
+    tel.history.some((s) => s.event === 'confirmed' && s.bonusWorkers === 1),
+    'expected confirmed bonus slot sample',
+  );
+  assert.ok(
+    tel.history.some((s) => s.event === 'throttle' && s.phase === 'cooldown'),
+    'expected throttle backoff event sample',
+  );
+  assert.equal(tel.hourlyProfile['5']?.successProbes, 1);
+  assert.equal(tel.hourlyProfile['5']?.throttleHits, 1);
+  assert.equal(tel.hourlyProfile['5']?.peakWorkers, 3);
+  assert.ok(persistedSnapshots.length >= 3, 'expected history persistence callbacks on state events');
+
+  // Rehydrating into a fresh controller restores full history cleanly
+  const restored = new AdaptiveConcurrencyController(
+    { enabled: false, baseWorkers: 2, maxBurstWorkers: 6, configuredChunks: 3 },
+    { now: clock.now },
+  );
+  restored.loadHistory(ctrl.exportHistory());
+  assert.equal(restored.getTelemetry().history.length, tel.history.length);
+
+  // Fixed (disabled) mode still records active thread samples without bonus workers
+  clock.advance(25_000);
+  restored.sampleThroughput({ totalActiveBps: 1.8 * 1024 * 1024, activeWorkers: 2, queuedRemaining: 5 });
+  const afterFixed = restored.getTelemetry().history;
+  assert.equal(afterFixed.length, tel.history.length + 1);
+  assert.equal(afterFixed[afterFixed.length - 1]?.phase, 'disabled');
+  assert.equal(afterFixed[afterFixed.length - 1]?.bonusWorkers, 0);
+  assert.equal(afterFixed[afterFixed.length - 1]?.activeWorkers, 2);
+});
+

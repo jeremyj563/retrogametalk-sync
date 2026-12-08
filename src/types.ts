@@ -639,6 +639,8 @@ export interface TransferSpeedSample {
   totalBytes: number | null;
   filename: string;
   systemName: string;
+  activeWorkers?: number;
+  activeChunks?: number;
 }
 
 export interface ReleaseTypeBreakdown {
@@ -669,6 +671,37 @@ export interface ActiveRunProgress {
   systemName: string | null;
 }
 
+export type AdaptiveBurstPhase = 'disabled' | 'steady' | 'probing' | 'saturated' | 'cooldown';
+
+export type AdaptiveBurstHistoryEvent =
+  | 'probe'
+  | 'confirmed'
+  | 'saturated'
+  | 'throttle'
+  | 'error'
+  | 'reset';
+
+export interface AdaptiveBurstHistorySample {
+  timestamp: string;
+  activeWorkers: number;
+  targetWorkers: number;
+  baseWorkers: number;
+  bonusWorkers: number;
+  maxBurstWorkers: number;
+  effectiveChunks: number;
+  bytesPerSec: number;
+  phase: AdaptiveBurstPhase;
+  event?: AdaptiveBurstHistoryEvent | null;
+}
+
+export interface AdaptiveBurstHourlyBucket {
+  successProbes: number;
+  throttleHits: number;
+  peakWorkers: number;
+}
+
+export type AdaptiveBurstHourlyProfile = Record<string, AdaptiveBurstHourlyBucket>;
+
 export interface AdaptiveBurstTelemetry {
   enabled: boolean;
   baseWorkers: number;
@@ -677,12 +710,14 @@ export interface AdaptiveBurstTelemetry {
   bonusWorkers: number;
   effectiveChunks: number;
   streamBudget: number;
-  phase: 'disabled' | 'steady' | 'probing' | 'saturated' | 'cooldown';
+  phase: AdaptiveBurstPhase;
   cooldownRemainingMs: number;
   probeElapsedMs: number | null;
   probeTargetMs: number | null;
   lastDecisionReason: string | null;
   throttledHosts: string[];
+  history?: AdaptiveBurstHistorySample[];
+  hourlyProfile?: AdaptiveBurstHourlyProfile;
 }
 
 export interface ServiceStatusSnapshot {

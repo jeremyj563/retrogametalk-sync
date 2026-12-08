@@ -505,6 +505,22 @@ export function saveAdaptiveBurstHourlyProfile(
   setRuntimeStateJson(ADAPTIVE_BURST_HOURLY_PROFILE_KEY, profile, targetDb);
 }
 
+const ADAPTIVE_BURST_HISTORY_KEY = 'adaptive_burst_thread_history_v1';
+
+export function getAdaptiveBurstHistory(
+  targetDb: Database.Database = getDb(),
+): unknown[] {
+  const raw = getRuntimeStateJson<unknown[]>(ADAPTIVE_BURST_HISTORY_KEY, targetDb);
+  return Array.isArray(raw) ? raw : [];
+}
+
+export function saveAdaptiveBurstHistory(
+  history: unknown[],
+  targetDb: Database.Database = getDb(),
+): void {
+  setRuntimeStateJson(ADAPTIVE_BURST_HISTORY_KEY, Array.isArray(history) ? history : [], targetDb);
+}
+
 const RATINGS_SYNC_STATE_KEY = 'ratings_sync_state';
 
 export function getSystemRatingsSyncState(

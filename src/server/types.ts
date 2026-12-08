@@ -635,6 +635,8 @@ export interface TransferSpeedSample {
   totalBytes: number | null;
   filename: string;
   systemName: string;
+  activeWorkers?: number;
+  activeChunks?: number;
 }
 
 export interface SystemBreakdown {

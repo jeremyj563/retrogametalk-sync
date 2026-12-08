@@ -1,5 +1,26 @@
 export type AdaptiveBurstPhase = 'disabled' | 'steady' | 'probing' | 'saturated' | 'cooldown';
 
+export type AdaptiveBurstHistoryEvent =
+  | 'probe'
+  | 'confirmed'
+  | 'saturated'
+  | 'throttle'
+  | 'error'
+  | 'reset';
+
+export interface AdaptiveBurstHistorySample {
+  timestamp: string;
+  activeWorkers: number;
+  targetWorkers: number;
+  baseWorkers: number;
+  bonusWorkers: number;
+  maxBurstWorkers: number;
+  effectiveChunks: number;
+  bytesPerSec: number;
+  phase: AdaptiveBurstPhase;
+  event?: AdaptiveBurstHistoryEvent | null;
+}
+
 export interface AdaptiveBurstHourlyBucket {
   successProbes: number;
   throttleHits: number;
@@ -22,6 +43,8 @@ export interface AdaptiveBurstTelemetry {
   probeTargetMs: number | null;
   lastDecisionReason: string | null;
   throttledHosts: string[];
+  history: AdaptiveBurstHistorySample[];
+  hourlyProfile: AdaptiveBurstHourlyProfile;
 }
 
 export interface AdaptiveBurstConfigInput {
@@ -46,9 +69,13 @@ export interface AdaptiveBurstOptions {
   throttleBurstCoalesceMs?: number;
   backoffResetCleanMs?: number;
   hostCooldownMs?: number;
+  historySampleIntervalMs?: number;
+  historyMaxSamples?: number;
+  historyPersistIntervalMs?: number;
   onTargetChange?: (prevTarget: number, nextTarget: number, reason: string) => void;
   onLog?: (level: 'info' | 'warn' | 'debug', message: string, detail?: string) => void;
   onProfileChange?: (profile: AdaptiveBurstHourlyProfile) => void;
+  onHistoryChange?: (history: AdaptiveBurstHistorySample[]) => void;
 }
 
 interface ThroughputSample {
@@ -105,6 +132,69 @@ export function sanitizeAdaptiveBurstHourlyProfile(raw: unknown): AdaptiveBurstH
   return clean;
 }
 
+const VALID_BURST_PHASES = new Set<AdaptiveBurstPhase>([
+  'disabled',
+  'steady',
+  'probing',
+  'saturated',
+  'cooldown',
+]);
+
+const VALID_BURST_EVENTS = new Set<AdaptiveBurstHistoryEvent>([
+  'probe',
+  'confirmed',
+  'saturated',
+  'throttle',
+  'error',
+  'reset',
+]);
+
+export function sanitizeAdaptiveBurstHistory(
+  raw: unknown,
+  maxSamples = 240,
+): AdaptiveBurstHistorySample[] {
+  if (!Array.isArray(raw)) return [];
+  const cap = Math.max(10, Math.min(1000, Math.round(maxSamples || 240)));
+  const clean: AdaptiveBurstHistorySample[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    const obj = entry as Record<string, unknown>;
+    if (typeof obj.timestamp !== 'string' || !Number.isFinite(Date.parse(obj.timestamp))) continue;
+    const baseWorkers = Math.max(1, Math.min(4, Math.round(Number(obj.baseWorkers) || 1)));
+    const maxBurstWorkers = Math.max(
+      baseWorkers,
+      Math.min(8, Math.round(Number(obj.maxBurstWorkers) || baseWorkers)),
+    );
+    const targetWorkers = Math.max(
+      baseWorkers,
+      Math.min(8, Math.round(Number(obj.targetWorkers) || baseWorkers)),
+    );
+    const activeWorkers = Math.max(0, Math.min(16, Math.round(Number(obj.activeWorkers) || 0)));
+    const bonusWorkers = Math.max(0, Math.min(8, targetWorkers - baseWorkers));
+    const effectiveChunks = Math.max(1, Math.min(4, Math.round(Number(obj.effectiveChunks) || 1)));
+    const bytesPerSec = Math.max(0, Math.round(Number(obj.bytesPerSec) || 0));
+    const phaseRaw = typeof obj.phase === 'string' ? (obj.phase as AdaptiveBurstPhase) : 'steady';
+    const phase: AdaptiveBurstPhase = VALID_BURST_PHASES.has(phaseRaw) ? phaseRaw : 'steady';
+    const eventRaw =
+      typeof obj.event === 'string' && VALID_BURST_EVENTS.has(obj.event as AdaptiveBurstHistoryEvent)
+        ? (obj.event as AdaptiveBurstHistoryEvent)
+        : null;
+    clean.push({
+      timestamp: obj.timestamp,
+      activeWorkers,
+      targetWorkers,
+      baseWorkers,
+      bonusWorkers,
+      maxBurstWorkers,
+      effectiveChunks,
+      bytesPerSec,
+      phase,
+      event: eventRaw,
+    });
+  }
+  return clean.length > cap ? clean.slice(clean.length - cap) : clean;
+}
+
 /**
  * Computes the combined HTTP stream ceiling (`workers * chunks`) so bursting up to
  * 6-8 parallel games gracefully trims per-file Range chunks (3 -> 2 -> 1) instead
@@ -141,9 +231,13 @@ export class AdaptiveConcurrencyController {
   private readonly throttleBurstCoalesceMs: number;
   private readonly backoffResetCleanMs: number;
   private readonly hostCooldownMs: number;
+  private readonly historySampleIntervalMs: number;
+  private readonly historyMaxSamples: number;
+  private readonly historyPersistIntervalMs: number;
   private readonly onTargetChange?: (prevTarget: number, nextTarget: number, reason: string) => void;
   private readonly onLog?: (level: 'info' | 'warn' | 'debug', message: string, detail?: string) => void;
   private readonly onProfileChange?: (profile: AdaptiveBurstHourlyProfile) => void;
+  private readonly onHistoryChange?: (history: AdaptiveBurstHistorySample[]) => void;
 
   private enabled = false;
   private baseWorkers = 2;
@@ -167,6 +261,12 @@ export class AdaptiveConcurrencyController {
   private completionSamples: CompletionSample[] = [];
   private perHostThrottles = new Map<string, HostThrottleEntry>();
   private hourlyProfile: AdaptiveBurstHourlyProfile = {};
+  private history: AdaptiveBurstHistorySample[] = [];
+  private lastHistorySampleMs = 0;
+  private lastHistoryPersistMs = 0;
+  private historyDirty = false;
+  private lastObservedActiveWorkers = 0;
+  private lastObservedBps = 0;
 
   constructor(initialConfig: AdaptiveBurstConfigInput, opts: AdaptiveBurstOptions = {}) {
     this.now = opts.now ?? (() => Date.now());
@@ -186,9 +286,13 @@ export class AdaptiveConcurrencyController {
     this.throttleBurstCoalesceMs = opts.throttleBurstCoalesceMs ?? 3_000;
     this.backoffResetCleanMs = opts.backoffResetCleanMs ?? 30 * 60_000;
     this.hostCooldownMs = opts.hostCooldownMs ?? 5 * 60_000;
+    this.historySampleIntervalMs = opts.historySampleIntervalMs ?? 20_000;
+    this.historyMaxSamples = Math.max(20, Math.min(1000, opts.historyMaxSamples ?? 240));
+    this.historyPersistIntervalMs = opts.historyPersistIntervalMs ?? 30_000;
     this.onTargetChange = opts.onTargetChange;
     this.onLog = opts.onLog;
     this.onProfileChange = opts.onProfileChange;
+    this.onHistoryChange = opts.onHistoryChange;
 
     this.lastCleanAnchorMs = this.now();
     this.updateConfig(initialConfig, { silent: true });
@@ -200,6 +304,30 @@ export class AdaptiveConcurrencyController {
 
   exportHourlyProfile(): AdaptiveBurstHourlyProfile {
     return sanitizeAdaptiveBurstHourlyProfile(this.hourlyProfile);
+  }
+
+  loadHistory(raw: unknown): void {
+    this.history = sanitizeAdaptiveBurstHistory(raw, this.historyMaxSamples);
+    this.historyDirty = false;
+    const last = this.history[this.history.length - 1];
+    if (last) {
+      const parsed = Date.parse(last.timestamp);
+      if (Number.isFinite(parsed)) {
+        this.lastHistorySampleMs = parsed;
+      }
+    }
+  }
+
+  exportHistory(): AdaptiveBurstHistorySample[] {
+    return this.history.map((s) => ({ ...s }));
+  }
+
+  recordIdle(): void {
+    this.lastObservedActiveWorkers = 0;
+    this.lastObservedBps = 0;
+    if (this.historyDirty) {
+      this.flushHistoryPersistence(this.now(), true);
+    }
   }
 
   updateConfig(
@@ -345,6 +473,10 @@ export class AdaptiveConcurrencyController {
 
     this.speedSamples.push({ atMs: nowMs, bps, activeWorkers });
     this.pruneSamples(nowMs);
+    this.lastObservedActiveWorkers = activeWorkers;
+    this.lastObservedBps = bps;
+
+    this.maybeRecordPeriodicHistory(nowMs, activeWorkers, bps);
 
     if (!this.enabled) {
       return;
@@ -406,6 +538,7 @@ export class AdaptiveConcurrencyController {
 
       const reason = `Probing +1 bonus slot (${prevTarget} -> ${this.currentTargetWorkers})`;
       this.lastDecisionReason = reason;
+      this.appendHistorySample(nowMs, activeWorkers, bps, 'probe');
       this.onLog?.(
         'debug',
         `[AdaptiveBurst] ${reason}`,
@@ -463,6 +596,7 @@ export class AdaptiveConcurrencyController {
             : `throughput +${gainPct}% (${formatSpeedMb(this.probeBaselineBps)} -> ${formatSpeedMb(resultBps)})`;
         const reason = `Kept ${this.currentTargetWorkers} workers (${metricDetail})`;
         this.lastDecisionReason = reason;
+        this.appendHistorySample(nowMs, activeWorkers, resultBps || bps, 'confirmed');
         this.onLog?.(
           'info',
           `[AdaptiveBurst] +1 bonus slot confirmed (${this.currentTargetWorkers - 1} -> ${this.currentTargetWorkers}): ${metricDetail}`,
@@ -478,6 +612,7 @@ export class AdaptiveConcurrencyController {
         const gainPct = Math.round(bpsGainRatio * 100);
         const reason = `Bandwidth flat (${gainPct >= 0 ? '+' : ''}${gainPct}%); stepping back ${prevTarget} -> ${this.currentTargetWorkers} (cooldown ${formatDurationShort(this.saturationCooldownMs)})`;
         this.lastDecisionReason = reason;
+        this.appendHistorySample(nowMs, activeWorkers, resultBps || bps, 'saturated');
         this.onLog?.(
           'info',
           `[AdaptiveBurst] ${reason}`,
@@ -537,6 +672,7 @@ export class AdaptiveConcurrencyController {
 
     const reason = `Mirror ${statusCode} on ${normHost}: target ${prevTarget} -> ${this.currentTargetWorkers} (cooldown ${formatDurationShort(cooldownMs)})`;
     this.lastDecisionReason = reason;
+    this.appendHistorySample(nowMs, this.lastObservedActiveWorkers, this.lastObservedBps, 'throttle');
     this.onLog?.(
       'warn',
       `[AdaptiveBurst] ${reason}`,
@@ -574,6 +710,7 @@ export class AdaptiveConcurrencyController {
     const normHost = (host || 'mirror').trim().toLowerCase();
     const reason = `Transfer reset on ${normHost}: target ${prevTarget} -> ${this.currentTargetWorkers} (cooldown ${formatDurationShort(cooldownMs)})`;
     this.lastDecisionReason = reason;
+    this.appendHistorySample(nowMs, this.lastObservedActiveWorkers, this.lastObservedBps, 'error');
     this.onLog?.('debug', `[AdaptiveBurst] ${reason}`, reasonText.slice(0, 140));
 
     if (this.currentTargetWorkers !== prevTarget) {
@@ -619,7 +756,84 @@ export class AdaptiveConcurrencyController {
       probeTargetMs: this.phase === 'probing' ? this.probeEvaluationMs : null,
       lastDecisionReason: this.lastDecisionReason,
       throttledHosts,
+      history: this.history.map((s) => ({ ...s })),
+      hourlyProfile: this.exportHourlyProfile(),
     };
+  }
+
+  private maybeRecordPeriodicHistory(
+    nowMs: number,
+    activeWorkers: number,
+    bps: number,
+  ): void {
+    if (activeWorkers <= 0) return;
+    const last = this.history[this.history.length - 1];
+    const effectiveWorkers = this.getEffectiveWorkerLimit();
+    const workerCountChanged =
+      !last ||
+      last.activeWorkers !== activeWorkers ||
+      last.targetWorkers !== effectiveWorkers ||
+      last.phase !== this.phase;
+    const elapsed = nowMs - this.lastHistorySampleMs;
+    if (
+      this.history.length === 0 ||
+      elapsed >= this.historySampleIntervalMs ||
+      (workerCountChanged && elapsed >= 2_000)
+    ) {
+      this.appendHistorySample(nowMs, activeWorkers, bps, null);
+    }
+  }
+
+  private appendHistorySample(
+    nowMs: number,
+    activeWorkers: number,
+    bps: number,
+    event: AdaptiveBurstHistoryEvent | null,
+  ): void {
+    const targetWorkers = this.getEffectiveWorkerLimit();
+    const sample: AdaptiveBurstHistorySample = {
+      timestamp: new Date(nowMs).toISOString(),
+      activeWorkers: Math.max(0, Math.round(activeWorkers)),
+      targetWorkers,
+      baseWorkers: this.baseWorkers,
+      bonusWorkers: Math.max(0, targetWorkers - this.baseWorkers),
+      maxBurstWorkers: this.maxBurstWorkers,
+      effectiveChunks: this.getEffectiveChunkCount(),
+      bytesPerSec: Math.max(0, Math.round(bps)),
+      phase: this.phase,
+      event,
+    };
+
+    // If a discrete event fires within the same second as a periodic sample, upgrade that point
+    // rather than stacking duplicate timestamps
+    const prev = this.history[this.history.length - 1];
+    if (
+      event !== null &&
+      prev &&
+      !prev.event &&
+      Math.abs(nowMs - this.lastHistorySampleMs) < 1_000
+    ) {
+      this.history[this.history.length - 1] = sample;
+    } else {
+      this.history.push(sample);
+      if (this.history.length > this.historyMaxSamples) {
+        this.history.splice(0, this.history.length - this.historyMaxSamples);
+      }
+    }
+
+    this.lastHistorySampleMs = nowMs;
+    this.historyDirty = true;
+    this.flushHistoryPersistence(nowMs, event !== null);
+  }
+
+  private flushHistoryPersistence(nowMs: number, force: boolean): void {
+    if (!this.onHistoryChange || !this.historyDirty) return;
+    if (!force && nowMs - this.lastHistoryPersistMs < this.historyPersistIntervalMs) {
+      return;
+    }
+    this.lastHistoryPersistMs = nowMs;
+    this.historyDirty = false;
+    this.onHistoryChange(this.exportHistory());
   }
 
   private getStabilityWindowForHour(nowMs: number): number {

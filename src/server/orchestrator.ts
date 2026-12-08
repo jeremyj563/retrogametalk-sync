@@ -17,6 +17,7 @@ import {
   deleteRepositoryItemsByIds,
   deleteRepositoryItemsByLocalPaths,
   evictLocalFilesForReleaseIdsAsync,
+  getAdaptiveBurstHistory,
   getAdaptiveBurstHourlyProfile,
   getCatalogReleaseCountsBySystem,
   getCatalogTotalsAndSystems,
@@ -54,6 +55,7 @@ import {
   recordSuccessfulLogin,
   releaseDistributedLock,
   releaseExistsInCatalog,
+  saveAdaptiveBurstHistory,
   saveAdaptiveBurstHourlyProfile,
   saveDiscoveredSystems,
   saveQueueRecoveryState,
@@ -814,9 +816,17 @@ export class ScraperOrchestrator extends EventEmitter {
             // Non-fatal persistence error
           }
         },
+        onHistoryChange: (history) => {
+          try {
+            saveAdaptiveBurstHistory(history);
+          } catch {
+            // Non-fatal persistence error
+          }
+        },
       },
     );
     this.adaptiveBurst.loadHourlyProfile(getAdaptiveBurstHourlyProfile());
+    this.adaptiveBurst.loadHistory(getAdaptiveBurstHistory());
     this.client = new RetroGameTalkClient(this.rateLimiter, () => getInternalConfig(), this.adaptiveBurst);
 
     let persistedAuthAt = getLastAuthenticatedAt();
@@ -3982,6 +3992,7 @@ export class ScraperOrchestrator extends EventEmitter {
     this.activeTransfer = null;
     this.activeSyncItem = null;
     this.activeRunProgress = null;
+    this.adaptiveBurst.recordIdle();
     this.emit('transfer', null);
   }
 
@@ -4001,6 +4012,7 @@ export class ScraperOrchestrator extends EventEmitter {
     const orderedTransfers = this.getOrderedActiveTransfers();
     if (orderedTransfers.length === 0) {
       this.activeTransfer = null;
+      this.adaptiveBurst.recordIdle();
       this.emit('transfer', null);
       return;
     }
@@ -4064,6 +4076,8 @@ export class ScraperOrchestrator extends EventEmitter {
         totalBytes: primary.totalBytes,
         filename: primary.filename,
         systemName: primary.systemName,
+        activeWorkers,
+        activeChunks: totalChunks,
       });
       if (this.transferHistory.length > 90) {
         this.transferHistory.shift();

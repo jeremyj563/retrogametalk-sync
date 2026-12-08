@@ -4,6 +4,13 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.65.0] - 2026-12-08
+
+- Added persisted **Download Threads & Bonus Burst** telemetry and modernized the auto-cycling **Sync** telemetry deck to match the current architecture:
+  - **Persisted Thread History & 24h Local Profile (`adaptiveBurst.ts`, `db.ts`, `orchestrator.ts`)**: Captured active download workers, AIMD target slots, bonus threads, effective per-file chunks, aggregate transfer speed, and discrete burst lifecycle events (`probe`, `confirmed`, `saturated`, `throttle`, `error`) in SQLite (`runtime_state_kv`) so historical thread scaling survives container restarts, and exposed both the 240-point thread timeline and 24-hour learned headroom profile in status snapshots.
+  - **New `Threads` Telemetry Card (`TelemetryDeck.tsx`, `telemetryDeck.ts`)**: Added a dedicated **Threads** slide with an interactive step-area **Timeline** (active workers, shaded bonus-thread band above baseline, cap reference, and burst event markers) plus a **24h** local-time bar chart showing which hours of your day RetroGameTalk grants bonus download slots.
+  - **Modernized Telemetry Deck Slides (`TelemetryDeck.tsx`, `App.tsx`, `orchestrator.ts`)**: Folded rolling `p50/p95/max` latency percentiles into a sub-view toggle inside **Pacing** (keeping all 8 tabs crisp with automatic legacy preference migration), enriched **Speed** tooltips with parallel thread & stream counts while filtering dry-runs/0-byte runs out of **View: Runs**, updated **Runs** to label `queue` downloads and read `index_first` dry-run summaries, added failed-bar segments, estimated queue size (`~GB`), outdated device counts, and live indexer/ratings status to **Index**, added mirror cooldown & free-disk guardrail readouts to **Health** and **Consoles**, and updated **Types** for normalized release tags.
+
 ## [1.64.1] - 2026-12-08
 
 - Reworked the **Download Filtered → View list** flow in the **Catalog** so previewing and queueing unqueued releases never traps the view on an empty 0-item list:

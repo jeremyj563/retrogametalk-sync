@@ -1310,6 +1310,8 @@ export default function App() {
               totalBytes: primaryTransfer.totalBytes,
               filename: primaryTransfer.filename,
               systemName: primaryTransfer.systemName,
+              activeWorkers: primaryTransfer.activeWorkers ?? nextActiveTransfers.length,
+              activeChunks: primaryTransfer.activeChunks ?? undefined,
             },
           ].slice(-90);
           return {
