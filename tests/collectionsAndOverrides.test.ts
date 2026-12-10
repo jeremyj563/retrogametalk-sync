@@ -62,6 +62,34 @@ test('normalizeSyncOverride and doesCatalogReleaseMatchSyncRules enforce pin and
     ),
     false,
   );
+
+  // With includeIgnored: true (interactive Catalog Sync Rules + Ignored), evaluates rule scope only
+  assert.equal(
+    doesCatalogReleaseMatchSyncRules(
+      {
+        systemName: 'snes-rom',
+        releaseType: 'English Translation',
+        releaseTags: ['English Translation'],
+        syncOverride: 'ignore',
+      },
+      rules,
+      { includeIgnored: true },
+    ),
+    true,
+  );
+  assert.equal(
+    doesCatalogReleaseMatchSyncRules(
+      {
+        systemName: 'gba-rom',
+        releaseType: 'Retail ROM',
+        releaseTags: ['Retail ROM'],
+        syncOverride: 'ignore',
+      },
+      rules,
+      { includeIgnored: true },
+    ),
+    false,
+  );
 });
 
 test('SQLite migration v25, favorites, custom collections CRUD & cascade deletes, and sync rule override parity', async () => {
@@ -312,6 +340,68 @@ test('SQLite migration v25, favorites, custom collections CRUD & cascade deletes
     assert.deepEqual(onlyPinned.items.map((i) => i.id), [idPinnedGba]);
     const onlyIgnored = db.queryRepositoryItems({ syncOverride: 'ignore', limit: 20, offset: 0 });
     assert.deepEqual(onlyIgnored.items.map((i) => i.id), [idIgnoredSnes]);
+
+    // 7. Combining syncRules + syncOverride: 'ignore' shows ignored releases inside Sync Rules scope
+    //    while excluding ignored releases outside Sync Rules, and keeps badge counts 1-to-1 accurate.
+    const idIgnoredOutsideGba = Number(
+      insertRelease.run(
+        'https://retrogametalk.com/repo/gba-rom/ignored-outside/',
+        'gba-rom/ignored-outside',
+        '/tmp/roms/gba-rom/ignored-outside',
+        'gba-rom',
+        'Retail ROM',
+        '["Retail ROM"]',
+        'Ignored GBA Outside Rules',
+        2048,
+        'available',
+        '2026-11-01T00:00:00.000Z',
+        null,
+        null,
+      ).lastInsertRowid,
+    );
+    db.setCatalogItemsSyncOverride({ ids: [idIgnoredOutsideGba], syncOverride: 'ignore' });
+
+    // With Sync Rules ON alone: Ignored badge counts ONLY ignored releases within Sync Rules (1, not 2)
+    const syncRulesScoped = db.queryRepositoryItems({ syncRules: true, limit: 20, offset: 0 });
+    assert.deepEqual(
+      syncRulesScoped.items.map((i) => i.id).sort((a, b) => a - b),
+      [idMatchedSnes, idPinnedGba].sort((a, b) => a - b),
+    );
+    assert.equal(syncRulesScoped.facets.counts?.syncOverrides?.ignored, 1);
+
+    // With Sync Rules ON + Override: Ignored: returns the exact 1 ignored release inside Sync Rules
+    const syncRulesIgnored = db.queryRepositoryItems({
+      syncRules: true,
+      syncOverride: 'ignore',
+      limit: 20,
+      offset: 0,
+    });
+    assert.equal(syncRulesIgnored.total, 1);
+    assert.deepEqual(syncRulesIgnored.items.map((i) => i.id), [idIgnoredSnes]);
+    assert.equal(syncRulesIgnored.facets.counts?.syncRulesMatched, 1);
+    assert.equal(syncRulesIgnored.facets.counts?.syncOverrides?.ignored, 1);
+
+    // queryRepositoryItemIds matches identically for Select All / Download Filtered
+    const syncRulesIgnoredIds = db.queryRepositoryItemIds({
+      syncRules: true,
+      syncOverride: 'ignore',
+    });
+    assert.deepEqual(syncRulesIgnoredIds.ids, [idIgnoredSnes]);
+
+    // With Sync Rules OFF + Override: Ignored: shows both ignored items, and Sync Rules badge previews 1
+    const allIgnored = db.queryRepositoryItems({ syncOverride: 'ignore', limit: 20, offset: 0 });
+    assert.equal(allIgnored.total, 2);
+    assert.equal(allIgnored.facets.counts?.syncRulesMatched, 1);
+    assert.equal(allIgnored.facets.counts?.syncOverrides?.ignored, 2);
+
+    // Auto-Sync & Preflight remain strictly unaffected (both ignored releases stay excluded)
+    const ruleSyncAfter = db.listCatalogReleasesForRuleSync(db.getPublicConfig());
+    assert.deepEqual(
+      ruleSyncAfter.matched.map((r) => r.id).sort((a, b) => a - b),
+      [idMatchedSnes, idPinnedGba].sort((a, b) => a - b),
+    );
+    const preflightAfter = db.computeSyncPreflightSummary();
+    assert.equal(preflightAfter.totalRuleMatched, 2);
   } finally {
     if (prevDataDir === undefined) delete process.env.DATA_DIR;
     else process.env.DATA_DIR = prevDataDir;

@@ -4,6 +4,11 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.66.1] - 2026-12-10
+
+- Fixed combining the **Sync Rules** and **Override: Ignored** filters in the **Catalog** so they return ignored releases within your Sync Rules scope instead of contradicting to 0 results:
+  - **1-to-1 Scoped Ignored Filtering & Counts (`syncRuleMatcher.ts`, `db.ts`, `CatalogPanel.tsx`)**: When both **Sync Rules** and **Ignored** are active in the Catalog, releases are matched against your Sync Rules' target consoles and allowed release types (without excluding `ignore` overrides), and the **Ignored (N)** / **Sync Rules (N)** badge counts match the exact resulting subset symmetrically while keeping automated Sync Runs and Sync Preflight strictly excluding ignored releases.
+
 ## [1.66.0] - 2026-12-10
 
 - Added single-step **Queue Up Next** priority queueing across the **Catalog** and **Game Detail Drawer** without cluttering the interface with extra buttons:

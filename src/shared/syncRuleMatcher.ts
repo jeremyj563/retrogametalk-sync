@@ -219,15 +219,25 @@ export function compileSyncRuleConfig(config: SyncRuleConfigLike): CompiledSyncR
   };
 }
 
+export interface SyncRuleMatchOptions {
+  /**
+   * When true, evaluates whether the release falls inside the Sync Rules scope
+   * (target consoles + allowed release types) even when `syncOverride === 'ignore'`.
+   * Used only by interactive Catalog filtering when combining Sync Rules + Ignored.
+   */
+  includeIgnored?: boolean;
+}
+
 export function doesCatalogReleaseMatchCompiledSyncRules(
   release: SyncRuleReleaseCandidate,
   compiled: CompiledSyncRuleConfig,
+  options?: SyncRuleMatchOptions,
 ): boolean {
   const override = normalizeSyncOverride(release.syncOverride);
   if (override === 'pin') {
     return true;
   }
-  if (override === 'ignore') {
+  if (override === 'ignore' && !options?.includeIgnored) {
     return false;
   }
 
@@ -273,8 +283,13 @@ export function doesCatalogReleaseMatchCompiledSyncRules(
 export function doesCatalogReleaseMatchSyncRules(
   release: SyncRuleReleaseCandidate,
   config: SyncRuleConfigLike,
+  options?: SyncRuleMatchOptions,
 ): boolean {
-  return doesCatalogReleaseMatchCompiledSyncRules(release, compileSyncRuleConfig(config));
+  return doesCatalogReleaseMatchCompiledSyncRules(
+    release,
+    compileSyncRuleConfig(config),
+    options,
+  );
 }
 
 export function formatSyncRuleScopeSummary(

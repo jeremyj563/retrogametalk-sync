@@ -3769,7 +3769,9 @@ function loadScopedFacetRows(
     const indexMap = ruleIndexMap ?? loadAllReleaseRuleIndexMap();
     const allowedTypes = normalizeAllowedReleaseTypes(cfg.allowedReleaseTypes);
     return filterRuleMatchedRowsByDownloadedState(
-      filterCandidateRowsBySyncRules(rows, cfg, indexMap),
+      filterCandidateRowsBySyncRules(rows, cfg, indexMap, {
+        includeIgnored: scopedParams.syncOverride === 'ignore',
+      }),
       scopedParams.downloaded,
       allowedTypes,
       indexMap,
@@ -4462,6 +4464,7 @@ function filterCandidateRowsBySyncRules<T extends RuleFilterRow>(
   rows: T[],
   cfg: ScraperConfigPublic,
   ruleIndexMap?: Map<number, CachedReleaseRuleData>,
+  options?: { includeIgnored?: boolean },
 ): T[] {
   const compiled = compileSyncRuleConfig(cfg);
   const indexLookup = !compiled.compiledTypes.isUnfiltered
@@ -4477,6 +4480,7 @@ function filterCandidateRowsBySyncRules<T extends RuleFilterRow>(
         syncOverride: row.sync_override,
       },
       compiled,
+      options,
     ),
   );
 }
@@ -4532,7 +4536,9 @@ function listDownloadedFacetCounts(
          FROM catalog_releases ${where}`,
       )
       .all(...args) as RuleFilterRow[];
-    const matched = filterCandidateRowsBySyncRules(candidateRows, resolvedCfg, indexMap);
+    const matched = filterCandidateRowsBySyncRules(candidateRows, resolvedCfg, indexMap, {
+      includeIgnored: scopedParams.syncOverride === 'ignore',
+    });
     let downloaded = 0;
     let notDownloaded = 0;
     for (const row of matched) {
@@ -4600,7 +4606,9 @@ function listInstalledFacetCounts(
       )
       .all(...args) as RuleFilterRow[];
     const matched = filterRuleMatchedRowsByDownloadedState(
-      filterCandidateRowsBySyncRules(candidateRows, resolvedCfg, indexMap),
+      filterCandidateRowsBySyncRules(candidateRows, resolvedCfg, indexMap, {
+        includeIgnored: scopedParams.syncOverride === 'ignore',
+      }),
       scopedParams.downloaded,
       allowedTypes,
       indexMap,
@@ -4686,7 +4694,9 @@ function listSyncRulesMatchedFacetCount(
     )
     .all(...args) as RuleFilterRow[];
   const matched = filterRuleMatchedRowsByDownloadedState(
-    filterCandidateRowsBySyncRules(candidateRows, cfg, indexMap),
+    filterCandidateRowsBySyncRules(candidateRows, cfg, indexMap, {
+      includeIgnored: scopedParams.syncOverride === 'ignore',
+    }),
     params.downloaded,
     allowedTypes,
     indexMap,
@@ -4720,7 +4730,9 @@ function listCurationFacetCounts(
       )
       .all(...favArgs) as RuleFilterRow[];
     const matched = filterRuleMatchedRowsByDownloadedState(
-      filterCandidateRowsBySyncRules(favCandidates, resolvedCfg, indexMap),
+      filterCandidateRowsBySyncRules(favCandidates, resolvedCfg, indexMap, {
+        includeIgnored: favScopedParams.syncOverride === 'ignore',
+      }),
       favScopedParams.downloaded,
       allowedTypes,
       indexMap,
@@ -4731,6 +4743,43 @@ function listCurationFacetCounts(
       .prepare(`SELECT SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END) AS fav_cnt FROM catalog_releases ${favWhere}`)
       .get(...favArgs) as { fav_cnt: number | null } | undefined;
     favorites = Number(favRow?.fav_cnt || 0);
+  }
+
+  if (params.syncRules && resolvedCfg) {
+    const indexMap = ruleIndexMap ?? loadAllReleaseRuleIndexMap();
+    const allowedTypes = normalizeAllowedReleaseTypes(resolvedCfg.allowedReleaseTypes);
+    const overrideScopedParams: CatalogQueryFilterParams = {
+      ...params,
+      syncOverride: undefined,
+      syncRules: undefined,
+    };
+    const { where: overrideWhere, args: overrideArgs } = buildCatalogWhereAndOrder(
+      overrideScopedParams,
+      resolvedCfg,
+    );
+    const candidates = getDb()
+      .prepare(
+        `SELECT id, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override
+         FROM catalog_releases ${overrideWhere}`,
+      )
+      .all(...overrideArgs) as RuleFilterRow[];
+    const matched = filterRuleMatchedRowsByDownloadedState(
+      filterCandidateRowsBySyncRules(candidates, resolvedCfg, indexMap, { includeIgnored: true }),
+      params.downloaded,
+      allowedTypes,
+      indexMap,
+    );
+    let pinned = 0;
+    let ignored = 0;
+    for (const r of matched) {
+      const ov = normalizeSyncOverride(r.sync_override);
+      if (ov === 'pin') pinned += 1;
+      else if (ov === 'ignore') ignored += 1;
+    }
+    return {
+      favorites,
+      syncOverrides: { pinned, ignored },
+    };
   }
 
   const overrideScopedParams: CatalogQueryFilterParams = {
@@ -4964,7 +5013,9 @@ function listRatingsFacetCounts(
       )
       .all(...args) as RuleFilterRow[];
     const matched = filterRuleMatchedRowsByDownloadedState(
-      filterCandidateRowsBySyncRules(candidates, resolvedCfg, indexMap),
+      filterCandidateRowsBySyncRules(candidates, resolvedCfg, indexMap, {
+        includeIgnored: scopedParams.syncOverride === 'ignore',
+      }),
       scopedParams.downloaded,
       allowedTypes,
       indexMap,
@@ -5173,7 +5224,9 @@ function buildCatalogWhereAndOrder(
 
   if (params.syncRules) {
     const ruleCfg = cfgOverride ?? getPublicConfig();
-    conditions.push("COALESCE(sync_override, 'default') != 'ignore'");
+    if (params.syncOverride !== 'ignore') {
+      conditions.push("COALESCE(sync_override, 'default') != 'ignore'");
+    }
     const ruleSystemSlugs = normalizeTargetConsoleSlugs(ruleCfg.systemFilter);
     if (ruleSystemSlugs.length > 0) {
       const ruleExpanded = expandSystemAliases(ruleSystemSlugs);
@@ -5335,7 +5388,9 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
 
   if (params.syncRules && cfg && ruleIndexMap) {
     rows = filterRuleMatchedRowsByDownloadedState(
-      filterCandidateRowsBySyncRules(rows, cfg, ruleIndexMap),
+      filterCandidateRowsBySyncRules(rows, cfg, ruleIndexMap, {
+        includeIgnored: params.syncOverride === 'ignore',
+      }),
       params.downloaded,
       allowedTypes,
       ruleIndexMap,
@@ -5871,6 +5926,8 @@ export function queryRepositoryItems(
       continue;
     }
 
+    const includeIgnoredInSyncRules = syncOverrideFilter === 'ignore';
+
     // Evaluate sync rules and rule mirror coverage lazily (at most once per row)
     let matchesSyncRulesVal: boolean | undefined;
     const getMatchesSyncRules = (): boolean => {
@@ -5885,9 +5942,33 @@ export function queryRepositoryItems(
             syncOverride: override,
           },
           compiledSyncRules,
+          includeIgnoredInSyncRules ? { includeIgnored: true } : undefined,
         );
       }
       return matchesSyncRulesVal;
+    };
+
+    let matchesSyncRulesIgnoringOverrideVal: boolean | undefined;
+    const getMatchesSyncRulesIgnoringOverride = (): boolean => {
+      if (matchesSyncRulesIgnoringOverrideVal === undefined) {
+        if (includeIgnoredInSyncRules) {
+          matchesSyncRulesIgnoringOverrideVal = getMatchesSyncRules();
+        } else {
+          const parsedTags = parseJsonStringArrayFast(row.release_tags_json);
+          matchesSyncRulesIgnoringOverrideVal = doesCatalogReleaseMatchCompiledSyncRules(
+            {
+              systemName: rawSystemName,
+              releaseType: row.release_type ? String(row.release_type) : null,
+              releaseTags: parsedTags,
+              fileRoles: ruleIndexMap?.get(rid)?.fileRoles,
+              syncOverride: override,
+            },
+            compiledSyncRules,
+            { includeIgnored: true },
+          );
+        }
+      }
+      return matchesSyncRulesIgnoringOverrideVal;
     };
 
     let coverageVal: { fullyMirrored: boolean; unmirroredEstimatedBytes: number } | undefined;
@@ -6046,10 +6127,12 @@ export function queryRepositoryItems(
       let overrideEligible = false;
       if (!syncRulesActive) {
         overrideEligible = (failMask & ~BIT_SYNC_OVERRIDE) === 0;
-      } else if ((failMask & ~(BIT_SYNC_OVERRIDE | BIT_SYNC_RULES | BIT_DOWNLOADED)) === 0) {
+      } else if (override === 'pin') {
+        overrideEligible = (failMask & ~BIT_SYNC_OVERRIDE) === 0;
+      } else {
         overrideEligible =
-          !downloadedFilter ||
-          (downloadedFilter === 'only' ? isRawDownloaded : !isRawDownloaded);
+          (failMask & ~(BIT_SYNC_OVERRIDE | BIT_SYNC_RULES)) === 0 &&
+          getMatchesSyncRulesIgnoringOverride();
       }
       if (overrideEligible) {
         if (override === 'pin') pinnedOverrideCount += 1;

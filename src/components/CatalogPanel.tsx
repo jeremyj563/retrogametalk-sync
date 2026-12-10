@@ -4309,7 +4309,11 @@ export function CatalogPanel({
                     onClick={() =>
                       setSyncOverrideFilter((prev) => (prev === 'ignore' ? null : 'ignore'))
                     }
-                    title="Filter games ignored by automatic sync"
+                    title={
+                      syncRulesOnly
+                        ? 'Filter ignored releases that would otherwise match your Sync Rules'
+                        : 'Filter games ignored by automatic sync'
+                    }
                     className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                       syncOverrideFilter === 'ignore'
                         ? 'bg-crt-crimson/15 text-crt-crimson border-crt-crimson/70 font-medium'
