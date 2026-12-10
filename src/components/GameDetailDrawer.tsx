@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   AlertCircle,
   ArrowUpCircle,
+  ArrowUpToLine,
   Ban,
   Check,
   CheckCircle2,
@@ -60,6 +61,7 @@ import { ArchiveExplorer } from './ArchiveExplorer';
 import { EphemeralNotice } from './EphemeralNotice';
 import { CollectionPickerPopover } from './CollectionPickerPopover';
 import { DeviceIconGlyph, getDeviceColorOption } from './DeviceBadge';
+import { QueueDownloadSplitButton } from './QueueDownloadSplitButton';
 import { formatBytes, formatDateTime } from '../utils/format';
 import {
   getDrawerCloseDurationMs,
@@ -118,10 +120,12 @@ interface GameDetailDrawerProps {
   uninstallingFromDevice?: boolean;
   deviceInstallState?: ResolvedItemDeviceInstallState | null;
   navigation?: GameDetailNavigation | null;
+  waitingQueueCount?: number;
+  hasActiveDownloadQueue?: boolean;
   onClose: () => void;
   onItemUpdated: (updated: RepositoryItemRecord) => void;
   onRetryItem: (id: number, fileId?: number, options?: { dryRun?: boolean }) => Promise<void>;
-  onQueueDownload?: (ids: number[]) => Promise<unknown>;
+  onQueueDownload?: (ids: number[], options?: { priority?: boolean }) => Promise<unknown>;
   onEvictLocalFiles?: (
     id: number,
     options?: { ignoreInSync?: boolean },
@@ -323,6 +327,8 @@ export function GameDetailDrawer({
   uninstallingFromDevice = false,
   deviceInstallState = null,
   navigation: activeNavigation = null,
+  waitingQueueCount = 0,
+  hasActiveDownloadQueue = false,
   onClose,
   onItemUpdated,
   onRetryItem,
@@ -381,6 +387,7 @@ export function GameDetailDrawer({
   const [confirmCancelDownload, setConfirmCancelDownload] = useState(false);
   const [cancelDownloadIgnoreInSync, setCancelDownloadIgnoreInSync] = useState(false);
   const [cancelingDownload, setCancelingDownload] = useState(false);
+  const [promotingToNext, setPromotingToNext] = useState(false);
   const [cancelDownloadMessage, setCancelDownloadMessage] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null);
   const lastCancelDownloadToneRef = useRef<'phosphor' | 'crimson'>('phosphor');
   if (cancelDownloadMessage) {
@@ -1203,16 +1210,61 @@ export function GameDetailDrawer({
     }
   };
 
-  const handleQueueReleaseDownload = async () => {
+  const handleQueueReleaseDownload = async (priority = false) => {
     if (!activeItem || !onQueueDownload || queueingDownload) return;
     setQueueingDownload(true);
     setMetaError(null);
+    setCancelDownloadMessage(null);
     try {
-      await onQueueDownload([item.id]);
+      await onQueueDownload([item.id], priority ? { priority: true } : undefined);
+      if (priority) {
+        setCancelDownloadMessage({
+          kind: 'ok',
+          text: 'Queued as Up Next — will download after current transfer(s).',
+        });
+      }
     } catch (err) {
       setMetaError(err instanceof Error ? err.message : String(err));
     } finally {
       setQueueingDownload(false);
+    }
+  };
+
+  const handlePromoteQueuedToNext = async () => {
+    if (!activeItem || promotingToNext) return;
+    setPromotingToNext(true);
+    setCancelDownloadMessage(null);
+    try {
+      const res = await fetch('/api/queue/promote', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'rgt-sync',
+        },
+        body: JSON.stringify({ ids: [item.id] }),
+      });
+      const parsed = await readJsonSafely<{ promotedCount?: number; error?: string }>(res);
+      if (!parsed.ok) {
+        throw new Error(parsed.data?.error || parsed.errorMessage || `HTTP ${res.status}`);
+      }
+      if ((parsed.data?.promotedCount ?? 0) > 0) {
+        setCancelDownloadMessage({
+          kind: 'ok',
+          text: 'Moved to Up Next — will download after current transfer(s).',
+        });
+      } else {
+        setCancelDownloadMessage({
+          kind: 'ok',
+          text: 'Release is already downloading or no longer waiting in queue.',
+        });
+      }
+    } catch (err) {
+      setCancelDownloadMessage({
+        kind: 'error',
+        text: `Could not move to Up Next: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setPromotingToNext(false);
     }
   };
 
@@ -3299,20 +3351,22 @@ export function GameDetailDrawer({
                     )}
                   </div>
                   {updateInfo.needsLocalDownload && onQueueDownload && (
-                    <button
-                      type="button"
-                      disabled={queueingDownload || !canSync}
+                    <QueueDownloadSplitButton
+                      label="Download Update"
+                      loadingLabel="Queueing..."
+                      loading={queueingDownload}
+                      disabled={!canSync}
                       title={
                         !canSync
                           ? 'Verify login in System Settings before downloading'
                           : 'Download the latest release files from RetroGameTalk'
                       }
-                      onClick={() => void handleQueueReleaseDownload()}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold bg-crt-amber text-crt-bg hover:brightness-110 rounded transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                    >
-                      <Download className="h-3 w-3 shrink-0" />
-                      {queueingDownload ? 'Queueing...' : 'Download Update'}
-                    </button>
+                      showPriorityMenu={Boolean(hasActiveDownloadQueue || waitingQueueCount > 0)}
+                      waitingQueueCount={waitingQueueCount}
+                      onQueue={(priority) => void handleQueueReleaseDownload(priority)}
+                      variant="amber-solid"
+                      size="sm"
+                    />
                   )}
                 </div>
               )}
@@ -3433,9 +3487,11 @@ export function GameDetailDrawer({
                 )}
 
                 {footerPlan.primaryAction === 'queue_release' && (
-                  <button
-                    type="button"
-                    disabled={queueingDownload || !canSync}
+                  <QueueDownloadSplitButton
+                    label={item.status === 'queued' ? 'Resume Download' : 'Download Release'}
+                    loadingLabel="Queueing..."
+                    loading={queueingDownload}
+                    disabled={!canSync}
                     title={
                       !canSync
                         ? 'Verify login in System Settings before downloading'
@@ -3443,47 +3499,63 @@ export function GameDetailDrawer({
                           ? 'Resume downloading this paused queued release'
                           : 'Queue this release and mirror its files to local storage'
                     }
-                    onClick={() => void handleQueueReleaseDownload()}
-                    className="crt-cta-beam inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold bg-crt-phosphor text-crt-bg hover:brightness-110 rounded transition-colors whitespace-nowrap disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                  >
-                    <Download className="h-3.5 w-3.5 shrink-0" />
-                    {queueingDownload
-                      ? 'Queueing...'
-                      : item.status === 'queued'
-                        ? 'Resume Download'
-                        : 'Download Release'}
-                  </button>
+                    showPriorityMenu={Boolean(hasActiveDownloadQueue || waitingQueueCount > 0)}
+                    waitingQueueCount={waitingQueueCount}
+                    onQueue={(priority) => void handleQueueReleaseDownload(priority)}
+                    variant="phosphor-solid"
+                    size="footer"
+                    beam
+                    menuAlign="left"
+                  />
                 )}
 
                 {footerPlan.primaryAction === 'cancel_download' && (
-                  <button
-                    type="button"
-                    disabled={cancelingDownload}
-                    onClick={() => {
-                      setMoreMenuOpen(false);
-                      setConfirmDelete(false);
-                      setConfirmEvict(false);
-                      setConfirmUninstall(false);
-                      setConfirmCancelDownload(true);
-                    }}
-                    title={
-                      isActivelyDownloading
-                        ? 'Stop this active download immediately and discard partial files'
-                        : 'Remove this release from the download queue'
-                    }
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border border-crt-crimson/60 bg-crt-crimson/12 text-crt-crimson hover:bg-crt-crimson/20 rounded transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
-                  >
-                    {cancelingDownload ? (
-                      <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
-                    ) : (
-                      <XCircle className="h-3.5 w-3.5 shrink-0" />
+                  <>
+                    {isQueuedForDownload && !isActivelyDownloading && (
+                      <button
+                        type="button"
+                        disabled={promotingToNext || cancelingDownload}
+                        onClick={() => void handlePromoteQueuedToNext()}
+                        title="Move this queued release to the front of the queue to download next"
+                        className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border border-crt-phosphor/65 bg-crt-phosphor/10 text-crt-phosphor hover:bg-crt-phosphor/20 rounded transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                      >
+                        {promotingToNext ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                        ) : (
+                          <ArrowUpToLine className="h-3.5 w-3.5 shrink-0" />
+                        )}
+                        {promotingToNext ? 'Moving…' : 'Move to Up Next'}
+                      </button>
                     )}
-                    {cancelingDownload
-                      ? isActivelyDownloading
-                        ? 'Canceling…'
-                        : 'Removing…'
-                      : cancelDownloadButtonLabel}
-                  </button>
+                    <button
+                      type="button"
+                      disabled={cancelingDownload}
+                      onClick={() => {
+                        setMoreMenuOpen(false);
+                        setConfirmDelete(false);
+                        setConfirmEvict(false);
+                        setConfirmUninstall(false);
+                        setConfirmCancelDownload(true);
+                      }}
+                      title={
+                        isActivelyDownloading
+                          ? 'Stop this active download immediately and discard partial files'
+                          : 'Remove this release from the download queue'
+                      }
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold border border-crt-crimson/60 bg-crt-crimson/12 text-crt-crimson hover:bg-crt-crimson/20 rounded transition-colors whitespace-nowrap disabled:opacity-50 cursor-pointer"
+                    >
+                      {cancelingDownload ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin shrink-0" />
+                      ) : (
+                        <XCircle className="h-3.5 w-3.5 shrink-0" />
+                      )}
+                      {cancelingDownload
+                        ? isActivelyDownloading
+                          ? 'Canceling…'
+                          : 'Removing…'
+                        : cancelDownloadButtonLabel}
+                    </button>
+                  </>
                 )}
 
                 {footerPlan.secondaryAction === 'cancel_download' && (

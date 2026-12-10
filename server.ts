@@ -546,6 +546,8 @@ async function bootstrap() {
       return;
     }
 
+    const priority = Boolean(req.body?.priority);
+
     try {
       if (rawFilters) {
         const filters = {
@@ -572,7 +574,7 @@ async function bootstrap() {
           sourceMode: typeof rawFilters.sourceMode === 'string' ? rawFilters.sourceMode : undefined,
           sort: typeof rawFilters.sort === 'string' ? rawFilters.sort : undefined,
         };
-        const result = await orchestrator.queueCatalogDownloads({ filters });
+        const result = await orchestrator.queueCatalogDownloads({ filters, priority });
         if (result.queuedCount > 0) {
           setImmediate(() => {
             orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');
@@ -595,7 +597,7 @@ async function bootstrap() {
         return;
       }
       const syncRules = Boolean(req.body?.syncRules);
-      const result = await orchestrator.queueCatalogDownloads({ ids: cleanIds, syncRules });
+      const result = await orchestrator.queueCatalogDownloads({ ids: cleanIds, syncRules, priority });
       if (result.queuedCount > 0) {
         setImmediate(() => {
           orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');
@@ -1346,7 +1348,8 @@ async function bootstrap() {
       return;
     }
     try {
-      const result = await orchestrator.queueCatalogDownloads({ ids: [itemId] });
+      const priority = Boolean(req.body?.priority);
+      const result = await orchestrator.queueCatalogDownloads({ ids: [itemId], priority });
       if (result.queuedCount > 0) {
         setImmediate(() => {
           orchestrator.recordServerAchievementCounter('on_demand_queued', result.queuedCount, 'increment');
@@ -1354,7 +1357,7 @@ async function bootstrap() {
       }
       res.status(202).json({
         ...result,
-        skippedCount: result.queuedCount > 0 ? 0 : 1,
+        skippedCount: result.queuedCount > 0 || result.promotedCount > 0 ? 0 : 1,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);

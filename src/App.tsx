@@ -1756,8 +1756,10 @@ export default function App() {
     ids?: number[];
     filters?: Record<string, unknown>;
     syncRules?: boolean;
+    priority?: boolean;
   }): Promise<{
     queuedCount?: number;
+    promotedCount?: number;
     skippedCount?: number;
     alreadyQueuedCount?: number;
     alreadyDownloadedCount?: number;
@@ -1787,6 +1789,7 @@ export default function App() {
     const parsed = await readJsonSafely<{
       run?: SyncRunRecord;
       queuedCount?: number;
+      promotedCount?: number;
       skippedCount?: number;
       alreadyQueuedCount?: number;
       alreadyDownloadedCount?: number;
@@ -1810,6 +1813,7 @@ export default function App() {
     await loadInitialData();
     return {
       queuedCount: parsed.data?.queuedCount,
+      promotedCount: parsed.data?.promotedCount,
       skippedCount: parsed.data?.skippedCount,
       alreadyQueuedCount: parsed.data?.alreadyQueuedCount,
       alreadyDownloadedCount: parsed.data?.alreadyDownloadedCount,
@@ -3085,7 +3089,9 @@ export default function App() {
                     });
                   }}
                   onPreviewRuleMatchesInCatalog={handleOpenRuleMatchesInCatalog}
-                  onQueueDownload={(ids) => handleQueueDownload({ ids })}
+                  onQueueDownload={(ids, opts) =>
+                    handleQueueDownload({ ids, priority: opts?.priority })
+                  }
                   onResumeDownloadQueue={handleResumeDownloadQueue}
                   onPauseQueueAutoResume={handlePauseQueueAutoResume}
                   onClearDownloadQueue={handleClearDownloadQueue}
@@ -3275,10 +3281,19 @@ export default function App() {
             uninstallingFromDevice={Boolean(
               queueInspectItem && bulkInstaller.uninstallingItemIds.has(queueInspectItem.id),
             )}
+            waitingQueueCount={status.totals.queuedItems}
+            hasActiveDownloadQueue={
+              status.totals.queuedItems > 0 ||
+              status.activeRun?.triggerType === 'download' ||
+              (status.activeTransfers?.length ?? 0) > 0 ||
+              Boolean(status.activeTransfer)
+            }
             onClose={handleCloseQueueInspectItem}
             onItemUpdated={(updated) => setQueueInspectItem(updated)}
             onRetryItem={handleRetryItem}
-            onQueueDownload={(ids) => handleQueueDownload({ ids })}
+            onQueueDownload={(ids, opts) =>
+              handleQueueDownload({ ids, priority: opts?.priority })
+            }
             onExpressInstallToDevice={(id) => {
               if (bulkInstaller.isBusy && !bulkInstaller.canAppendToQueue) {
                 if (bulkInstaller.job?.itemIds.includes(id)) {

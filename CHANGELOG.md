@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.66.0] - 2026-12-10
+
+- Added single-step **Queue Up Next** priority queueing across the **Catalog** and **Game Detail Drawer** without cluttering the interface with extra buttons:
+  - **One-Step Priority Queue API (`orchestrator.ts`, `server.ts`)**: Extended `POST /api/items/download` and `POST /api/items/:id/download-queue` with an optional `priority: true` flag that persists `queue_priority_at`, inserts newly queued releases straight to the front of the active priority queue ahead of waiting items, and automatically promotes any already-waiting releases included in a mixed batch.
+  - **Context-Aware Split Download Control (`QueueDownloadSplitButton.tsx`, `CatalogPanel.tsx`, `GameDetailDrawer.tsx`)**: Kept standard **Download** buttons unchanged and uncluttered whenever the queue is idle; while downloads are active or waiting, an integrated split chevron opens a compact two-option menu (**Queue Up Next** vs **Add to End of Queue**) across Catalog cards, table rows, bulk selection, Download Filtered, collections, updates, and the Game Detail Drawer, plus a one-click **Move to Up Next** action in the drawer footer for already-queued releases.
+
 ## [1.65.0] - 2026-12-08
 
 - Added persisted **Download Threads & Bonus Burst** telemetry and modernized the auto-cycling **Sync** telemetry deck to match the current architecture:

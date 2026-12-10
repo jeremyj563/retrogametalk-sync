@@ -110,7 +110,7 @@ interface OverviewPanelProps {
   onNavigateToOperations: (target?: OperationsSectionTarget) => void;
   onQueueRuleMatches?: () => Promise<void>;
   onPreviewRuleMatchesInCatalog?: (onlyNotDownloaded?: boolean) => void;
-  onQueueDownload?: (ids: number[]) => Promise<unknown>;
+  onQueueDownload?: (ids: number[], options?: { priority?: boolean }) => Promise<unknown>;
   onResumeDownloadQueue?: () => Promise<{ queuedCount?: number; skippedCount?: number } | void>;
   onPauseQueueAutoResume?: () => Promise<void>;
   onClearDownloadQueue?: () => Promise<{ clearedCount?: number } | void>;
@@ -4045,6 +4045,13 @@ export function OverviewPanel({
         uninstallingFromDevice={Boolean(
           activeDetailItem && installer.uninstallingItemIds.has(activeDetailItem.id),
         )}
+        waitingQueueCount={status.totals.queuedItems}
+        hasActiveDownloadQueue={
+          status.totals.queuedItems > 0 ||
+          status.activeRun?.triggerType === 'download' ||
+          (status.activeTransfers?.length ?? 0) > 0 ||
+          Boolean(status.activeTransfer)
+        }
         onClose={closeSyncItemDetail}
         onItemUpdated={(updated) => setActiveDetailItem(updated)}
         onRetryItem={onRetryItem}

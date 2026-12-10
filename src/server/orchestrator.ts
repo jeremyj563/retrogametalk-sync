@@ -5620,13 +5620,16 @@ export class ScraperOrchestrator extends EventEmitter {
     ids?: number[];
     filters?: CatalogQueryFilterParams;
     syncRules?: boolean;
+    priority?: boolean;
     source?: 'manual' | 'manual_resume' | 'auto_resume';
   }): Promise<{
     run: SyncRunRecord;
     queuedCount: number;
+    promotedCount: number;
     alreadyQueuedCount: number;
     alreadyDownloadedCount: number;
   }> {
+    const isPriority = Boolean(options.priority);
     const filterPreview = options.filters
       ? queryRepositoryItemIds({
           ...options.filters,
@@ -5660,6 +5663,7 @@ export class ScraperOrchestrator extends EventEmitter {
         return {
           run: this.activeRun,
           queuedCount: 0,
+          promotedCount: 0,
           alreadyQueuedCount: filterPreview.alreadyQueuedCount,
           alreadyDownloadedCount: filterPreview.alreadyDownloadedCount,
         };
@@ -5697,7 +5701,9 @@ export class ScraperOrchestrator extends EventEmitter {
         if (!this.pendingDownloadQueueSet.has(id) && !this.inFlightDownloadIds.has(id)) {
           this.canceledItemReasons.delete(id);
           this.pendingDownloadQueueSet.add(id);
-          this.pendingDownloadQueueIds.push(id);
+          if (!isPriority) {
+            this.pendingDownloadQueueIds.push(id);
+          }
           if (isRuleScopedQueue) {
             this.ruleFilteredDownloadIds.add(id);
           }
@@ -5705,39 +5711,91 @@ export class ScraperOrchestrator extends EventEmitter {
         }
       }
 
+      const newlyAddedSet = new Set(newlyAddedIds);
+      let promotedExistingIds: number[] = [];
+
+      if (isPriority) {
+        const alreadyWaitingCandidates = Array.from(
+          new Set([
+            ...marked.alreadyQueuedIds,
+            ...marked.queuedIds.filter((id) => !newlyAddedSet.has(id)),
+          ]),
+        ).filter(
+          (id) =>
+            !newlyAddedSet.has(id) &&
+            !this.inFlightDownloadIds.has(id) &&
+            !this.inFlightRetryItemIds.has(id),
+        );
+
+        const priorityIdsToPersist = [...newlyAddedIds, ...alreadyWaitingCandidates];
+        if (priorityIdsToPersist.length > 0) {
+          const priorityDbRes = setCatalogItemsQueuePriority(priorityIdsToPersist);
+          const persistedSet = new Set(priorityDbRes.promotedIds);
+          promotedExistingIds = alreadyWaitingCandidates.filter((id) => persistedSet.has(id));
+        }
+
+        const frontIds = [...newlyAddedIds, ...promotedExistingIds];
+        if (frontIds.length > 0) {
+          const frontSet = new Set(frontIds);
+          this.pendingDownloadQueueIds = this.pendingDownloadQueueIds.filter(
+            (id) => !frontSet.has(id),
+          );
+          this.priorityDownloadQueueIds = [
+            ...frontIds,
+            ...this.priorityDownloadQueueIds.filter((id) => !frontSet.has(id)),
+          ];
+          for (const id of frontIds) {
+            this.pendingDownloadQueueSet.add(id);
+            this.priorityDownloadQueueSet.add(id);
+            this.canceledItemReasons.delete(id);
+            if (!newlyAddedSet.has(id)) {
+              this.ruleFilteredDownloadIds.delete(id);
+            }
+          }
+        }
+      }
+
+      const promotedExistingSet = new Set(promotedExistingIds);
       const alreadyQueuedCount =
-        marked.alreadyQueuedIds.length +
-        (marked.queuedIds.length - newlyAddedIds.length) +
+        marked.alreadyQueuedIds.filter((id) => !promotedExistingSet.has(id)).length +
+        marked.queuedIds.filter((id) => !newlyAddedSet.has(id) && !promotedExistingSet.has(id))
+          .length +
         (filterPreview?.alreadyQueuedCount ?? 0);
       const alreadyDownloadedCount =
         marked.alreadyDownloadedIds.length + (filterPreview?.alreadyDownloadedCount ?? 0);
 
-      if (newlyAddedIds.length > 0) {
-        this.activeDownloadQueueTotal += newlyAddedIds.length;
-        if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
-          this.setRunProgress(
-            this.activeRunProgress.processed,
-            this.activeDownloadQueueTotal,
-            'queue',
-            null,
-          );
+      if (newlyAddedIds.length > 0 || promotedExistingIds.length > 0) {
+        if (newlyAddedIds.length > 0) {
+          this.activeDownloadQueueTotal += newlyAddedIds.length;
+          if (this.activeRunProgress && this.activeRunProgress.scope === 'queue') {
+            this.setRunProgress(
+              this.activeRunProgress.processed,
+              this.activeDownloadQueueTotal,
+              'queue',
+              null,
+            );
+          }
         }
         this.notifyDownloadQueueWake();
-        this.log(
-          'info',
-          `Appended ${newlyAddedIds.length} release(s) to active download queue (Run #${this.activeRun.id})${
-            alreadyQueuedCount > 0 ? ` (${alreadyQueuedCount} already queued skipped)` : ''
-          }`,
-          null,
-          this.activeRun.id,
-        );
-        this.emitCatalogUpdated('items_queued');
+        const skipSuffix =
+          alreadyQueuedCount > 0 ? ` (${alreadyQueuedCount} already queued skipped)` : '';
+        const logMsg =
+          isPriority && newlyAddedIds.length > 0 && promotedExistingIds.length > 0
+            ? `Queued ${newlyAddedIds.length} release(s) as Up Next and promoted ${promotedExistingIds.length} waiting release(s) to front of Run #${this.activeRun.id}${skipSuffix}`
+            : isPriority && newlyAddedIds.length > 0
+              ? `Queued ${newlyAddedIds.length} release(s) as Up Next at front of active download queue (Run #${this.activeRun.id})${skipSuffix}`
+              : promotedExistingIds.length > 0
+                ? `Promoted ${promotedExistingIds.length} queued release(s) to Up Next in active download queue (Run #${this.activeRun.id})${skipSuffix}`
+                : `Appended ${newlyAddedIds.length} release(s) to active download queue (Run #${this.activeRun.id})${skipSuffix}`;
+        this.log('info', logMsg, null, this.activeRun.id);
+        this.emitCatalogUpdated(newlyAddedIds.length > 0 ? 'items_queued' : 'queue_promoted');
         this.emitStatus();
       }
 
       return {
         run: this.activeRun,
         queuedCount: newlyAddedIds.length,
+        promotedCount: promotedExistingIds.length,
         alreadyQueuedCount,
         alreadyDownloadedCount,
       };
@@ -5764,13 +5822,17 @@ export class ScraperOrchestrator extends EventEmitter {
       throw new Error('All selected releases are already downloaded.');
     }
 
+    if (isPriority) {
+      setCatalogItemsQueuePriority(marked.queuedIds);
+    }
+
     const run = createSyncRun('download', 'incremental', false);
     for (const id of marked.queuedIds) {
       this.canceledItemReasons.delete(id);
     }
-    this.priorityDownloadQueueIds = [];
-    this.priorityDownloadQueueSet.clear();
-    this.pendingDownloadQueueIds = [...marked.queuedIds];
+    this.priorityDownloadQueueIds = isPriority ? [...marked.queuedIds] : [];
+    this.priorityDownloadQueueSet = isPriority ? new Set(marked.queuedIds) : new Set();
+    this.pendingDownloadQueueIds = isPriority ? [] : [...marked.queuedIds];
     this.pendingDownloadQueueSet = new Set(marked.queuedIds);
     this.inFlightDownloadIds.clear();
     this.ruleFilteredDownloadIds = isRuleScopedQueue ? new Set(marked.queuedIds) : new Set();
@@ -5800,7 +5862,9 @@ export class ScraperOrchestrator extends EventEmitter {
       'info',
       options.source === 'auto_resume'
         ? `[Auto-Resume] Resumed download queue Run #${run.id} for ${marked.queuedIds.length} release(s)`
-        : `Started on-demand download queue Run #${run.id} for ${marked.queuedIds.length} release(s)`,
+        : isPriority
+          ? `Started on-demand download queue Run #${run.id} for ${marked.queuedIds.length} priority (Up Next) release(s)`
+          : `Started on-demand download queue Run #${run.id} for ${marked.queuedIds.length} release(s)`,
       null,
       run.id,
     );
@@ -5815,6 +5879,7 @@ export class ScraperOrchestrator extends EventEmitter {
     return {
       run,
       queuedCount: marked.queuedIds.length,
+      promotedCount: 0,
       alreadyQueuedCount: marked.alreadyQueuedIds.length + (filterPreview?.alreadyQueuedCount ?? 0),
       alreadyDownloadedCount:
         marked.alreadyDownloadedIds.length + (filterPreview?.alreadyDownloadedCount ?? 0),

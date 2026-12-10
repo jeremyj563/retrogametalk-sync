@@ -340,3 +340,124 @@ test('catalogSelection tracks queuedOrDownloadingIds and queuedOnlyIds across ac
   assert.deepEqual(activeSummary.queuedOrDownloadingIds, [2, 4]);
   assert.deepEqual(activeSummary.queuedOnlyIds, [2]);
 });
+
+test('orchestrator.queueCatalogDownloads with priority: true queues directly to Up Next and promotes already-waiting items', async () => {
+  const {
+    upsertCatalogRelease,
+    getRepositoryItemById,
+    listPausedQueuedReleaseIds,
+    cancelCatalogItemsDownloadState,
+    createSyncRun,
+    updateConfig,
+    recordSuccessfulLogin,
+  } = await import('../src/server/db.ts');
+  const { ScraperOrchestrator } = await import('../src/server/orchestrator.ts');
+
+  // Ensure auth/config preconditions pass for queueCatalogDownloads
+  updateConfig({ username: 'tester', password: 'secret' });
+  recordSuccessfulLogin();
+
+  const orch = new ScraperOrchestrator();
+  const activeRun = createSyncRun('download', 'incremental', false);
+
+  const regular1 = upsertCatalogRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/snes-roms/upnext-reg1/',
+    remotePath: 'snes-roms/upnext-reg1/reg1.zip',
+    localPath: path.join(tempDownloadDir, 'snes-roms', 'upnext-reg1', 'reg1.zip'),
+    systemName: 'snes-roms',
+    title: 'Regular Queued 1',
+    status: 'queued',
+  });
+  const regular2 = upsertCatalogRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/snes-roms/upnext-reg2/',
+    remotePath: 'snes-roms/upnext-reg2/reg2.zip',
+    localPath: path.join(tempDownloadDir, 'snes-roms', 'upnext-reg2', 'reg2.zip'),
+    systemName: 'snes-roms',
+    title: 'Regular Queued 2',
+    status: 'queued',
+  });
+  const freshA = upsertCatalogRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/snes-roms/upnext-freshA/',
+    remotePath: 'snes-roms/upnext-freshA/freshA.zip',
+    localPath: path.join(tempDownloadDir, 'snes-roms', 'upnext-freshA', 'freshA.zip'),
+    systemName: 'snes-roms',
+    title: 'Fresh Priority A',
+    status: 'available',
+  });
+  const freshB = upsertCatalogRelease({
+    remoteUrl: 'https://retrogametalk.com/repository/snes-roms/upnext-freshB/',
+    remotePath: 'snes-roms/upnext-freshB/freshB.zip',
+    localPath: path.join(tempDownloadDir, 'snes-roms', 'upnext-freshB', 'freshB.zip'),
+    systemName: 'snes-roms',
+    title: 'Fresh Priority B',
+    status: 'available',
+  });
+
+  const internal = orch as unknown as {
+    activeRun: typeof activeRun | null;
+    inFlightDownloadIds: Set<number>;
+    priorityDownloadQueueIds: number[];
+    priorityDownloadQueueSet: Set<number>;
+    pendingDownloadQueueIds: number[];
+    pendingDownloadQueueSet: Set<number>;
+    activeDownloadQueueTotal: number;
+    activeRunProgress: { processed: number; total: number; scope: 'queue' | 'system'; systemName: string | null } | null;
+  };
+
+  internal.activeRun = activeRun;
+  internal.pendingDownloadQueueIds = [regular1.id, regular2.id];
+  internal.pendingDownloadQueueSet = new Set([regular1.id, regular2.id]);
+  internal.priorityDownloadQueueIds = [];
+  internal.priorityDownloadQueueSet = new Set();
+  internal.activeDownloadQueueTotal = 2;
+  internal.activeRunProgress = { processed: 0, total: 2, scope: 'queue', systemName: null };
+
+  // 1. Single-step Queue Up Next for an available release
+  const res1 = await orch.queueCatalogDownloads({ ids: [freshA.id], priority: true });
+  assert.equal(res1.queuedCount, 1);
+  assert.equal(res1.promotedCount, 0);
+  assert.equal(res1.alreadyQueuedCount, 0);
+  assert.deepEqual(internal.priorityDownloadQueueIds, [freshA.id]);
+  assert.deepEqual(internal.pendingDownloadQueueIds, [regular1.id, regular2.id]);
+  assert.equal(internal.priorityDownloadQueueSet.has(freshA.id), true);
+  assert.equal(internal.pendingDownloadQueueSet.has(freshA.id), true);
+  assert.equal(internal.activeDownloadQueueTotal, 3);
+  assert.equal(getRepositoryItemById(freshA.id)?.status, 'queued');
+
+  // Persisted DB queue order also puts freshA first if queue pauses/resumes
+  assert.equal(listPausedQueuedReleaseIds()[0], freshA.id);
+
+  // 2. Mixed batch: new available release (freshB) + already-waiting queued release (regular2) with priority: true
+  const res2 = await orch.queueCatalogDownloads({
+    ids: [freshB.id, regular2.id],
+    priority: true,
+  });
+  assert.equal(res2.queuedCount, 1);
+  assert.equal(res2.promotedCount, 1);
+  assert.equal(res2.alreadyQueuedCount, 0);
+  assert.deepEqual(internal.priorityDownloadQueueIds, [freshB.id, regular2.id, freshA.id]);
+  assert.deepEqual(internal.pendingDownloadQueueIds, [regular1.id]);
+  // activeDownloadQueueTotal only increments for the newly added item (3 -> 4), not the promoted existing one
+  assert.equal(internal.activeDownloadQueueTotal, 4);
+
+  // 3. Priority call on an already-waiting release promotes it cleanly without duplicating
+  const res3 = await orch.queueCatalogDownloads({ ids: [regular1.id], priority: true });
+  assert.equal(res3.queuedCount, 0);
+  assert.equal(res3.promotedCount, 1);
+  assert.equal(res3.alreadyQueuedCount, 0);
+  assert.deepEqual(internal.priorityDownloadQueueIds, [
+    regular1.id,
+    freshB.id,
+    regular2.id,
+    freshA.id,
+  ]);
+  assert.deepEqual(internal.pendingDownloadQueueIds, []);
+  assert.equal(internal.activeDownloadQueueTotal, 4);
+
+  // Clean up
+  internal.activeRun = null;
+  cancelCatalogItemsDownloadState([regular1.id, regular2.id, freshA.id, freshB.id], {
+    ignoreInSync: false,
+  });
+});
+

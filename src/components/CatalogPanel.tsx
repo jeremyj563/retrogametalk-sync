@@ -136,6 +136,7 @@ import { CatalogDeviceScopeDropdown } from './CatalogDeviceScopeDropdown';
 import { CatalogStatsPanel } from './CatalogStatsPanel';
 import { GameDetailDrawer, type GameDetailNavigation } from './GameDetailDrawer';
 import { MultiSelectFilterDropdown, type FilterDropdownOption } from './MultiSelectFilterDropdown';
+import { QueueDownloadSplitButton } from './QueueDownloadSplitButton';
 import { RatingFilterDropdown } from './RatingFilterDropdown';
 
 interface CatalogPanelProps {
@@ -160,8 +161,10 @@ interface CatalogPanelProps {
     ids?: number[];
     filters?: Record<string, unknown>;
     syncRules?: boolean;
+    priority?: boolean;
   }) => Promise<{
     queuedCount?: number;
+    promotedCount?: number;
     skippedCount?: number;
     alreadyQueuedCount?: number;
     alreadyDownloadedCount?: number;
@@ -2601,6 +2604,7 @@ export function CatalogPanel({
   const handleCollectionBatchAction = async (
     col: UserCollectionRecord,
     action: 'queue_missing' | 'install_ready',
+    priority = false,
   ) => {
     setCollectionActionBusy(true);
     try {
@@ -2620,7 +2624,7 @@ export function CatalogPanel({
           setQueueNotice(`All games in "${col.name}" are already downloaded or queued.`);
           return;
         }
-        await handleQueueIds(queueable);
+        await handleQueueIds(queueable, false, undefined, { priority });
       } else {
         const downloadable = parsed.data.downloadableIds || [];
         if (downloadable.length === 0) {
@@ -2730,8 +2734,10 @@ export function CatalogPanel({
     ids: number[],
     clearSelection = false,
     selectionContext?: { alreadyQueuedCount?: number; alreadyDownloadedCount?: number },
+    options?: { priority?: boolean },
   ) => {
     if (!onQueueDownload || ids.length === 0) return;
+    const isPriority = Boolean(options?.priority);
     if (ids.length === 1) {
       setQueueingIds((prev) => new Set(prev).add(ids[0]));
     } else {
@@ -2739,8 +2745,13 @@ export function CatalogPanel({
     }
     setQueueNotice(null);
     try {
-      const outcome = await onQueueDownload({ ids, syncRules: syncRulesOnly });
+      const outcome = await onQueueDownload({
+        ids,
+        syncRules: syncRulesOnly,
+        priority: isPriority ? true : undefined,
+      });
       const queuedCount = outcome?.queuedCount ?? ids.length;
+      const promotedCount = outcome?.promotedCount ?? 0;
       const alreadyQueuedCount =
         (outcome?.alreadyQueuedCount ?? 0) + (selectionContext?.alreadyQueuedCount ?? 0);
       const alreadyDownloadedCount =
@@ -2751,7 +2762,11 @@ export function CatalogPanel({
         (selectionContext?.alreadyQueuedCount ?? 0) +
         (selectionContext?.alreadyDownloadedCount ?? 0);
 
-      if (queuedCount === 0) {
+      if (queuedCount === 0 && promotedCount > 0) {
+        setQueueNotice(
+          `Moved ${promotedCount.toLocaleString()} queued release${promotedCount === 1 ? '' : 's'} to Up Next (front of queue).`,
+        );
+      } else if (queuedCount === 0) {
         if (alreadyQueuedCount > 0 && alreadyDownloadedCount > 0) {
           setQueueNotice(
             `No new downloads queued — ${alreadyQueuedCount.toLocaleString()} already queued/downloading and ${alreadyDownloadedCount.toLocaleString()} already downloaded.`,
@@ -2769,10 +2784,15 @@ export function CatalogPanel({
           alreadyDownloadedCount,
           skippedCount,
         );
+        const priorityPhrase = isPriority ? ' as Up Next (front of queue)' : ' for download';
+        const promotedExtra =
+          promotedCount > 0
+            ? ` and moved ${promotedCount.toLocaleString()} waiting to Up Next`
+            : '';
         setQueueNotice(
           skipDetail
-            ? `Queued ${queuedCount.toLocaleString()} release${queuedCount === 1 ? '' : 's'} for download (${skipDetail}).`
-            : `Queued ${queuedCount.toLocaleString()} release${queuedCount === 1 ? '' : 's'} for download.`,
+            ? `Queued ${queuedCount.toLocaleString()} release${queuedCount === 1 ? '' : 's'}${priorityPhrase}${promotedExtra} (${skipDetail}).`
+            : `Queued ${queuedCount.toLocaleString()} release${queuedCount === 1 ? '' : 's'}${priorityPhrase}${promotedExtra}.`,
         );
       }
       if (clearSelection) {
@@ -2794,7 +2814,10 @@ export function CatalogPanel({
     }
   };
 
-  const handleBatchOutdatedAction = async (action: 'upgrade_local' | 'download_remote') => {
+  const handleBatchOutdatedAction = async (
+    action: 'upgrade_local' | 'download_remote',
+    priority = false,
+  ) => {
     try {
       const outdatedUrl = effectiveDeviceId
         ? `/api/items/outdated?deviceId=${encodeURIComponent(effectiveDeviceId)}`
@@ -2840,7 +2863,7 @@ export function CatalogPanel({
         setQueueNotice('All outdated installed games already have their latest files downloaded locally.');
         return;
       }
-      await handleQueueIds(parsed.data.remoteOnlyIds);
+      await handleQueueIds(parsed.data.remoteOnlyIds, false, undefined, { priority });
     } catch (err) {
       setQueueNotice(err instanceof Error ? err.message : String(err));
     }
@@ -2893,7 +2916,7 @@ export function CatalogPanel({
     }
   };
 
-  const handleConfirmDownloadFiltered = async () => {
+  const handleConfirmDownloadFiltered = async (priority = false) => {
     if (!onQueueDownload || queueingBulk || filteredDownloadConfirm.queueableIds.length === 0) return;
     const wasPreviewing = previewingReadyToQueue;
     const previewChangedQuery =
@@ -2903,7 +2926,10 @@ export function CatalogPanel({
     setQueueingBulk(true);
     setQueueNotice(null);
     try {
-      const outcome = await onQueueDownload({ filters: buildFilterPayload() });
+      const outcome = await onQueueDownload({
+        filters: buildFilterPayload(),
+        priority: priority ? true : undefined,
+      });
       const queuedCount = outcome?.queuedCount ?? filteredDownloadConfirm.queueableIds.length;
       const alreadyQueuedCount =
         outcome?.alreadyQueuedCount ?? filteredDownloadConfirm.alreadyQueuedCount;
@@ -2942,10 +2968,11 @@ export function CatalogPanel({
           filteredDownloadConfirm.estimatedQueueBytes > 0
             ? ` (~${formatBytes(filteredDownloadConfirm.estimatedQueueBytes)})`
             : '';
+        const priorityPhrase = priority ? ' as Up Next (front of queue)' : ' for download';
         setQueueNotice(
           skipDetail
-            ? `Queued ${queuedCount.toLocaleString()} filtered release${queuedCount === 1 ? '' : 's'}${estLabel} (${skipDetail}).`
-            : `Queued ${queuedCount.toLocaleString()} filtered release${queuedCount === 1 ? '' : 's'}${estLabel} for download.`,
+            ? `Queued ${queuedCount.toLocaleString()} filtered release${queuedCount === 1 ? '' : 's'}${estLabel}${priority ? ' as Up Next' : ''} (${skipDetail}).`
+            : `Queued ${queuedCount.toLocaleString()} filtered release${queuedCount === 1 ? '' : 's'}${estLabel}${priorityPhrase}.`,
         );
       }
       // If preview mode exited or manual ready_to_queue was cleared, React's filter effect
@@ -5156,23 +5183,21 @@ export function CatalogPanel({
                           </button>
                           {!filteredDownloadConfirm.loading &&
                             filteredDownloadConfirm.queueableIds.length > 0 && (
-                              <button
-                                type="button"
-                                disabled={queueingBulk}
-                                onClick={() => void handleConfirmDownloadFiltered()}
-                                className={`crt-cta-beam inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold hover:brightness-110 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 cursor-pointer ${
-                                  showDiskWarning
-                                    ? 'bg-crt-amber text-crt-bg'
-                                    : 'bg-crt-phosphor text-crt-bg'
+                              <QueueDownloadSplitButton
+                                label={`Queue ${filteredDownloadConfirm.queueableIds.length.toLocaleString()} Download${
+                                  filteredDownloadConfirm.queueableIds.length === 1 ? '' : 's'
                                 }`}
-                              >
-                                <Download className="h-3.5 w-3.5 shrink-0" />
-                                {queueingBulk
-                                  ? 'Queueing...'
-                                  : `Queue ${filteredDownloadConfirm.queueableIds.length.toLocaleString()} Download${
-                                      filteredDownloadConfirm.queueableIds.length === 1 ? '' : 's'
-                                    }`}
-                              </button>
+                                loadingLabel="Queueing..."
+                                loading={queueingBulk}
+                                showPriorityMenu={
+                                  status.totals.queuedItems > 0 || status.activeRun?.triggerType === 'download' || (status.activeTransfers?.length ?? 0) > 0 || Boolean(status.activeTransfer)
+                                }
+                                waitingQueueCount={status.totals.queuedItems}
+                                onQueue={(priority) => void handleConfirmDownloadFiltered(priority)}
+                                variant={showDiskWarning ? 'amber-solid' : 'phosphor-solid'}
+                                size="md"
+                                beam
+                              />
                             )}
                         </div>
                       </div>
@@ -5519,26 +5544,30 @@ export function CatalogPanel({
                   </div>
                   <div className="flex flex-wrap items-center gap-2 shrink-0">
                     {!confirmDeleteCollection && missingCount > 0 && onQueueDownload && (
-                      <button
-                        type="button"
-                        disabled={
-                          collectionActionBusy ||
-                          queueingBulk ||
-                          !status.auth.hasCompletedLogin
-                        }
-                        onClick={() =>
-                          void handleCollectionBatchAction(activeCollection, 'queue_missing')
-                        }
+                      <QueueDownloadSplitButton
+                        label={`Queue Missing (${missingCount.toLocaleString()})`}
+                        loadingLabel="Queueing..."
+                        loading={collectionActionBusy || queueingBulk}
+                        disabled={!status.auth.hasCompletedLogin}
                         title={
                           !status.auth.hasCompletedLogin
                             ? 'Verify login in System Settings before downloading'
                             : `Queue ${missingCount} un-downloaded game(s) from ${activeCollection.name}`
                         }
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium border border-crt-phosphor/60 text-crt-phosphor hover:bg-crt-phosphor/15 rounded transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-                      >
-                        <Download className="h-3.5 w-3.5 shrink-0" />
-                        Queue Missing ({missingCount.toLocaleString()})
-                      </button>
+                        showPriorityMenu={
+                          status.totals.queuedItems > 0 || status.activeRun?.triggerType === 'download' || (status.activeTransfers?.length ?? 0) > 0 || Boolean(status.activeTransfer)
+                        }
+                        waitingQueueCount={status.totals.queuedItems}
+                        onQueue={(priority) =>
+                          void handleCollectionBatchAction(
+                            activeCollection,
+                            'queue_missing',
+                            priority,
+                          )
+                        }
+                        variant="phosphor-outline"
+                        size="sm"
+                      />
                     )}
                     {!confirmDeleteCollection && activeCollection.downloadedCount > 0 && (
                       <button
@@ -5664,22 +5693,26 @@ export function CatalogPanel({
                       </button>
                     )}
                     {globalRemoteOnly > 0 && onQueueDownload && (
-                      <button
-                        type="button"
-                        disabled={queueingBulk || !status.auth.hasCompletedLogin}
-                        onClick={() => void handleBatchOutdatedAction('download_remote')}
+                      <QueueDownloadSplitButton
+                        label={`Download Updates (${globalRemoteOnly.toLocaleString()})`}
+                        loadingLabel="Queueing..."
+                        loading={queueingBulk}
+                        disabled={!status.auth.hasCompletedLogin}
                         title={
                           !status.auth.hasCompletedLogin
                             ? 'Verify login in System Settings before downloading'
                             : `Queue ${globalRemoteOnly} updated release${globalRemoteOnly === 1 ? '' : 's'} from RetroGameTalk`
                         }
-                        className="inline-flex items-center gap-1.5 px-3 py-1 text-[11px] font-medium border border-crt-amber/60 text-crt-amber hover:bg-crt-amber/15 rounded transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed cursor-pointer"
-                      >
-                        <Download className="h-3.5 w-3.5 shrink-0" />
-                        {queueingBulk
-                          ? 'Queueing...'
-                          : `Download Updates (${globalRemoteOnly.toLocaleString()})`}
-                      </button>
+                        showPriorityMenu={
+                          status.totals.queuedItems > 0 || status.activeRun?.triggerType === 'download' || (status.activeTransfers?.length ?? 0) > 0 || Boolean(status.activeTransfer)
+                        }
+                        waitingQueueCount={status.totals.queuedItems}
+                        onQueue={(priority) =>
+                          void handleBatchOutdatedAction('download_remote', priority)
+                        }
+                        variant="amber-outline"
+                        size="sm"
+                      />
                     )}
                   </div>
                 </div>
@@ -5713,26 +5746,35 @@ export function CatalogPanel({
               {!confirmCatalogBulk && !confirmBulkUninstall && !confirmBulkEvict && !confirmBulkCancelQueue && (
                 <>
                   {onQueueDownload && selectionSummary.queueableIds.length > 0 && (
-                    <button
-                      type="button"
-                      disabled={queueingBulk || !status.auth.hasCompletedLogin}
+                    <QueueDownloadSplitButton
+                      label={`Queue Downloads (${selectionSummary.queueableIds.length.toLocaleString()})`}
+                      loadingLabel="Queueing..."
+                      loading={queueingBulk}
+                      disabled={!status.auth.hasCompletedLogin}
                       title={formatQueueSelectedTooltip(
                         selectionSummary,
                         status.auth.hasCompletedLogin,
                       )}
-                      onClick={() =>
-                        void handleQueueIds(selectionSummary.queueableIds, true, {
-                          alreadyQueuedCount: selectionSummary.alreadyQueuedCount,
-                          alreadyDownloadedCount: selectionSummary.alreadyDownloadedCount,
-                        })
+                      showPriorityMenu={
+                        status.totals.queuedItems > 0 || status.activeRun?.triggerType === 'download' || (status.activeTransfers?.length ?? 0) > 0 || Boolean(status.activeTransfer)
                       }
-                      className="crt-cta-beam inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold text-crt-bg bg-crt-phosphor hover:brightness-110 rounded transition-colors whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                    >
-                      <Download className="h-3.5 w-3.5 shrink-0" />
-                      {queueingBulk
-                        ? 'Queueing...'
-                        : `Queue Downloads (${selectionSummary.queueableIds.length.toLocaleString()})`}
-                    </button>
+                      waitingQueueCount={status.totals.queuedItems}
+                      onQueue={(priority) =>
+                        void handleQueueIds(
+                          selectionSummary.queueableIds,
+                          true,
+                          {
+                            alreadyQueuedCount: selectionSummary.alreadyQueuedCount,
+                            alreadyDownloadedCount: selectionSummary.alreadyDownloadedCount,
+                          },
+                          { priority },
+                        )
+                      }
+                      variant="phosphor-solid"
+                      size="md"
+                      beam
+                      menuAlign="left"
+                    />
                   )}
                   {selectionSummary.queuedOnlyIds.length > 0 && (
                     <button
@@ -6746,9 +6788,11 @@ export function CatalogPanel({
                         >
                           <div className="inline-flex items-center justify-end gap-2">
                             {(item.status === 'available' || (item.status === 'queued' && includePausedQueued)) && onQueueDownload ? (
-                              <button
-                                type="button"
-                                disabled={queueingIds.has(item.id) || !status.auth.hasCompletedLogin}
+                              <QueueDownloadSplitButton
+                                label={item.status === 'queued' ? 'Resume' : 'Download'}
+                                loadingLabel="Queueing..."
+                                loading={queueingIds.has(item.id)}
+                                disabled={!status.auth.hasCompletedLogin}
                                 title={
                                   !status.auth.hasCompletedLogin
                                     ? 'Verify login in System Settings before downloading'
@@ -6756,16 +6800,16 @@ export function CatalogPanel({
                                       ? 'Resume downloading this paused queued release'
                                       : 'Queue this release for download'
                                 }
-                                onClick={() => void handleQueueIds([item.id])}
-                                className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-crt-phosphor/60 text-crt-phosphor hover:bg-crt-phosphor/10 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                              >
-                                <Download className="h-3 w-3" />
-                                {queueingIds.has(item.id)
-                                  ? 'Queueing...'
-                                  : item.status === 'queued'
-                                    ? 'Resume'
-                                    : 'Download'}
-                              </button>
+                                showPriorityMenu={
+                                  status.totals.queuedItems > 0 || status.activeRun?.triggerType === 'download' || (status.activeTransfers?.length ?? 0) > 0 || Boolean(status.activeTransfer)
+                                }
+                                waitingQueueCount={status.totals.queuedItems}
+                                onQueue={(priority) =>
+                                  void handleQueueIds([item.id], false, undefined, { priority })
+                                }
+                                variant="phosphor-outline"
+                                size="sm"
+                              />
                             ) : (
                               <>
                                 {!canQuickInstall &&
@@ -6821,20 +6865,26 @@ export function CatalogPanel({
                                 )}
 
                                 {updateInfo.needsLocalDownload && onQueueDownload ? (
-                                  <button
-                                    type="button"
-                                    disabled={queueingIds.has(item.id) || !status.auth.hasCompletedLogin}
+                                  <QueueDownloadSplitButton
+                                    label="Download Update"
+                                    loadingLabel="Queueing..."
+                                    loading={queueingIds.has(item.id)}
+                                    disabled={!status.auth.hasCompletedLogin}
                                     title={
                                       !status.auth.hasCompletedLogin
                                         ? 'Verify login in System Settings before downloading'
                                         : updateInfo.tooltip || 'Download latest update from RetroGameTalk'
                                     }
-                                    onClick={() => void handleQueueIds([item.id])}
-                                    className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium border border-crt-amber/70 bg-crt-amber/10 text-crt-amber hover:bg-crt-amber/20 rounded transition-colors disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                                  >
-                                    <Download className="h-3 w-3 shrink-0" />
-                                    {queueingIds.has(item.id) ? 'Queueing...' : 'Download Update'}
-                                  </button>
+                                    showPriorityMenu={
+                                      status.totals.queuedItems > 0 || status.activeRun?.triggerType === 'download' || (status.activeTransfers?.length ?? 0) > 0 || Boolean(status.activeTransfer)
+                                    }
+                                    waitingQueueCount={status.totals.queuedItems}
+                                    onQueue={(priority) =>
+                                      void handleQueueIds([item.id], false, undefined, { priority })
+                                    }
+                                    variant="amber-outline"
+                                    size="sm"
+                                  />
                                 ) : canQuickInstall ? (
                                   <button
                                     type="button"
@@ -7381,27 +7431,32 @@ export function CatalogPanel({
                               {formatBytes(item.fileSizeBytes)} · {item.filesCount}f
                             </span>
                             {updateInfo.needsLocalDownload && onQueueDownload ? (
-                              <button
-                                type="button"
-                                disabled={queueingIds.has(item.id) || !status.auth.hasCompletedLogin}
+                              <QueueDownloadSplitButton
+                                label="Download Update"
+                                loadingLabel="Queueing"
+                                loading={queueingIds.has(item.id)}
+                                disabled={!status.auth.hasCompletedLogin}
                                 title={
                                   !status.auth.hasCompletedLogin
                                     ? 'Verify login in System Settings before downloading'
                                     : updateInfo.tooltip || 'Download latest update from RetroGameTalk'
                                 }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleQueueIds([item.id]);
-                                }}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-crt-amber/70 bg-crt-amber/10 text-crt-amber hover:bg-crt-amber/20 rounded transition-colors shrink-0 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                              >
-                                <Download className="h-3 w-3 shrink-0" />
-                                {queueingIds.has(item.id) ? 'Queueing' : 'Download Update'}
-                              </button>
+                                showPriorityMenu={
+                                  status.totals.queuedItems > 0 || status.activeRun?.triggerType === 'download' || (status.activeTransfers?.length ?? 0) > 0 || Boolean(status.activeTransfer)
+                                }
+                                waitingQueueCount={status.totals.queuedItems}
+                                onQueue={(priority) =>
+                                  void handleQueueIds([item.id], false, undefined, { priority })
+                                }
+                                variant="amber-outline"
+                                size="xs"
+                              />
                             ) : (item.status === 'available' || (item.status === 'queued' && includePausedQueued)) && onQueueDownload ? (
-                              <button
-                                type="button"
-                                disabled={queueingIds.has(item.id) || !status.auth.hasCompletedLogin}
+                              <QueueDownloadSplitButton
+                                label={item.status === 'queued' ? 'Resume' : 'Download'}
+                                loadingLabel="Queueing"
+                                loading={queueingIds.has(item.id)}
+                                disabled={!status.auth.hasCompletedLogin}
                                 title={
                                   !status.auth.hasCompletedLogin
                                     ? 'Verify login in System Settings before downloading'
@@ -7409,19 +7464,16 @@ export function CatalogPanel({
                                       ? 'Resume downloading this paused queued release'
                                       : 'Queue this release for download'
                                 }
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleQueueIds([item.id]);
-                                }}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium border border-crt-phosphor/60 text-crt-phosphor hover:bg-crt-phosphor/10 rounded transition-colors shrink-0 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
-                              >
-                                <Download className="h-3 w-3" />
-                                {queueingIds.has(item.id)
-                                  ? 'Queueing'
-                                  : item.status === 'queued'
-                                    ? 'Resume'
-                                    : 'Download'}
-                              </button>
+                                showPriorityMenu={
+                                  status.totals.queuedItems > 0 || status.activeRun?.triggerType === 'download' || (status.activeTransfers?.length ?? 0) > 0 || Boolean(status.activeTransfer)
+                                }
+                                waitingQueueCount={status.totals.queuedItems}
+                                onQueue={(priority) =>
+                                  void handleQueueIds([item.id], false, undefined, { priority })
+                                }
+                                variant="phosphor-outline"
+                                size="xs"
+                              />
                             ) : canQuickInstall ? (
                               <button
                                 type="button"
@@ -7576,11 +7628,19 @@ export function CatalogPanel({
         uninstallingFromDevice={Boolean(
           activeDetailItem && installer.uninstallingItemIds.has(activeDetailItem.id),
         )}
+        waitingQueueCount={status.totals.queuedItems}
+        hasActiveDownloadQueue={
+          status.totals.queuedItems > 0 || status.activeRun?.triggerType === 'download' || (status.activeTransfers?.length ?? 0) > 0 || Boolean(status.activeTransfer)
+        }
         navigation={detailNavigation}
         onClose={closeDetailDrawer}
         onItemUpdated={handleItemUpdated}
         onRetryItem={handleRetry}
-        onQueueDownload={onQueueDownload ? (ids) => handleQueueIds(ids) : undefined}
+        onQueueDownload={
+          onQueueDownload
+            ? (ids, opts) => handleQueueIds(ids, false, undefined, opts)
+            : undefined
+        }
         onExpressInstallToDevice={(id) =>
           handleQuickInstallIds(
             [id],
