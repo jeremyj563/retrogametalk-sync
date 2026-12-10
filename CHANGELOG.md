@@ -4,6 +4,10 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.66.3] - 2026-12-10
+
+- Fixed **Free Space + Ignore in Auto-Sync** (and **Remove from Queue + Also ignore in future Auto-Syncs**) in the **Catalog** bulk selection bar so checking ignore marks **all** selected releases as `Ignored`—including non-downloaded, queued, failed, or actively transferring items in a mixed selection—rather than only the evictable/queued subset.
+
 ## [1.66.2] - 2026-12-10
 
 - Fixed clicking an already-active **Ignore (Skip in Auto-Sync)** or **Pin (Always Sync)** option inside **Game Detail Drawer → More** so it toggles the override back to **Default (Follow Sync Rules)** instead of silently doing nothing.

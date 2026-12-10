@@ -65,6 +65,7 @@ import {
   toggleCatalogDownloadedFilter,
 } from '../shared/catalogDownloadFilter';
 import {
+  collectRemainingSelectedIdsForIgnore,
   deriveStatusMapFromIdsPayload,
   formatDownloadFilteredTooltip,
   formatInstallSelectedTooltip,
@@ -2319,31 +2320,54 @@ export function CatalogPanel({
     }
   }, [selectedCatalogIds.size]);
 
-  const handleBulkSetSyncOverride = async (ids: number[], syncOverride: SyncOverrideMode) => {
-    if (ids.length === 0) return;
-    const res = await fetch('/api/items/sync-override', {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Requested-With': 'rgt-sync',
-      },
-      body: JSON.stringify({ ids, syncOverride }),
-    });
-    const parsed = await readJsonSafely<{
-      updated?: number;
-      items?: RepositoryItemRecord[];
-      error?: string;
-    }>(res);
-    if (!parsed.ok) {
-      throw new Error(parsed.errorMessage || 'Failed to update sync rule override');
+  const handleBulkSetSyncOverride = async (
+    ids: number[],
+    syncOverride: SyncOverrideMode,
+    options?: { skipReload?: boolean },
+  ): Promise<number> => {
+    const cleanIds = Array.from(
+      new Set(ids.filter((id) => Number.isInteger(id) && id > 0)),
+    );
+    if (cleanIds.length === 0) return 0;
+    const OVERRIDE_BATCH_SIZE = 5000;
+    let totalUpdated = 0;
+    const updatedById = new Map<number, RepositoryItemRecord>();
+    for (let offset = 0; offset < cleanIds.length; offset += OVERRIDE_BATCH_SIZE) {
+      const batch = cleanIds.slice(offset, offset + OVERRIDE_BATCH_SIZE);
+      const res = await fetch('/api/items/sync-override', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Requested-With': 'rgt-sync',
+        },
+        body: JSON.stringify({ ids: batch, syncOverride }),
+      });
+      const parsed = await readJsonSafely<{
+        updated?: number;
+        items?: RepositoryItemRecord[];
+        error?: string;
+      }>(res);
+      if (!parsed.ok) {
+        throw new Error(parsed.errorMessage || 'Failed to update sync rule override');
+      }
+      totalUpdated += parsed.data?.updated ?? batch.length;
+      if (Array.isArray(parsed.data?.items) && parsed.data.items.length > 0) {
+        for (const row of parsed.data.items) {
+          updatedById.set(row.id, row);
+        }
+      }
     }
-    if (Array.isArray(parsed.data?.items) && parsed.data.items.length > 0) {
-      const byId = new Map(parsed.data.items.map((row) => [row.id, row]));
-      setItems((prev) => prev.map((row) => byId.get(row.id) ?? row));
-      setActiveDetailItem((current) => (current ? (byId.get(current.id) ?? current) : current));
+    if (updatedById.size > 0) {
+      setItems((prev) => prev.map((row) => updatedById.get(row.id) ?? row));
+      setActiveDetailItem((current) =>
+        current ? (updatedById.get(current.id) ?? current) : current,
+      );
     }
-    await loadCatalog(true);
-    await onRefreshStatus();
+    if (!options?.skipReload) {
+      await loadCatalog(true);
+      await onRefreshStatus();
+    }
+    return totalUpdated;
   };
 
   const handleBulkSyncOverrideAction = async (mode: SyncOverrideMode) => {
@@ -2407,7 +2431,11 @@ export function CatalogPanel({
     }
   };
 
-  const handleBulkCancelQueuedDownloads = async (ids: number[], ignoreInSync: boolean) => {
+  const handleBulkCancelQueuedDownloads = async (
+    ids: number[],
+    ignoreInSync: boolean,
+    extraIgnoreIds: number[] = [],
+  ) => {
     if (ids.length === 0 || bulkCancelingQueue) return;
     setBulkCancelingQueue(true);
     try {
@@ -2433,7 +2461,13 @@ export function CatalogPanel({
       const count = parsed.data.canceledCount ?? 0;
       const activeCount = parsed.data.activeCanceledCount ?? 0;
       const partials = parsed.data.removedPartialFiles ?? 0;
-      const ignored = parsed.data.ignoredInSyncCount ?? 0;
+      let ignored = parsed.data.ignoredInSyncCount ?? 0;
+      if (ignoreInSync && extraIgnoreIds.length > 0) {
+        const extraUpdated = await handleBulkSetSyncOverride(extraIgnoreIds, 'ignore', {
+          skipReload: true,
+        });
+        ignored += extraUpdated;
+      }
       const parts = [
         `Removed ${count.toLocaleString()} release${count === 1 ? '' : 's'} from download queue`,
       ];
@@ -2992,7 +3026,7 @@ export function CatalogPanel({
 
   const handleEvictCatalogLocalFiles = async (
     ids: number[],
-    options?: { ignoreInSync?: boolean; clearSelection?: boolean },
+    options?: { ignoreInSync?: boolean; clearSelection?: boolean; extraIgnoreIds?: number[] },
   ): Promise<EvictLocalFilesResult | undefined> => {
     if (ids.length === 0) return undefined;
     const EVICT_BATCH_SIZE = 150;
@@ -3089,15 +3123,29 @@ export function CatalogPanel({
           setEvictProgress({ done: processedCount, total: ids.length });
         }
       }
+      if (options?.ignoreInSync) {
+        const remainingToIgnore = collectRemainingSelectedIdsForIgnore(
+          options.extraIgnoreIds ?? [],
+          ids,
+          aggregated.skippedActiveIds,
+        );
+        if (remainingToIgnore.length > 0) {
+          const extraIgnored = await handleBulkSetSyncOverride(remainingToIgnore, 'ignore', {
+            skipReload: true,
+          });
+          aggregated.ignoredInSyncCount += extraIgnored;
+        }
+      }
       if (options?.clearSelection) {
         setSelectedCatalogIds(new Set());
+        setSelectedStatusById(new Map());
         setConfirmBulkEvict(false);
         setBulkEvictIgnoreInSync(false);
       }
       const freedText = aggregated.freedBytes > 0 ? formatBytes(aggregated.freedBytes) : null;
       const ignoreSuffix =
         aggregated.ignoredInSyncCount > 0
-          ? ` · ${aggregated.ignoredInSyncCount} ignored in Auto-Sync`
+          ? ` · ${aggregated.ignoredInSyncCount.toLocaleString()} ignored in Auto-Sync`
           : '';
       const skippedSuffix =
         aggregated.skippedActiveIds.length > 0
@@ -5972,9 +6020,9 @@ export function CatalogPanel({
                     onBulkSetFavorite={(fav) =>
                       handleBulkSetFavorite(Array.from(selectedCatalogIds), fav)
                     }
-                    onBulkSetSyncOverride={(mode) =>
-                      handleBulkSetSyncOverride(Array.from(selectedCatalogIds), mode)
-                    }
+                    onBulkSetSyncOverride={async (mode) => {
+                      await handleBulkSetSyncOverride(Array.from(selectedCatalogIds), mode);
+                    }}
                   />
                   {(selectedCatalogIds.size > items.length ||
                     items.some((i) => selectedCatalogIds.has(i.id) && !i.installedAt)) && (
@@ -6015,7 +6063,11 @@ export function CatalogPanel({
                       onChange={(e) => setBulkCancelQueueIgnoreInSync(e.target.checked)}
                       className="h-3.5 w-3.5 accent-crt-crimson cursor-pointer"
                     />
-                    <span>Also ignore in future Auto-Syncs</span>
+                    <span>
+                      {selectedCatalogIds.size > selectionSummary.queuedOrDownloadingIds.length
+                        ? `Also ignore all ${selectedCatalogIds.size.toLocaleString()} selected in future Auto-Syncs`
+                        : 'Also ignore in future Auto-Syncs'}
+                    </span>
                   </label>
                   <button
                     type="button"
@@ -6026,6 +6078,12 @@ export function CatalogPanel({
                       void handleBulkCancelQueuedDownloads(
                         selectionSummary.queuedOrDownloadingIds,
                         bulkCancelQueueIgnoreInSync,
+                        bulkCancelQueueIgnoreInSync
+                          ? collectRemainingSelectedIdsForIgnore(
+                              selectedCatalogIds,
+                              selectionSummary.queuedOrDownloadingIds,
+                            )
+                          : [],
                       )
                     }
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-crt-bg bg-crt-crimson hover:brightness-110 rounded transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
@@ -6073,7 +6131,11 @@ export function CatalogPanel({
                       onChange={(e) => setBulkEvictIgnoreInSync(e.target.checked)}
                       className="h-3.5 w-3.5 accent-crt-amber cursor-pointer"
                     />
-                    <span>Ignore in Auto-Sync</span>
+                    <span>
+                      {selectedCatalogIds.size > selectedEvictableSummary.ids.length
+                        ? `Ignore all ${selectedCatalogIds.size.toLocaleString()} selected in Auto-Sync`
+                        : 'Ignore in Auto-Sync'}
+                    </span>
                   </label>
                   <button
                     type="button"
@@ -6082,6 +6144,12 @@ export function CatalogPanel({
                       void handleEvictCatalogLocalFiles(selectedEvictableSummary.ids, {
                         ignoreInSync: bulkEvictIgnoreInSync,
                         clearSelection: true,
+                        extraIgnoreIds: bulkEvictIgnoreInSync
+                          ? collectRemainingSelectedIdsForIgnore(
+                              selectedCatalogIds,
+                              selectedEvictableSummary.ids,
+                            )
+                          : undefined,
                       })
                     }
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-crt-bg bg-crt-amber hover:brightness-110 rounded transition-colors disabled:opacity-50 whitespace-nowrap shrink-0 cursor-pointer tabular-nums"
@@ -7672,7 +7740,9 @@ export function CatalogPanel({
         onViewDeviceInstallQueue={installer.openModal}
         collections={collections}
         onToggleFavorite={handleToggleFavoriteItem}
-        onSetSyncOverride={(targetItem, mode) => handleBulkSetSyncOverride([targetItem.id], mode)}
+        onSetSyncOverride={async (targetItem, mode) => {
+          await handleBulkSetSyncOverride([targetItem.id], mode);
+        }}
         onAddItemToCollection={(colId, itemId) => handleAddItemsToCollection(colId, [itemId])}
         onRemoveItemFromCollection={(colId, itemId) =>
           handleRemoveItemsFromCollection(colId, [itemId])

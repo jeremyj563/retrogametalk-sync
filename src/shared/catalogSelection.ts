@@ -169,6 +169,45 @@ export function summarizeCatalogSelection(
   };
 }
 
+/**
+ * Returns every ID in the user's current Catalog selection that was not already
+ * processed by a subset-scoped primary action (such as Free Space on downloaded
+ * items or Remove from Queue on queued items), plus any IDs skipped mid-action
+ * (e.g. actively downloading releases). Used when the user checks "Ignore in
+ * Auto-Sync" so the entire selection is ignored rather than only the subset.
+ */
+export function collectRemainingSelectedIdsForIgnore(
+  selectedIds: Iterable<number>,
+  primaryHandledIds: Iterable<number>,
+  skippedIds: Iterable<number> = [],
+): number[] {
+  const skippedSet = new Set<number>();
+  for (const id of skippedIds) {
+    if (Number.isInteger(id) && id > 0) skippedSet.add(id);
+  }
+  const handledSet = new Set<number>();
+  for (const id of primaryHandledIds) {
+    if (Number.isInteger(id) && id > 0 && !skippedSet.has(id)) {
+      handledSet.add(id);
+    }
+  }
+  const result: number[] = [];
+  const seen = new Set<number>();
+  for (const id of selectedIds) {
+    if (Number.isInteger(id) && id > 0 && !handledSet.has(id) && !seen.has(id)) {
+      seen.add(id);
+      result.push(id);
+    }
+  }
+  for (const id of skippedSet) {
+    if (!seen.has(id)) {
+      seen.add(id);
+      result.push(id);
+    }
+  }
+  return result;
+}
+
 export function formatQueueSelectedTooltip(
   summary: CatalogSelectionSummary,
   hasCompletedLogin: boolean,

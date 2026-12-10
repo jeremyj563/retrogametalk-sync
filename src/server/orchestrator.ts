@@ -3011,7 +3011,11 @@ export class ScraperOrchestrator extends EventEmitter {
       downloadDir: cfg.downloadDir,
     });
 
-    if (result.evictedItemsCount > 0 || result.deletedFilesCount > 0) {
+    if (
+      result.evictedItemsCount > 0 ||
+      result.deletedFilesCount > 0 ||
+      result.ignoredInSyncCount > 0
+    ) {
       this.diskStatsCache = null;
       const freedLabel =
         result.freedBytes >= 1024 * 1024 * 1024

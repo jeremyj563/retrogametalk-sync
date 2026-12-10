@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 import {
+  collectRemainingSelectedIdsForIgnore,
   deriveStatusMapFromIdsPayload,
   formatDownloadFilteredTooltip,
   formatInstallSelectedTooltip,
@@ -319,4 +320,24 @@ test('queryRepositoryItems returns exact queueableFiltered count and queryReposi
     }
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
+});
+
+test('collectRemainingSelectedIdsForIgnore captures non-evictable and skipped-active selected items for full-selection Ignore in Auto-Sync', () => {
+  // Mixed selection: 1,2,3 are downloaded (evictable); 4 is available, 5 is queued, 6 is failed, 7 is downloading
+  const selectedIds = new Set([1, 2, 3, 4, 5, 6, 7]);
+  const evictableIds = [1, 2, 3];
+
+  // Before eviction: remaining non-evictable selected IDs
+  const extraBeforeEvict = collectRemainingSelectedIdsForIgnore(selectedIds, evictableIds);
+  assert.deepEqual(extraBeforeEvict, [4, 5, 6, 7]);
+
+  // After eviction where item #3 started downloading mid-request and came back in skippedActiveIds:
+  const finalToIgnore = collectRemainingSelectedIdsForIgnore(extraBeforeEvict, evictableIds, [3]);
+  assert.deepEqual(finalToIgnore, [4, 5, 6, 7, 3]);
+
+  // All-evictable selection with no skipped IDs needs no extra override call
+  assert.deepEqual(collectRemainingSelectedIdsForIgnore([1, 2, 3], [1, 2, 3], []), []);
+
+  // All-evictable selection where #2 was actively downloading still marks #2 ignored
+  assert.deepEqual(collectRemainingSelectedIdsForIgnore([1, 2, 3], [1, 2, 3], [2]), [2]);
 });
