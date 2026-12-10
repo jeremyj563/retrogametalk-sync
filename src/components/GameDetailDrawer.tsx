@@ -1456,10 +1456,15 @@ export function GameDetailDrawer({
     }
   };
 
-  const handleChangeSyncOverride = async (nextMode: SyncOverrideMode) => {
-    if (!activeItem || updatingSyncOverride || item.syncOverride === nextMode) return;
-    setUpdatingSyncOverride(true);
+  const handleChangeSyncOverride = async (selectedMode: SyncOverrideMode) => {
+    if (!activeItem || updatingSyncOverride) return;
+    const currentMode: SyncOverrideMode = item.syncOverride || 'default';
+    // Clicking an already-active Pin or Ignore option toggles it back to Default.
+    const nextMode: SyncOverrideMode =
+      selectedMode === currentMode && selectedMode !== 'default' ? 'default' : selectedMode;
     setMoreMenuOpen(false);
+    if (nextMode === currentMode) return;
+    setUpdatingSyncOverride(true);
     try {
       if (onSetSyncOverride) {
         await onSetSyncOverride(item, nextMode);
@@ -3857,6 +3862,11 @@ export function GameDetailDrawer({
                                 role="menuitemradio"
                                 aria-checked={active}
                                 disabled={updatingSyncOverride}
+                                title={
+                                  active && opt.id !== 'default'
+                                    ? `Click again to remove ${opt.id === 'ignore' ? 'Ignore' : 'Pin'} override (reset to Default)`
+                                    : undefined
+                                }
                                 onClick={() => void handleChangeSyncOverride(opt.id)}
                                 className={`w-full px-3 py-1.5 text-left flex items-center justify-between gap-2 hover:bg-crt-elevated transition-colors disabled:opacity-50 cursor-pointer ${
                                   active ? `${opt.tone} font-medium` : 'text-crt-text'

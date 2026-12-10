@@ -4,6 +4,10 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.66.2] - 2026-12-10
+
+- Fixed clicking an already-active **Ignore (Skip in Auto-Sync)** or **Pin (Always Sync)** option inside **Game Detail Drawer → More** so it toggles the override back to **Default (Follow Sync Rules)** instead of silently doing nothing.
+
 ## [1.66.1] - 2026-12-10
 
 - Fixed combining the **Sync Rules** and **Override: Ignored** filters in the **Catalog** so they return ignored releases within your Sync Rules scope instead of contradicting to 0 results:
