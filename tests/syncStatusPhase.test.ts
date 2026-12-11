@@ -770,6 +770,131 @@ test('deriveOverallSyncProgress returns null when idle and derives large queue, 
   assert.equal(stopOverall.indeterminate, true);
 });
 
+test('deriveOverallSyncProgress uses byte-weighted progress for multi-game queues and falls back cleanly when sizes are missing', () => {
+  const GIB = 1024 ** 3;
+  const MIB = 1024 ** 2;
 
+  // 100 x 3 GiB games (300 GiB) followed by 2,000 x 1 MiB games (~2 GiB):
+  // After 50 big games completed (150 GiB) + 1.5 GiB in flight, ~150.5 GiB remain -> ~50% (NOT 2.4%)
+  const bigFrontQueueRun = makeRun({
+    id: 168,
+    triggerType: 'download',
+    mode: 'full',
+    bytesDownloaded: 150 * GIB,
+  });
+  const queueHeader = parseSyncStatusHeader({
+    currentPhase: 'Downloading ps2-iso / Sakura Wars.chd',
+    activeRun: bigFrontQueueRun,
+    activeTransfer: makeTransfer({ itemTitle: 'Sakura Wars', systemName: 'ps2-iso' }),
+    parallelTransferCount: 4,
+    runProgress: { processed: 50, total: 2100, scope: 'queue', systemName: null },
+  });
 
+  const byteWeighted = deriveOverallSyncProgress({
+    activeRun: bigFrontQueueRun,
+    runProgress: { processed: 50, total: 2100, scope: 'queue', systemName: null },
+    effectiveProgressLabel: queueHeader.progressLabel,
+    parsedHeader: queueHeader,
+    combinedTransfer: { pct: 50, bytesReceived: Math.round(1.5 * GIB), totalBytes: 3 * GIB },
+    queueBytes: {
+      remainingBytes: Math.round(148.5 * GIB + 2000 * MIB),
+      sizedItems: 2050,
+      unsizedItems: 0,
+    },
+  });
+  assert.ok(byteWeighted);
+  assert.equal(byteWeighted.basis, 'bytes');
+  assert.equal(byteWeighted.countLabel, '50 of 2,100 games');
+  assert.equal(byteWeighted.bytesLabel, '152 GB / ~302 GB');
+  assert.equal(byteWeighted.displayPct, '50%');
+  assert.ok(byteWeighted.pct !== null && byteWeighted.pct > 49.5 && byteWeighted.pct < 50.8);
 
+  // Even at 0 completed games, live in-flight bytes advance overall progress smoothly
+  const earlyRun = makeRun({ id: 169, triggerType: 'download', bytesDownloaded: 0 });
+  const earlyOverall = deriveOverallSyncProgress({
+    activeRun: earlyRun,
+    runProgress: { processed: 0, total: 500, scope: 'queue', systemName: null },
+    effectiveProgressLabel: '0/500',
+    parsedHeader: queueHeader,
+    combinedTransfer: { pct: 45, bytesReceived: 16 * GIB, totalBytes: 35 * GIB },
+    queueBytes: {
+      remainingBytes: 1584 * GIB,
+      sizedItems: 495,
+      unsizedItems: 5,
+    },
+  });
+  assert.ok(earlyOverall);
+  assert.equal(earlyOverall.basis, 'bytes');
+  assert.equal(earlyOverall.displayPct, '1.0%');
+  assert.equal(earlyOverall.bytesLabel, '16.0 GB / ~1.6 TB+');
+
+  // Majority-unsized queue falls back to game count so progress never misleads
+  const unsizedFallback = deriveOverallSyncProgress({
+    activeRun: bigFrontQueueRun,
+    runProgress: { processed: 50, total: 2100, scope: 'queue', systemName: null },
+    effectiveProgressLabel: '50/2100',
+    parsedHeader: queueHeader,
+    combinedTransfer: { pct: 50, bytesReceived: GIB, totalBytes: 2 * GIB },
+    queueBytes: {
+      remainingBytes: 10 * GIB,
+      sizedItems: 50,
+      unsizedItems: 2000,
+    },
+  });
+  assert.ok(unsizedFallback);
+  assert.equal(unsizedFallback.basis, 'count');
+  assert.equal(unsizedFallback.bytesLabel, null);
+  assert.equal(unsizedFallback.displayPct, '2.4%');
+
+  // Zero remaining bytes while processed < total must fall back to game count (never jump to 100%)
+  const zeroRemainingWhileRunning = deriveOverallSyncProgress({
+    activeRun: bigFrontQueueRun,
+    runProgress: { processed: 50, total: 2100, scope: 'queue', systemName: null },
+    effectiveProgressLabel: '50/2100',
+    parsedHeader: queueHeader,
+    combinedTransfer: null,
+    queueBytes: {
+      remainingBytes: 0,
+      sizedItems: 0,
+      unsizedItems: 2050,
+    },
+  });
+  assert.ok(zeroRemainingWhileRunning);
+  assert.equal(zeroRemainingWhileRunning.basis, 'count');
+  assert.equal(zeroRemainingWhileRunning.displayPct, '2.4%');
+
+  // Near-finished queue with remaining bytes clamps below 100% until all games complete
+  const nearDone = deriveOverallSyncProgress({
+    activeRun: makeRun({ id: 170, triggerType: 'download', bytesDownloaded: 200 * GIB }),
+    runProgress: { processed: 99, total: 100, scope: 'queue', systemName: null },
+    effectiveProgressLabel: '99/100',
+    parsedHeader: queueHeader,
+    combinedTransfer: { pct: 99, bytesReceived: 99 * MIB, totalBytes: 100 * MIB },
+    queueBytes: {
+      remainingBytes: 1 * MIB,
+      sizedItems: 1,
+      unsizedItems: 0,
+    },
+  });
+  assert.ok(nearDone);
+  assert.equal(nearDone.basis, 'bytes');
+  assert.equal(nearDone.displayPct, '99%');
+
+  // Completed queue reaches clean 100%
+  const doneOverall = deriveOverallSyncProgress({
+    activeRun: makeRun({ id: 170, triggerType: 'download', bytesDownloaded: 200 * GIB }),
+    runProgress: { processed: 100, total: 100, scope: 'queue', systemName: null },
+    effectiveProgressLabel: '100/100',
+    parsedHeader: queueHeader,
+    combinedTransfer: null,
+    queueBytes: {
+      remainingBytes: 0,
+      sizedItems: 0,
+      unsizedItems: 0,
+    },
+  });
+  assert.ok(doneOverall);
+  assert.equal(doneOverall.basis, 'bytes');
+  assert.equal(doneOverall.displayPct, '100%');
+  assert.equal(doneOverall.pct, 100);
+});

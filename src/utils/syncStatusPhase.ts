@@ -4,6 +4,7 @@ import type {
   ActiveTransferState,
   SyncRunRecord,
 } from '../types';
+import { formatBytes } from './format';
 
 export type SyncStatusSubjectKind = 'download' | 'title' | 'path' | 'detail' | 'idle';
 
@@ -626,10 +627,18 @@ export const HERO_DETAIL_LOADING_DELAY_MS = 250;
 
 export type OverallSyncProgressScope = 'queue' | 'system' | 'single' | 'scan' | 'stopping';
 
+export interface OverallSyncQueueByteBudget {
+  remainingBytes: number;
+  sizedItems?: number;
+  unsizedItems?: number;
+}
+
 export interface OverallSyncProgressModel {
   scope: OverallSyncProgressScope;
+  basis?: 'bytes' | 'count';
   label: string;
   countLabel: string | null;
+  bytesLabel?: string | null;
   processed: number | null;
   total: number | null;
   pct: number | null;
@@ -656,6 +665,7 @@ export function deriveOverallSyncProgress(params: {
     bytesReceived: number;
     totalBytes: number;
   } | null;
+  queueBytes?: OverallSyncQueueByteBudget | null;
   heldTransferActive?: boolean;
 }): OverallSyncProgressModel | null {
   const {
@@ -664,6 +674,7 @@ export function deriveOverallSyncProgress(params: {
     effectiveProgressLabel,
     parsedHeader,
     combinedTransfer,
+    queueBytes,
     heldTransferActive,
   } = params;
 
@@ -769,14 +780,81 @@ export function deriveOverallSyncProgress(params: {
       };
     }
 
+    const scope: OverallSyncProgressScope = rawScope === 'queue' || isQueueRun ? 'queue' : 'system';
+    const isDryRun = Boolean(activeRun.dryRun || activeRun.mode === 'dry_run');
+
+    // For download/retry queues with reliable size estimates, compute byte-weighted progress
+    // (completed run bytes + live in-flight bytes over total estimated queue bytes) so large
+    // disc images queued ahead of tiny cartridge ROMs accurately reflect real transfer work.
+    if (scope === 'queue' && !isDryRun && queueBytes) {
+      const completedBytes = Math.max(
+        0,
+        Number.isFinite(activeRun.bytesDownloaded) ? activeRun.bytesDownloaded : 0,
+      );
+      const inFlightBytes = Math.max(
+        0,
+        Number.isFinite(combinedTransfer?.bytesReceived)
+          ? (combinedTransfer?.bytesReceived ?? 0)
+          : 0,
+      );
+      const transferredBytes = completedBytes + inFlightBytes;
+      const remainingBytes = Math.max(
+        0,
+        Number.isFinite(queueBytes.remainingBytes) ? queueBytes.remainingBytes : 0,
+      );
+      const sizedRemaining = Math.max(0, Math.floor(queueBytes.sizedItems ?? 0));
+      const unsizedRemaining = Math.max(0, Math.floor(queueBytes.unsizedItems ?? 0));
+      const estimatedTotalBytes = transferredBytes + remainingBytes;
+      const isCountDone = processed >= total;
+      const hasReliableRemainingSizes =
+        remainingBytes > 0 && (unsizedRemaining === 0 || sizedRemaining >= unsizedRemaining);
+
+      if (isCountDone && transferredBytes > 0) {
+        const bytesLabel = `${formatBytes(transferredBytes)} / ${formatBytes(transferredBytes)}`;
+        return {
+          scope,
+          basis: 'bytes',
+          label,
+          countLabel,
+          bytesLabel,
+          processed,
+          total,
+          pct: 100,
+          displayPct: '100%',
+          indeterminate: false,
+          ariaLabel: `${label}: ${bytesLabel} · ${countLabel} (100%)`,
+        };
+      }
+
+      if (!isCountDone && estimatedTotalBytes > 0 && hasReliableRemainingSizes) {
+        const rawPct = Math.max(0, Math.min(99.9, (transferredBytes / estimatedTotalBytes) * 100));
+        const displayPct = formatOverallSyncPct(rawPct, false);
+        const bytesLabel = `${formatBytes(transferredBytes)} / ~${formatBytes(estimatedTotalBytes)}${unsizedRemaining > 0 ? '+' : ''}`;
+        return {
+          scope,
+          basis: 'bytes',
+          label,
+          countLabel,
+          bytesLabel,
+          processed,
+          total,
+          pct: rawPct,
+          displayPct,
+          indeterminate: false,
+          ariaLabel: `${label}: ${bytesLabel} · ${countLabel} (${displayPct})`,
+        };
+      }
+    }
+
     const rawPct = Math.max(0, Math.min(100, (processed / total) * 100));
     const isDone = processed >= total;
     const displayPct = formatOverallSyncPct(rawPct, isDone);
-    const scope: OverallSyncProgressScope = rawScope === 'queue' || isQueueRun ? 'queue' : 'system';
     return {
       scope,
+      basis: 'count',
       label,
       countLabel,
+      bytesLabel: null,
       processed,
       total,
       pct: rawPct,

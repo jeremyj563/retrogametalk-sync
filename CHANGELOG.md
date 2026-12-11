@@ -4,6 +4,10 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.66.4] - 2026-12-11
+
+- Switched **Overall queue progress** on the **Sync** page to **byte-weighted progress** (combining completed run bytes + live in-flight bytes against total estimated queue bytes) and added the live `GB / ~TB` readout alongside the game count, with automatic fallback to game count whenever remaining queue sizes are mostly unknown.
+
 ## [1.66.3] - 2026-12-10
 
 - Fixed **Free Space + Ignore in Auto-Sync** (and **Remove from Queue + Also ignore in future Auto-Syncs**) in the **Catalog** bulk selection bar so checking ignore marks **all** selected releases as `Ignored`—including non-downloaded, queued, failed, or actively transferring items in a mixed selection—rather than only the evictable/queued subset.
