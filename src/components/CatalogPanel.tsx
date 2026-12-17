@@ -3508,7 +3508,12 @@ export function CatalogPanel({
       tokens.push({
         key: 'syncRules',
         groupLabel: 'Sync Rules',
-        valueLabel: formatSyncRuleScopeSummary(config.systemFilter, config.allowedReleaseTypes),
+        valueLabel: formatSyncRuleScopeSummary(
+          config.systemFilter,
+          config.allowedReleaseTypes,
+          config.genreFilterMode,
+          config.genreFilterList,
+        ),
         matchAll: false,
         onRemove: () => setSyncRulesOnly(false),
       });
@@ -3802,7 +3807,12 @@ export function CatalogPanel({
     }
 
     if (syncRulesOnly) {
-      const summary = formatSyncRuleScopeSummary(config.systemFilter, config.allowedReleaseTypes);
+      const summary = formatSyncRuleScopeSummary(
+        config.systemFilter,
+        config.allowedReleaseTypes,
+        config.genreFilterMode,
+        config.genreFilterList,
+      );
       groups.push({
         key: 'syncRules',
         groupLabel: 'Sync Rules',
@@ -4598,7 +4608,12 @@ export function CatalogPanel({
                   title={
                     syncRulesOnly
                       ? 'Click to clear Sync Rules filter and show all consoles and release types'
-                      : `Show only releases matching active Sync Rules (${formatSyncRuleScopeSummary(config.systemFilter, config.allowedReleaseTypes)})`
+                      : `Show only releases matching active Sync Rules (${formatSyncRuleScopeSummary(
+                          config.systemFilter,
+                          config.allowedReleaseTypes,
+                          config.genreFilterMode,
+                          config.genreFilterList,
+                        )})`
                   }
                   className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     syncRulesOnly

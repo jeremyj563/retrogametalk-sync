@@ -4,6 +4,12 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.67.0] - 2026-12-17
+
+- Added **Genre Filter** to **Sync Rules** (applying to both **Incremental Sync** and **Full Sync**, plus **Sync Preflight**, **Live Rule Reload**, **Catalog Sync Rules**, and **Config Backup**):
+  - **Exclude or Include Modes (`genreFilter.ts`, `syncRuleMatcher.ts`, `orchestrator.ts`)**: Choose **All Genres**, **Exclude Selected** (e.g., skip Sports, Baseball, Basketball, Tennis, Soccer, Wrestling, Fishing—while leaving uncategorized titles untouched), or **Include Only**; matching games are skipped before HTML fetches or archive downloads, and per-game **Pin** overrides continue to bypass genre rules for individual exceptions.
+  - **Progressive-Disclosure UI (`SyncRulesPanel.tsx`, `OverviewPanel.tsx`, `CatalogPanel.tsx`, `db.ts`)**: Added a compact **Genre Filter** card in **Sync Rules** that stays collapsed under **All Genres** and expands cleanly into a searchable, count-annotated catalog genre grid (`GET /api/items/genres`) with a one-click **Sports Pack** toggle in Exclude mode, plus SQLite migration `v37` (`genre_filter_mode`, `genre_filter_list_json`) and a concise **Genre Filter** summary link on the **Sync** overview strip.
+
 ## [1.66.4] - 2026-12-11
 
 - Switched **Overall queue progress** on the **Sync** page to **byte-weighted progress** (combining completed run bytes + live in-flight bytes against total estimated queue bytes) and added the live `GB / ~TB` readout alongside the game count, with automatic fallback to game count whenever remaining queue sizes are mostly unknown.

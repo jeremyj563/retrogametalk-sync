@@ -99,6 +99,8 @@ export interface ScraperConfigPublic {
   userAgent: string;
   systemFilter: string;
   allowedReleaseTypes: string[];
+  genreFilterMode?: import('../shared/genreFilter.ts').GenreFilterMode;
+  genreFilterList?: string[];
   discoveredSystems: string[];
   lastWatermarkAt: string | null;
   romNamingTemplate: string;
@@ -139,6 +141,8 @@ export interface ConfigUpdateInput {
   userAgent?: string;
   systemFilter?: string;
   allowedReleaseTypes?: string[];
+  genreFilterMode?: import('../shared/genreFilter.ts').GenreFilterMode;
+  genreFilterList?: string[];
   lastWatermarkAt?: string | null;
   romNamingTemplate?: string;
   romNamingTypeOverrides?: import('../shared/romNaming.ts').RomNamingTypeOverrides;
@@ -189,6 +193,7 @@ export interface SyncPreflightSummary {
   ruleScopeLabel: string;
   hasCustomSystemFilter: boolean;
   hasCustomTypeFilter: boolean;
+  hasCustomGenreFilter?: boolean;
   targetSystemsCount: number;
   targetSystems: string[];
   freshConsoles: string[];

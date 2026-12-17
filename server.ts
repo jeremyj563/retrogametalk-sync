@@ -19,6 +19,7 @@ import {
   getUserCollectionById,
   initDb,
   listActivityLogs,
+  listCatalogGenreCounts,
   listOutdatedInstalledItems,
   listStorageDeviceProfiles,
   listSyncRuns,
@@ -481,6 +482,11 @@ async function bootstrap() {
         ? req.query.deviceLabel.trim()
         : null;
     res.json(listOutdatedInstalledItems({ deviceId, deviceLabel }));
+  });
+
+  app.get('/api/items/genres', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(listCatalogGenreCounts());
   });
 
   app.get('/api/catalog/stats', (_req, res) => {

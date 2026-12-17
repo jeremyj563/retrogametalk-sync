@@ -22,6 +22,7 @@ export type {
 } from './shared/discExport';
 export type { LiveIndexerReloadReceipt } from './shared/catalogIndexerPlan';
 export type { LiveSyncReloadReceipt, SyncOverrideMode } from './shared/syncRuleMatcher';
+export type { GenreFilterMode } from './shared/genreFilter';
 export type NavSection =
   | 'monitor'
   | 'catalog'
@@ -33,6 +34,7 @@ export type ConfigSectionTarget =
   | 'schedule'
   | 'systems'
   | 'releaseTypes'
+  | 'genres'
   | 'romNaming'
   | 'storageMappings'
   | 'auth'
@@ -134,6 +136,8 @@ export interface ScraperConfigPublic {
   userAgent: string;
   systemFilter: string;
   allowedReleaseTypes: string[];
+  genreFilterMode?: import('./shared/genreFilter').GenreFilterMode;
+  genreFilterList?: string[];
   discoveredSystems: string[];
   lastWatermarkAt: string | null;
   romNamingTemplate: string;

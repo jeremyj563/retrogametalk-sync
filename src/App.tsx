@@ -329,6 +329,7 @@ function resolveSectionForTarget(target: ConfigSectionTarget): NavSection {
     case 'schedule':
     case 'systems':
     case 'releaseTypes':
+    case 'genres':
       return 'sync-rules';
     case 'romNaming':
     case 'storageMappings':
@@ -343,6 +344,7 @@ const CONFIG_TARGET_HASH_SLUG: Record<ConfigSectionTarget, string> = {
   schedule: 'schedule',
   systems: 'systems',
   releaseTypes: 'release-types',
+  genres: 'genres',
   romNaming: 'rom-naming',
   storageMappings: 'storage-mappings',
   auth: 'auth',
@@ -353,6 +355,7 @@ const HASH_SLUG_TO_CONFIG_TARGET: Record<string, ConfigSectionTarget> = {
   schedule: 'schedule',
   systems: 'systems',
   'release-types': 'releaseTypes',
+  genres: 'genres',
   releasetypes: 'releaseTypes',
   'rom-naming': 'romNaming',
   romnaming: 'romNaming',

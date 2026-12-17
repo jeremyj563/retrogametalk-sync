@@ -11,6 +11,13 @@ import {
   canonicalizeSystemSlug,
   filterValidSystemSlugs,
 } from './systemCatalog.ts';
+import {
+  compileGenreFilter,
+  evaluateGenreFilterMatchCompiled,
+  formatGenreFilterSummary,
+  type CompiledGenreFilter,
+  type GenreFilterMode,
+} from './genreFilter.ts';
 
 const canonicalSystemSlugCache = new Map<string, string>();
 
@@ -114,12 +121,15 @@ export interface SyncRuleReleaseCandidate {
   releaseType?: string | null;
   releaseTags?: readonly string[] | null;
   fileRoles?: readonly string[] | null;
+  genres?: readonly string[] | null;
   syncOverride?: SyncOverrideMode | string | null;
 }
 
 export interface SyncRuleConfigLike {
   systemFilter?: string | null;
   allowedReleaseTypes?: readonly string[] | string | null;
+  genreFilterMode?: GenreFilterMode | string | null;
+  genreFilterList?: readonly string[] | string | null;
 }
 
 export function normalizeTargetConsoleSlugs(systemFilter: string | null | undefined): string[] {
@@ -203,18 +213,21 @@ export interface CompiledSyncRuleConfig {
   targetSystemsSet: ReadonlySet<string>;
   hasTargetSystemFilter: boolean;
   compiledTypes: CompiledAllowedReleaseTypes;
+  compiledGenres: CompiledGenreFilter;
   cacheKey: string;
 }
 
 export function compileSyncRuleConfig(config: SyncRuleConfigLike): CompiledSyncRuleConfig {
   const targetSystems = normalizeTargetConsoleSlugs(config.systemFilter);
   const compiledTypes = compileAllowedReleaseTypes(config.allowedReleaseTypes ?? []);
-  const cacheKey = `${targetSystems.join(',')}|${compiledTypes.allowedTypes.join(',')}`;
+  const compiledGenres = compileGenreFilter(config.genreFilterMode, config.genreFilterList);
+  const cacheKey = `${targetSystems.join(',')}|${compiledTypes.allowedTypes.join(',')}|${compiledGenres.cacheKey}`;
   return {
     targetSystems,
     targetSystemsSet: new Set<string>(targetSystems),
     hasTargetSystemFilter: targetSystems.length > 0,
     compiledTypes,
+    compiledGenres,
     cacheKey,
   };
 }
@@ -222,7 +235,7 @@ export function compileSyncRuleConfig(config: SyncRuleConfigLike): CompiledSyncR
 export interface SyncRuleMatchOptions {
   /**
    * When true, evaluates whether the release falls inside the Sync Rules scope
-   * (target consoles + allowed release types) even when `syncOverride === 'ignore'`.
+   * (target consoles + allowed release types + genre filter) even when `syncOverride === 'ignore'`.
    * Used only by interactive Catalog filtering when combining Sync Rules + Ignored.
    */
   includeIgnored?: boolean;
@@ -244,6 +257,13 @@ export function doesCatalogReleaseMatchCompiledSyncRules(
   if (compiled.hasTargetSystemFilter) {
     const releaseSystemCanonical = canonicalizeSystemSlugFast(release.systemName);
     if (!compiled.targetSystemsSet.has(releaseSystemCanonical)) {
+      return false;
+    }
+  }
+
+  if (compiled.compiledGenres.isActive) {
+    const genreMatch = evaluateGenreFilterMatchCompiled(release.genres, compiled.compiledGenres);
+    if (!genreMatch.allowed) {
       return false;
     }
   }
@@ -295,6 +315,8 @@ export function doesCatalogReleaseMatchSyncRules(
 export function formatSyncRuleScopeSummary(
   systemFilter: string | null | undefined,
   allowedReleaseTypes: readonly string[] | string | null | undefined,
+  genreFilterMode?: GenreFilterMode | string | null,
+  genreFilterList?: readonly string[] | string | null,
 ): string {
   const systems = normalizeTargetConsoleSlugs(systemFilter);
   const sysPart =
@@ -310,7 +332,8 @@ export function formatSyncRuleScopeSummary(
       ? 'All release types'
       : formatAllowedReleaseTypesSummary(normalizedTypes);
 
-  return `${sysPart} · ${typePart}`;
+  const genrePart = formatGenreFilterSummary(genreFilterMode, genreFilterList);
+  return genrePart ? `${sysPart} · ${typePart} · ${genrePart}` : `${sysPart} · ${typePart}`;
 }
 
 export interface LiveSyncReloadReceipt {
@@ -527,6 +550,8 @@ export interface SyncRuleDiff {
   consolesChanged: boolean;
   releaseTypesChanged: boolean;
   releaseTypesWidened: boolean;
+  genresChanged: boolean;
+  genresWidened: boolean;
   addedConsoles: string[];
   removedConsoles: string[];
   scopeSummary: string;
@@ -598,6 +623,38 @@ export function diffSyncRules(
     ((prevTypes.length > 0 && nextTypes.length === 0) ||
       (prevTypes.length > 0 && nextTypes.some((t) => !prevTypeSet.has(t))));
 
+  const prevGenre = compileGenreFilter(prevConfig.genreFilterMode, prevConfig.genreFilterList);
+  const nextGenre = compileGenreFilter(nextConfig.genreFilterMode, nextConfig.genreFilterList);
+  const genresChanged = prevGenre.cacheKey !== nextGenre.cacheKey;
+
+  // Genre scope widened when previously-excluded releases may now be eligible:
+  // - switched from active genre filter to unfiltered ('all')
+  // - switched from 'include' to 'exclude' (or vice versa where new genres become allowed)
+  // - stayed in 'exclude' and removed at least one excluded genre
+  // - stayed in 'include' and added at least one allowed genre
+  let genresWidened = false;
+  if (genresChanged && prevGenre.isActive) {
+    if (!nextGenre.isActive) {
+      genresWidened = true;
+    } else if (prevGenre.mode !== nextGenre.mode) {
+      genresWidened = true;
+    } else if (prevGenre.mode === 'exclude') {
+      for (const g of prevGenre.genresLowerSet) {
+        if (!nextGenre.genresLowerSet.has(g)) {
+          genresWidened = true;
+          break;
+        }
+      }
+    } else if (prevGenre.mode === 'include') {
+      for (const g of nextGenre.genresLowerSet) {
+        if (!prevGenre.genresLowerSet.has(g)) {
+          genresWidened = true;
+          break;
+        }
+      }
+    }
+  }
+
   const parts: string[] = [];
   if (addedConsoles.length > 0) {
     parts.push(
@@ -623,15 +680,29 @@ export function diffSyncRules(
         : `Types: ${formatAllowedReleaseTypesSummary(nextTypes)}`,
     );
   }
+  if (genresChanged) {
+    parts.push(
+      nextGenre.isActive
+        ? `Genres: ${formatGenreFilterSummary(nextGenre.mode, nextGenre.genres)}`
+        : 'All genres enabled',
+    );
+  }
 
   return {
-    changed: consolesChanged || releaseTypesChanged,
+    changed: consolesChanged || releaseTypesChanged || genresChanged,
     consolesChanged,
     releaseTypesChanged,
     releaseTypesWidened,
+    genresChanged,
+    genresWidened,
     addedConsoles,
     removedConsoles,
-    scopeSummary: formatSyncRuleScopeSummary(nextConfig.systemFilter, nextConfig.allowedReleaseTypes),
+    scopeSummary: formatSyncRuleScopeSummary(
+      nextConfig.systemFilter,
+      nextConfig.allowedReleaseTypes,
+      nextConfig.genreFilterMode,
+      nextConfig.genreFilterList,
+    ),
     changeSummary: parts.join(' · ') || 'No rule changes',
   };
 }

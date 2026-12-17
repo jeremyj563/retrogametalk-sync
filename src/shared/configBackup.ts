@@ -14,6 +14,13 @@ import {
   normalizeDiscExportConfig,
   type DiscExportConfig,
 } from './discExport.ts';
+import {
+  formatGenreFilterSummary,
+  isGenreFilterActive,
+  normalizeGenreFilterList,
+  normalizeGenreFilterMode,
+  type GenreFilterMode,
+} from './genreFilter.ts';
 
 export const CONFIG_BACKUP_SCHEMA_VERSION = 1;
 
@@ -30,6 +37,8 @@ export interface ConfigBackupSnapshot {
     syncRules: {
       systemFilter: string;
       allowedReleaseTypes: string[];
+      genreFilterMode?: GenreFilterMode;
+      genreFilterList?: string[];
       autoDownloadNewReleases: boolean;
       cronSchedule: string;
       scheduleEnabled: boolean;
@@ -176,6 +185,8 @@ export function buildConfigBackupSnapshot(
       syncRules: {
         systemFilter: config.systemFilter,
         allowedReleaseTypes: [...config.allowedReleaseTypes],
+        genreFilterMode: normalizeGenreFilterMode(config.genreFilterMode),
+        genreFilterList: normalizeGenreFilterList(config.genreFilterList),
         autoDownloadNewReleases: Boolean(config.autoDownloadNewReleases),
         cronSchedule: config.cronSchedule,
         scheduleEnabled: Boolean(config.scheduleEnabled),
@@ -314,6 +325,26 @@ export function parseAndValidateConfigBackup(
                     throw new Error('syncRules.allowedReleaseTypes must be an array of strings.');
                   })()
               : [...currentConfig.allowedReleaseTypes],
+          genreFilterMode:
+            syncRaw.genreFilterMode !== undefined
+              ? typeof syncRaw.genreFilterMode === 'string' &&
+                ['all', 'exclude', 'include'].includes(syncRaw.genreFilterMode.trim().toLowerCase())
+                ? normalizeGenreFilterMode(syncRaw.genreFilterMode)
+                : (() => {
+                    throw new Error(
+                      'syncRules.genreFilterMode must be "all", "exclude", or "include".',
+                    );
+                  })()
+              : normalizeGenreFilterMode(currentConfig.genreFilterMode),
+          genreFilterList:
+            syncRaw.genreFilterList !== undefined
+              ? Array.isArray(syncRaw.genreFilterList) &&
+                syncRaw.genreFilterList.every((v) => typeof v === 'string')
+                ? normalizeGenreFilterList(syncRaw.genreFilterList)
+                : (() => {
+                    throw new Error('syncRules.genreFilterList must be an array of strings.');
+                  })()
+              : normalizeGenreFilterList(currentConfig.genreFilterList),
           autoDownloadNewReleases:
             syncRaw.autoDownloadNewReleases !== undefined
               ? typeof syncRaw.autoDownloadNewReleases === 'boolean'
@@ -598,6 +629,46 @@ export function parseAndValidateConfigBackup(
           : 'All types',
     });
 
+    const curGenreMode = normalizeGenreFilterMode(currentConfig.genreFilterMode);
+    const nextGenreMode = normalizeGenreFilterMode(s.syncRules.genreFilterMode);
+    maybeApply({
+      field: 'genreFilterMode',
+      envVar: 'SCRAPER_GENRE_FILTER_MODE',
+      section: 'Sync Rules',
+      label: 'Genre Filter Mode',
+      presentInBackup: syncRaw.genreFilterMode !== undefined,
+      nextValue: nextGenreMode,
+      changed: curGenreMode !== nextGenreMode,
+      fromDisplay:
+        curGenreMode === 'exclude'
+          ? 'Exclude selected'
+          : curGenreMode === 'include'
+            ? 'Include only'
+            : 'All genres',
+      toDisplay:
+        nextGenreMode === 'exclude'
+          ? 'Exclude selected'
+          : nextGenreMode === 'include'
+            ? 'Include only'
+            : 'All genres',
+    });
+
+    const curGenres = normalizeGenreFilterList(currentConfig.genreFilterList);
+    const nextGenres = normalizeGenreFilterList(s.syncRules.genreFilterList);
+    maybeApply({
+      field: 'genreFilterList',
+      envVar: 'SCRAPER_GENRE_FILTER',
+      section: 'Sync Rules',
+      label: 'Genre Filter List',
+      presentInBackup: syncRaw.genreFilterList !== undefined,
+      nextValue: nextGenres,
+      changed:
+        curGenres.map((g) => g.toLowerCase()).join(',') !==
+        nextGenres.map((g) => g.toLowerCase()).join(','),
+      fromDisplay: curGenres.length > 0 ? `${curGenres.length} genre(s)` : 'None',
+      toDisplay: nextGenres.length > 0 ? `${nextGenres.length} genre(s)` : 'None',
+    });
+
     maybeApply({
       field: 'autoDownloadNewReleases',
       envVar: 'SCRAPER_AUTO_DOWNLOAD',
@@ -873,6 +944,11 @@ export function parseAndValidateConfigBackup(
         ? `${s.syncRules.allowedReleaseTypes.length} release types`
         : 'All release types',
     );
+    if (isGenreFilterActive(s.syncRules.genreFilterMode, s.syncRules.genreFilterList)) {
+      summaryTags.push(
+        formatGenreFilterSummary(s.syncRules.genreFilterMode, s.syncRules.genreFilterList),
+      );
+    }
     const folderOverridesCount = countStorageOverrides(s.deviceExport.storageFolderConfig);
     summaryTags.push(`${folderOverridesCount} folder override${folderOverridesCount === 1 ? '' : 's'}`);
     summaryTags.push(

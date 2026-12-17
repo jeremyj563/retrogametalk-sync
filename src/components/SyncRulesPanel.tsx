@@ -21,6 +21,7 @@ import {
   RefreshCw,
   RotateCcw,
   Search,
+  Tag,
   X,
 } from 'lucide-react';
 import { useSectionSpotlight } from '../hooks/useSectionSpotlight';
@@ -56,6 +57,13 @@ import {
   formatLiveReloadRunLabel,
   isSyncRunEligibleForLiveRuleReload,
 } from '../shared/syncRuleMatcher';
+import {
+  formatGenreFilterSummary,
+  matchSportsPackGenres,
+  normalizeGenreFilterList,
+  normalizeGenreFilterMode,
+  type GenreFilterMode,
+} from '../shared/genreFilter';
 import {
   evaluateDiskSpaceGuardrail,
   formatReserveGbLabel,
@@ -118,6 +126,12 @@ const FOUR_WAY_GLIDER_OFFSET: Record<ScheduleVisualMode, string> = {
   custom: 'translate-x-[300%]',
 };
 
+const GENRE_MODE_GLIDER_OFFSET: Record<GenreFilterMode, string> = {
+  all: 'translate-x-0',
+  exclude: 'translate-x-full',
+  include: 'translate-x-[200%]',
+};
+
 const HOURS_0_TO_23 = Array.from({ length: 24 }, (_, idx) => idx);
 const MINUTES_0_TO_59 = Array.from({ length: 60 }, (_, idx) => idx);
 
@@ -166,14 +180,27 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
       normalizeAllowedReleaseTypes(config.allowedReleaseTypes),
     );
 
+    const [genreFilterMode, setGenreFilterMode] = useState<GenreFilterMode>(() =>
+      normalizeGenreFilterMode(config.genreFilterMode),
+    );
+    const [genreFilterList, setGenreFilterList] = useState<string[]>(() =>
+      normalizeGenreFilterList(config.genreFilterList),
+    );
+    const [genreSearch, setGenreSearch] = useState('');
+    const [manualGenreInput, setManualGenreInput] = useState('');
+    const [catalogGenres, setCatalogGenres] = useState<Array<{ name: string; count: number }>>([]);
+    const [catalogGenresLoading, setCatalogGenresLoading] = useState(false);
+
     const scheduleSectionRef = useRef<HTMLElement | null>(null);
     const systemsSectionRef = useRef<HTMLElement | null>(null);
     const releaseTypesSectionRef = useRef<HTMLElement | null>(null);
+    const genresSectionRef = useRef<HTMLElement | null>(null);
     const sectionRefs = useMemo(
       () => ({
         schedule: scheduleSectionRef,
         systems: systemsSectionRef,
         releaseTypes: releaseTypesSectionRef,
+        genres: genresSectionRef,
       }),
       [],
     );
@@ -190,6 +217,9 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
     const autoDownloadLockedByEnv = config.envOverrides.includes('SCRAPER_AUTO_DOWNLOAD_NEW_RELEASES');
     const filterLockedByEnv = config.envOverrides.includes('SCRAPER_SYSTEM_FILTER');
     const typeFilterLockedByEnv = config.envOverrides.includes('SCRAPER_RELEASE_TYPE_FILTER');
+    const genreModeLockedByEnv = config.envOverrides.includes('SCRAPER_GENRE_FILTER_MODE');
+    const genreListLockedByEnv = config.envOverrides.includes('SCRAPER_GENRE_FILTER');
+    const genreFilterLockedByEnv = genreModeLockedByEnv || genreListLockedByEnv;
 
     const resetFormToConfig = useCallback((target: ScraperConfigPublic) => {
       const parsed = parseCronToVisualState(target.cronSchedule);
@@ -206,6 +236,9 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
       const normalizedTypes = normalizeAllowedReleaseTypes(target.allowedReleaseTypes);
       setAllowedReleaseTypes(normalizedTypes);
       setReleaseTypeMode(normalizedTypes.length > 0 ? 'custom' : 'all');
+
+      setGenreFilterMode(normalizeGenreFilterMode(target.genreFilterMode));
+      setGenreFilterList(normalizeGenreFilterList(target.genreFilterList));
     }, []);
 
     useEffect(() => {
@@ -213,6 +246,24 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
         resetFormToConfig(config);
       }
     }, [config, resetFormToConfig]);
+
+    useEffect(() => {
+      let cancelled = false;
+      setCatalogGenresLoading(true);
+      fetch('/api/items/genres')
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data: { genres?: Array<{ name: string; count: number }> } | null) => {
+          if (cancelled || !data || !Array.isArray(data.genres)) return;
+          setCatalogGenres(data.genres);
+        })
+        .catch(() => undefined)
+        .finally(() => {
+          if (!cancelled) setCatalogGenresLoading(false);
+        });
+      return () => {
+        cancelled = true;
+      };
+    }, [status.totals.totalCatalogItems]);
 
     // Schedule mode & builder handlers
     const handleSelectScheduleMode = (nextMode: ScheduleVisualMode) => {
@@ -533,6 +584,86 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
       });
     };
 
+    // Genre filter helpers
+    const selectedGenreLowerSet = useMemo(
+      () => new Set(genreFilterList.map((g) => g.toLowerCase())),
+      [genreFilterList],
+    );
+
+    const combinedGenreOptions = useMemo(() => {
+      const byLower = new Map<string, { name: string; count: number }>();
+      for (const entry of catalogGenres) {
+        byLower.set(entry.name.toLowerCase(), entry);
+      }
+      for (const selected of genreFilterList) {
+        const lower = selected.toLowerCase();
+        if (!byLower.has(lower)) {
+          byLower.set(lower, { name: selected, count: 0 });
+        }
+      }
+      return Array.from(byLower.values()).sort(
+        (a, b) =>
+          b.count - a.count || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+      );
+    }, [catalogGenres, genreFilterList]);
+
+    const filteredGenreOptions = useMemo(() => {
+      const q = genreSearch.trim().toLowerCase();
+      if (!q) return combinedGenreOptions;
+      return combinedGenreOptions.filter((g) => g.name.toLowerCase().includes(q));
+    }, [combinedGenreOptions, genreSearch]);
+
+    const sportsPackMatches = useMemo(
+      () => matchSportsPackGenres(catalogGenres.map((g) => g.name)),
+      [catalogGenres],
+    );
+
+    const allSportsPackSelected = useMemo(
+      () =>
+        sportsPackMatches.length > 0 &&
+        sportsPackMatches.every((g) => selectedGenreLowerSet.has(g.toLowerCase())),
+      [sportsPackMatches, selectedGenreLowerSet],
+    );
+
+    const customGenreSelectionEmpty =
+      genreFilterMode !== 'all' && genreFilterList.length === 0;
+
+    const handleSelectGenreMode = (nextMode: GenreFilterMode) => {
+      if (genreModeLockedByEnv) return;
+      setGenreFilterMode(nextMode);
+    };
+
+    const handleToggleGenre = (genreName: string) => {
+      if (genreListLockedByEnv) return;
+      const lower = genreName.toLowerCase();
+      setGenreFilterList((prev) => {
+        const exists = prev.some((g) => g.toLowerCase() === lower);
+        const next = exists
+          ? prev.filter((g) => g.toLowerCase() !== lower)
+          : [...prev, genreName];
+        return normalizeGenreFilterList(next);
+      });
+    };
+
+    const handleToggleSportsPack = () => {
+      if (genreListLockedByEnv || sportsPackMatches.length === 0) return;
+      const packLower = new Set(sportsPackMatches.map((g) => g.toLowerCase()));
+      setGenreFilterList((prev) => {
+        if (allSportsPackSelected) {
+          return normalizeGenreFilterList(prev.filter((g) => !packLower.has(g.toLowerCase())));
+        }
+        return normalizeGenreFilterList([...prev, ...sportsPackMatches]);
+      });
+    };
+
+    const handleAddManualGenres = () => {
+      if (genreListLockedByEnv || !manualGenreInput.trim()) return;
+      const parsed = normalizeGenreFilterList(manualGenreInput);
+      if (parsed.length === 0) return;
+      setGenreFilterList((prev) => normalizeGenreFilterList([...prev, ...parsed]));
+      setManualGenreInput('');
+    };
+
     // Dirty state & Save payload
     const dirtyState = useMemo<ConfigDirtyState>(() => {
       const changedSections: string[] = [];
@@ -559,6 +690,20 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
           currentReleaseTypes.some((v, idx) => v !== savedReleaseTypes[idx]));
       if (releaseTypesChanged) changedSections.push('Allowed Types');
 
+      const savedGenreMode = normalizeGenreFilterMode(config.genreFilterMode);
+      const savedGenreList = normalizeGenreFilterList(config.genreFilterList);
+      const currentGenreList =
+        genreFilterMode === 'all' ? [] : normalizeGenreFilterList(genreFilterList);
+      const effectiveSavedGenreList = savedGenreMode === 'all' ? [] : savedGenreList;
+      const genresChanged =
+        (!genreModeLockedByEnv && genreFilterMode !== savedGenreMode) ||
+        (!genreListLockedByEnv &&
+          (currentGenreList.length !== effectiveSavedGenreList.length ||
+            currentGenreList.some(
+              (v, idx) => v.toLowerCase() !== effectiveSavedGenreList[idx]?.toLowerCase(),
+            )));
+      if (genresChanged) changedSections.push('Genre Filter');
+
       return {
         isDirty: changedSections.length > 0,
         changedSections,
@@ -571,11 +716,15 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
       systemFilter,
       releaseTypeMode,
       allowedReleaseTypes,
+      genreFilterMode,
+      genreFilterList,
       scheduleEnabledLockedByEnv,
       autoDownloadLockedByEnv,
       cronLockedByEnv,
       filterLockedByEnv,
       typeFilterLockedByEnv,
+      genreModeLockedByEnv,
+      genreListLockedByEnv,
     ]);
 
     isDirtyRef.current = dirtyState.isDirty;
@@ -607,6 +756,11 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
         setSaveMsg(null);
         return false;
       }
+      if (customGenreSelectionEmpty) {
+        setSaveErr('Select at least one genre, or switch Genre Filter back to All Genres.');
+        setSaveMsg(null);
+        return false;
+      }
       setSaving(true);
       setSaveMsg(null);
       setSaveErr(null);
@@ -618,6 +772,10 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
           ...(!filterLockedByEnv ? { systemFilter } : {}),
           ...(!typeFilterLockedByEnv
             ? { allowedReleaseTypes: releaseTypeMode === 'all' ? [] : allowedReleaseTypes }
+            : {}),
+          ...(!genreModeLockedByEnv ? { genreFilterMode } : {}),
+          ...(!genreListLockedByEnv
+            ? { genreFilterList: genreFilterMode === 'all' ? [] : normalizeGenreFilterList(genreFilterList) }
             : {}),
         });
         isDirtyRef.current = false;
@@ -657,6 +815,7 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
       cronLockedByEnv,
       cronValidation,
       customTypeSelectionEmpty,
+      customGenreSelectionEmpty,
       onSaveConfig,
       scheduleEnabledLockedByEnv,
       scheduleEnabled,
@@ -668,6 +827,10 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
       typeFilterLockedByEnv,
       releaseTypeMode,
       allowedReleaseTypes,
+      genreModeLockedByEnv,
+      genreFilterMode,
+      genreListLockedByEnv,
+      genreFilterList,
     ]);
 
     const discardChanges = useCallback(() => {
@@ -690,7 +853,9 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
         ? cronValidation.error
         : customTypeSelectionEmpty
           ? 'Select at least one release type or switch back to All Release Types before saving.'
-          : null;
+          : customGenreSelectionEmpty
+            ? 'Select at least one genre or switch Genre Filter back to All Genres before saving.'
+            : null;
 
     const liveReloadTargetRun = isSyncRunEligibleForLiveRuleReload(status.activeRun)
       ? status.activeRun
@@ -705,6 +870,7 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
     const hasUnsavedRuleEdits =
       hasUnsavedConsoleEdits ||
       dirtyState.changedSections.includes('Allowed Types') ||
+      dirtyState.changedSections.includes('Genre Filter') ||
       (isScheduledIncrementalActive && hasUnsavedAutoDownloadEdit);
     const activeIndexer = status.indexer?.active ? status.indexer : null;
     const liveReloadHintParts: string[] = [];
@@ -2032,6 +2198,313 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
           )}
         </section>
 
+        {/* 4. Genre Filter */}
+        <section
+          ref={genresSectionRef}
+          className="relative crt-panel-living scroll-mt-24 border border-crt-border bg-crt-surface rounded-md p-6 space-y-5"
+        >
+          <div aria-hidden="true" className="crt-edge-beam">
+            <span />
+          </div>
+          {spotlight?.target === 'genres' && (
+            <div
+              key={`genres-${spotlight.nonce}`}
+              aria-hidden="true"
+              className="pointer-events-none absolute -inset-px rounded-md crt-section-spotlight"
+            />
+          )}
+
+          <div className="flex flex-wrap items-start justify-between gap-4 border-b border-crt-border pb-4">
+            <div className="flex items-start gap-3">
+              <Tag className="h-5 w-5 text-crt-phosphor crt-section-icon mt-0.5 shrink-0" />
+              <div className="space-y-1">
+                <h2 className="font-display text-lg font-semibold text-crt-text">
+                  Genre Filter
+                </h2>
+                <p className="text-xs text-crt-muted max-w-2xl leading-relaxed">
+                  Skip unwanted game genres or restrict auto-sync to specific genres. Pinned games always sync regardless of genre rules.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-col sm:items-end gap-1 text-xs font-mono text-crt-text tabular-nums shrink-0">
+              <div>
+                Scope:{' '}
+                <span
+                  className={
+                    genreFilterMode === 'all'
+                      ? 'text-crt-phosphor'
+                      : customGenreSelectionEmpty
+                        ? 'text-crt-amber'
+                        : genreFilterMode === 'exclude'
+                          ? 'text-crt-crimson'
+                          : 'text-crt-phosphor'
+                  }
+                >
+                  {genreFilterMode === 'all'
+                    ? 'All Genres (Unfiltered)'
+                    : customGenreSelectionEmpty
+                      ? 'None Selected'
+                      : formatGenreFilterSummary(genreFilterMode, genreFilterList, 3)}
+                </span>
+              </div>
+              {genreFilterLockedByEnv && (
+                <EnvLockIndicator
+                  envVar={genreModeLockedByEnv ? 'SCRAPER_GENRE_FILTER_MODE' : 'SCRAPER_GENRE_FILTER'}
+                  detail="Genre filtering is locked by environment variable (read-only)"
+                />
+              )}
+            </div>
+          </div>
+
+          {/* Gliding 3-Way Mode Switcher */}
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              role="group"
+              aria-label="Genre filter mode"
+              className="relative grid grid-cols-3 p-1 bg-crt-bg border border-crt-border rounded-md"
+            >
+              <span
+                aria-hidden="true"
+                className={`pointer-events-none absolute top-1 bottom-1 left-1 w-[calc((100%-0.5rem)/3)] rounded bg-crt-elevated border border-crt-border-strong transition-transform duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none ${GENRE_MODE_GLIDER_OFFSET[genreFilterMode]}`}
+              />
+              {(
+                [
+                  { id: 'all', label: 'All Genres' },
+                  { id: 'exclude', label: 'Exclude Selected' },
+                  { id: 'include', label: 'Include Only' },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  disabled={genreModeLockedByEnv}
+                  onClick={() => handleSelectGenreMode(opt.id)}
+                  className={`relative z-10 px-3.5 py-1.5 text-xs font-medium rounded transition-colors duration-200 whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                    genreFilterMode === opt.id
+                      ? opt.id === 'exclude'
+                        ? 'text-crt-crimson'
+                        : 'text-crt-phosphor'
+                      : 'text-crt-muted hover:text-crt-text'
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            {genreFilterMode !== 'all' && (
+              <div className="flex flex-wrap items-center gap-2">
+                {genreFilterMode === 'exclude' && sportsPackMatches.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={genreListLockedByEnv}
+                    onClick={handleToggleSportsPack}
+                    title={`Toggle all ${sportsPackMatches.length} sports-related genres in your catalog`}
+                    className={`px-2.5 py-1.5 text-xs font-mono border rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50 ${
+                      allSportsPackSelected
+                        ? 'border-crt-crimson bg-crt-crimson/10 text-crt-crimson'
+                        : 'border-crt-border bg-crt-bg text-crt-muted hover:text-crt-text hover:border-crt-border-strong'
+                    }`}
+                  >
+                    {allSportsPackSelected ? '✓ ' : ''}Sports Pack ({sportsPackMatches.length})
+                  </button>
+                )}
+                {genreFilterList.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={genreListLockedByEnv}
+                    onClick={() => setGenreFilterList([])}
+                    className="px-2.5 py-1.5 text-xs font-mono border border-crt-border bg-crt-bg text-crt-muted hover:text-crt-text hover:border-crt-border-strong rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                  >
+                    Clear ({genreFilterList.length})
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {/* Progressive Disclosure Genre Picker (collapsed cleanly in All Genres mode) */}
+          <div
+            aria-hidden={genreFilterMode === 'all'}
+            inert={genreFilterMode === 'all' || undefined}
+            data-open={genreFilterMode !== 'all' ? 'true' : 'false'}
+            className={`crt-accordion-grid transition-opacity duration-250 motion-reduce:transition-none ${
+              genreFilterMode !== 'all' ? 'opacity-100' : 'opacity-0 pointer-events-none'
+            }`}
+          >
+            <div className="crt-accordion-inner">
+              <div className="border-t border-crt-border pt-4 space-y-3.5">
+                {/* Active selection summary strip */}
+                {genreFilterList.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="text-[11px] font-mono text-crt-muted mr-1">
+                      {genreFilterMode === 'exclude' ? 'Excluded:' : 'Included:'}
+                    </span>
+                    {genreFilterList.map((genre) => (
+                      <button
+                        key={genre}
+                        type="button"
+                        disabled={genreListLockedByEnv}
+                        onClick={() => handleToggleGenre(genre)}
+                        title={`Remove ${genre}`}
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-mono border rounded transition-colors cursor-pointer disabled:opacity-50 ${
+                          genreFilterMode === 'exclude'
+                            ? 'border-crt-crimson/45 bg-crt-crimson/10 text-crt-crimson hover:bg-crt-crimson/15'
+                            : 'border-crt-phosphor/45 bg-crt-phosphor/10 text-crt-phosphor hover:bg-crt-phosphor/15'
+                        }`}
+                      >
+                        <span>{genre}</span>
+                        <X className="h-3 w-3 opacity-80" />
+                      </button>
+                    ))}
+                  </div>
+                )}
+
+                {/* Search + catalog genre grid */}
+                {combinedGenreOptions.length > 0 ? (
+                  <>
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="relative flex-1 min-w-[200px] max-w-sm">
+                        <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-crt-muted" />
+                        <input
+                          type="text"
+                          value={genreSearch}
+                          onChange={(e) => setGenreSearch(e.target.value)}
+                          placeholder="Filter genres…"
+                          aria-label="Filter genres"
+                          className="w-full pl-8 pr-7 py-1.5 text-xs font-mono bg-crt-bg border border-crt-border rounded text-crt-text placeholder:text-crt-muted/70 focus:outline-none focus:border-crt-phosphor"
+                        />
+                        {genreSearch && (
+                          <button
+                            type="button"
+                            onClick={() => setGenreSearch('')}
+                            aria-label="Clear genre search"
+                            className="absolute right-2 top-1/2 -translate-y-1/2 text-crt-muted hover:text-crt-text cursor-pointer"
+                          >
+                            <X className="h-3.5 w-3.5" />
+                          </button>
+                        )}
+                      </div>
+
+                      <span className="text-[11px] font-mono text-crt-muted tabular-nums">
+                        {filteredGenreOptions.length} of {combinedGenreOptions.length} catalog genres
+                      </span>
+                    </div>
+
+                    {filteredGenreOptions.length > 0 ? (
+                      <div className="max-h-72 overflow-y-auto pr-1 grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-2">
+                        {filteredGenreOptions.map((option) => {
+                          const checked = selectedGenreLowerSet.has(option.name.toLowerCase());
+                          const isExclude = genreFilterMode === 'exclude';
+                          return (
+                            <button
+                              key={option.name}
+                              type="button"
+                              disabled={genreListLockedByEnv}
+                              onClick={() => handleToggleGenre(option.name)}
+                              title={`${option.name} (${option.count.toLocaleString()} catalog games)`}
+                              className={`flex items-center justify-between gap-2 px-2.5 py-2 text-xs border rounded text-left transition-colors cursor-pointer disabled:opacity-60 ${
+                                checked
+                                  ? isExclude
+                                    ? 'border-crt-crimson bg-crt-crimson/10 text-crt-text'
+                                    : 'border-crt-phosphor bg-crt-phosphor/10 text-crt-text'
+                                  : 'border-crt-border bg-crt-bg text-crt-muted hover:border-crt-border-strong hover:text-crt-text'
+                              }`}
+                            >
+                              <span className="min-w-0 flex items-baseline justify-between gap-1.5 flex-1">
+                                <span
+                                  className={`truncate ${
+                                    checked
+                                      ? isExclude
+                                        ? 'text-crt-crimson font-medium'
+                                        : 'text-crt-phosphor font-medium'
+                                      : ''
+                                  }`}
+                                >
+                                  {option.name}
+                                </span>
+                                {option.count > 0 && (
+                                  <span className="font-mono text-[10px] text-crt-muted tabular-nums shrink-0">
+                                    {option.count.toLocaleString()}
+                                  </span>
+                                )}
+                              </span>
+                              <span
+                                aria-hidden="true"
+                                className={`h-3.5 w-3.5 shrink-0 rounded-sm border flex items-center justify-center ${
+                                  checked
+                                    ? isExclude
+                                      ? 'border-crt-crimson bg-crt-crimson text-crt-bg'
+                                      : 'border-crt-phosphor bg-crt-phosphor text-crt-bg'
+                                    : 'border-crt-border bg-crt-surface'
+                                }`}
+                              >
+                                {checked && <Check className="h-2.5 w-2.5" />}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    ) : (
+                      <p className="text-xs text-crt-muted py-3">
+                        No genres match &ldquo;{genreSearch}&rdquo;.
+                      </p>
+                    )}
+
+                    <p className="text-[11px] text-crt-muted">
+                      {genreFilterMode === 'exclude'
+                        ? 'Any release tagged with a selected genre is skipped during Incremental & Full Sync. Releases with no genre tag still sync normally.'
+                        : 'Only releases carrying at least one selected genre are synced during Incremental & Full Sync.'}
+                    </p>
+                  </>
+                ) : (
+                  <div className="space-y-2.5">
+                    <p className="text-xs text-crt-muted">
+                      {catalogGenresLoading
+                        ? 'Loading genres from local catalog…'
+                        : 'No indexed genres in the local catalog yet. Index your catalog to pick from all discovered genres, or enter genre names manually below.'}
+                    </p>
+                    <div className="flex flex-wrap items-center gap-2 max-w-md">
+                      <input
+                        type="text"
+                        disabled={genreListLockedByEnv}
+                        value={manualGenreInput}
+                        onChange={(e) => setManualGenreInput(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            handleAddManualGenres();
+                          }
+                        }}
+                        placeholder="e.g. Sports, Baseball, Fishing"
+                        className="flex-1 min-w-[200px] px-2.5 py-1.5 text-xs font-mono bg-crt-bg border border-crt-border rounded text-crt-text placeholder:text-crt-muted/70 focus:outline-none focus:border-crt-phosphor disabled:opacity-50"
+                      />
+                      <button
+                        type="button"
+                        disabled={genreListLockedByEnv || !manualGenreInput.trim()}
+                        onClick={handleAddManualGenres}
+                        className="px-3 py-1.5 text-xs font-mono border border-crt-border bg-crt-bg hover:border-crt-phosphor hover:text-crt-phosphor text-crt-text rounded transition-colors cursor-pointer disabled:opacity-40"
+                      >
+                        Add
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+
+          {customGenreSelectionEmpty && (
+            <div className="flex items-center gap-2.5 border border-crt-amber/40 bg-crt-amber/5 rounded px-3.5 py-2.5 text-xs text-crt-amber">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>
+                Select at least one genre above before saving, or switch back to All Genres.
+              </span>
+            </div>
+          )}
+        </section>
+
         <ConfigSaveBar
           ariaLabel="Sync Rules configuration save actions"
           dirtyState={dirtyState}
@@ -2042,7 +2515,11 @@ export const SyncRulesPanel = forwardRef<ConfigPanelHandle, SyncRulesPanelProps>
           onDismissSaveMsg={() => setSaveMsg(null)}
           validationHint={validationHint}
           infoHint={liveReloadHint}
-          saveDisabled={customTypeSelectionEmpty || (!cronLockedByEnv && !cronValidation.valid)}
+          saveDisabled={
+            customTypeSelectionEmpty ||
+            customGenreSelectionEmpty ||
+            (!cronLockedByEnv && !cronValidation.valid)
+          }
           onDiscard={discardChanges}
         />
       </form>

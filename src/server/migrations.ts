@@ -1552,6 +1552,20 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       }
     },
   },
+  {
+    version: 37,
+    name: 'sync_rules_genre_filter',
+    description:
+      'Add genre_filter_mode and genre_filter_list_json columns to scraper_config for Sync Rules genre exclude/include filtering',
+    up: (db) => {
+      if (!tableHasColumn(db, 'scraper_config', 'genre_filter_mode')) {
+        db.exec(`ALTER TABLE scraper_config ADD COLUMN genre_filter_mode TEXT NOT NULL DEFAULT 'all';`);
+      }
+      if (!tableHasColumn(db, 'scraper_config', 'genre_filter_list_json')) {
+        db.exec(`ALTER TABLE scraper_config ADD COLUMN genre_filter_list_json TEXT NOT NULL DEFAULT '[]';`);
+      }
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = SCHEMA_MIGRATIONS.reduce((max, m) => Math.max(max, m.version), 0);

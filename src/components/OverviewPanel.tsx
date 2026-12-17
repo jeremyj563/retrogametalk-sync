@@ -37,6 +37,7 @@ import {
   formatAllowedReleaseTypesSummary,
   normalizeAllowedReleaseTypes,
 } from '../shared/releaseTypeFilter';
+import { formatGenreFilterSummary } from '../shared/genreFilter';
 import {
   formatAutoResumeDuration,
   formatInterruptionCauseLabel,
@@ -1498,6 +1499,11 @@ export function OverviewPanel({
     return formatAllowedReleaseTypesSummary(normalized);
   }, [config.allowedReleaseTypes]);
 
+  const activeGenreFilterSummary = useMemo(() => {
+    const summary = formatGenreFilterSummary(config.genreFilterMode, config.genreFilterList);
+    return summary || null;
+  }, [config.genreFilterMode, config.genreFilterList]);
+
   const activeSystemScopeCount = useMemo(() => {
     return config.systemFilter
       .split(',')
@@ -2884,8 +2890,8 @@ export function OverviewPanel({
               )}
             </div>
 
-        {/* Zone 3: 4-Column Operational Summary Strip */}
-        <div className="relative z-10 mt-4 pt-3.5 border-t border-crt-border grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4 sm:gap-x-6">
+        {/* Zone 3: 5-Column Operational Summary Strip */}
+        <div className="relative z-10 mt-4 pt-3.5 border-t border-crt-border grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-5 gap-4 sm:gap-x-6">
           <div className="space-y-1 min-w-0">
             <div className="flex items-center justify-between gap-2 text-[11px]">
               <span className="text-crt-muted">Next Schedule</span>
@@ -2942,6 +2948,27 @@ export function OverviewPanel({
               title={activeReleaseTypesSummary || 'All release types'}
             >
               {activeReleaseTypesSummary || 'All release types'}
+            </div>
+          </div>
+
+          <div className="space-y-1 min-w-0">
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="text-crt-muted">Genre Filter</span>
+              <button
+                type="button"
+                onClick={() => onNavigateToOperations('genres')}
+                className="font-mono text-crt-phosphor hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Edit
+              </button>
+            </div>
+            <div
+              className={`text-xs font-mono truncate ${
+                activeGenreFilterSummary ? 'text-crt-amber' : 'text-crt-text'
+              }`}
+              title={activeGenreFilterSummary || 'All genres'}
+            >
+              {activeGenreFilterSummary || 'All genres'}
             </div>
           </div>
 

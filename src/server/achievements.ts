@@ -263,6 +263,8 @@ function collectEvaluationMetrics(db: Database.Database): EvaluationMetrics {
          schedule_enabled,
          system_filter,
          allowed_release_types_json,
+         genre_filter_mode,
+         genre_filter_list_json,
          storage_folder_config_json,
          base_delay_ms,
          max_concurrency,
@@ -283,6 +285,8 @@ function collectEvaluationMetrics(db: Database.Database): EvaluationMetrics {
   const hasCustomSyncRules = Boolean(
     (cfg?.system_filter && String(cfg.system_filter).trim().length > 0) ||
       safeParseStringArray(cfg?.allowed_release_types_json).length > 0 ||
+      (String(cfg?.genre_filter_mode || 'all') !== 'all' &&
+        safeParseStringArray(cfg?.genre_filter_list_json).length > 0) ||
       (counters.get('sync_rules_customized') || 0) > 0,
   );
   const hasCustomFolderMappings = Boolean(

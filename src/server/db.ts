@@ -96,6 +96,12 @@ import {
   createDefaultDiscExportConfig,
   normalizeDiscExportConfig,
 } from '../shared/discExport.ts';
+import {
+  isGenreFilterActive,
+  normalizeGenreFilterList,
+  normalizeGenreFilterMode,
+  type GenreFilterMode,
+} from '../shared/genreFilter.ts';
 import type {
   ActivityLogRecord,
   CatalogFacetCounts,
@@ -359,15 +365,18 @@ export function initDb(): Database.Database {
   const existing = db.prepare('SELECT id FROM scraper_config WHERE id = 1').get() as { id: number } | undefined;
   if (!existing) {
     const envTypes = normalizeAllowedReleaseTypes(process.env.SCRAPER_RELEASE_TYPE_FILTER || '');
+    const envGenreMode = normalizeGenreFilterMode(process.env.SCRAPER_GENRE_FILTER_MODE || 'all');
+    const envGenreList = normalizeGenreFilterList(process.env.SCRAPER_GENRE_FILTER || '');
     db.prepare(`
       INSERT INTO scraper_config (
         id, base_url, login_url, username, password_enc, download_dir,
         cron_schedule, schedule_enabled, base_delay_ms, min_delay_ms, max_delay_ms,
         backoff_multiplier, max_retries, max_concurrency, request_timeout_ms,
-        user_agent, system_filter, allowed_release_types_json, last_watermark_at,
+        user_agent, system_filter, allowed_release_types_json, genre_filter_mode,
+        genre_filter_list_json, last_watermark_at,
         rom_naming_template, rom_naming_type_overrides_json, updated_at
       ) VALUES (
-        1, ?, ?, ?, ?, ?, ?, 0, 1500, 750, 45000, 1.8, 4, 1, 30000, ?, ?, ?, NULL, ?, '{}', ?
+        1, ?, ?, ?, ?, ?, ?, 0, 1500, 750, 45000, 1.8, 4, 1, 30000, ?, ?, ?, ?, ?, NULL, ?, '{}', ?
       )
     `).run(
       process.env.RGT_BASE_URL || 'https://retrogametalk.com/repo/',
@@ -379,6 +388,8 @@ export function initDb(): Database.Database {
       'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36',
       process.env.SCRAPER_SYSTEM_FILTER || '',
       JSON.stringify(envTypes),
+      envGenreMode,
+      JSON.stringify(envGenreList),
       DEFAULT_ROM_NAMING_TEMPLATE,
       now,
     );
@@ -919,6 +930,27 @@ export function getInternalConfig(): ScraperConfigInternal {
     }
   }
 
+  let genreFilterMode: GenreFilterMode = 'all';
+  if (process.env.SCRAPER_GENRE_FILTER_MODE !== undefined && process.env.SCRAPER_GENRE_FILTER_MODE !== '') {
+    genreFilterMode = normalizeGenreFilterMode(process.env.SCRAPER_GENRE_FILTER_MODE);
+    envOverrides.push('SCRAPER_GENRE_FILTER_MODE');
+  } else {
+    genreFilterMode = normalizeGenreFilterMode(row.genre_filter_mode);
+  }
+
+  let genreFilterList: string[] = [];
+  if (process.env.SCRAPER_GENRE_FILTER !== undefined && process.env.SCRAPER_GENRE_FILTER !== '') {
+    genreFilterList = normalizeGenreFilterList(process.env.SCRAPER_GENRE_FILTER);
+    envOverrides.push('SCRAPER_GENRE_FILTER');
+  } else {
+    try {
+      const parsedGenres = JSON.parse(String(row.genre_filter_list_json || '[]'));
+      genreFilterList = normalizeGenreFilterList(parsedGenres);
+    } catch {
+      genreFilterList = [];
+    }
+  }
+
   let systemIndexState: Record<string, SystemIndexCursor> = {};
   try {
     const parsedIndexState = JSON.parse(String(row.system_index_state_json || '{}'));
@@ -954,6 +986,8 @@ export function getInternalConfig(): ScraperConfigInternal {
     userAgent,
     systemFilter,
     allowedReleaseTypes,
+    genreFilterMode,
+    genreFilterList,
     discoveredSystems,
     lastWatermarkAt: row.last_watermark_at ? String(row.last_watermark_at) : null,
     romNamingTemplate: String(row.rom_naming_template || DEFAULT_ROM_NAMING_TEMPLATE),
@@ -1208,6 +1242,16 @@ export function updateConfig(input: ConfigUpdateInput): ScraperConfigPublic {
     );
   }
 
+  let nextGenreFilterMode = normalizeGenreFilterMode(current.genre_filter_mode);
+  if (input.genreFilterMode !== undefined) {
+    nextGenreFilterMode = normalizeGenreFilterMode(input.genreFilterMode);
+  }
+
+  let nextGenreFilterListJson = String(current.genre_filter_list_json || '[]');
+  if (input.genreFilterList !== undefined) {
+    nextGenreFilterListJson = JSON.stringify(normalizeGenreFilterList(input.genreFilterList));
+  }
+
   getDb().prepare(`
     UPDATE scraper_config SET
       base_url = ?,
@@ -1232,6 +1276,8 @@ export function updateConfig(input: ConfigUpdateInput): ScraperConfigPublic {
       user_agent = ?,
       system_filter = ?,
       allowed_release_types_json = ?,
+      genre_filter_mode = ?,
+      genre_filter_list_json = ?,
       last_watermark_at = ?,
       rom_naming_template = ?,
       rom_naming_type_overrides_json = ?,
@@ -1282,6 +1328,8 @@ export function updateConfig(input: ConfigUpdateInput): ScraperConfigPublic {
     (input.userAgent ?? String(current.user_agent)).trim(),
     sanitizeSystemFilterString((input.systemFilter ?? String(current.system_filter)).trim()),
     nextAllowedReleaseTypesJson,
+    nextGenreFilterMode,
+    nextGenreFilterListJson,
     nextWatermarkAt,
     nextRomNamingTemplate,
     nextRomNamingTypeOverridesJson,
@@ -4144,6 +4192,7 @@ interface RuleFilterRow {
   system_name: string;
   release_type: string | null;
   release_tags_json: string | null;
+  genres_json?: string | null;
   status: string;
   file_size_bytes: number;
   installed_at?: string | null;
@@ -4476,6 +4525,7 @@ function filterCandidateRowsBySyncRules<T extends RuleFilterRow>(
         systemName: String(row.system_name || ''),
         releaseType: row.release_type ? String(row.release_type) : null,
         releaseTags: parseJsonStringArrayFast(row.release_tags_json),
+        genres: parseJsonStringArrayFast(row.genres_json),
         fileRoles: indexLookup?.get(Number(row.id))?.fileRoles,
         syncOverride: row.sync_override,
       },
@@ -4532,7 +4582,7 @@ function listDownloadedFacetCounts(
     const allowedTypes = normalizeAllowedReleaseTypes(resolvedCfg.allowedReleaseTypes);
     const candidateRows = getDb()
       .prepare(
-        `SELECT id, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override
+        `SELECT id, system_name, release_type, release_tags_json, genres_json, status, file_size_bytes, sync_override
          FROM catalog_releases ${where}`,
       )
       .all(...args) as RuleFilterRow[];
@@ -4601,7 +4651,7 @@ function listInstalledFacetCounts(
       : null;
     const candidateRows = getDb()
       .prepare(
-        `SELECT id, system_name, release_type, release_tags_json, status, file_size_bytes, installed_at, sync_override
+        `SELECT id, system_name, release_type, release_tags_json, genres_json, status, file_size_bytes, installed_at, sync_override
          FROM catalog_releases ${where}`,
       )
       .all(...args) as RuleFilterRow[];
@@ -4679,8 +4729,9 @@ function listSyncRulesMatchedFacetCount(
   };
   const { where, args } = buildCatalogWhereAndOrder(scopedParams, cfg);
   const allowedTypes = normalizeAllowedReleaseTypes(cfg.allowedReleaseTypes);
+  const hasGenreRules = isGenreFilterActive(cfg.genreFilterMode, cfg.genreFilterList);
   const needsCoverageFilter = params.downloaded === 'only' || params.downloaded === 'exclude';
-  if (allowedTypes.length === 0 && !needsCoverageFilter) {
+  if (allowedTypes.length === 0 && !hasGenreRules && !needsCoverageFilter) {
     const row = getDb()
       .prepare(`SELECT COUNT(*) AS cnt FROM catalog_releases ${where}`)
       .get(...args) as { cnt: number };
@@ -4689,7 +4740,7 @@ function listSyncRulesMatchedFacetCount(
   const indexMap = ruleIndexMap ?? loadAllReleaseRuleIndexMap();
   const candidateRows = getDb()
     .prepare(
-      `SELECT id, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override
+      `SELECT id, system_name, release_type, release_tags_json, genres_json, status, file_size_bytes, sync_override
        FROM catalog_releases ${where}`,
     )
     .all(...args) as RuleFilterRow[];
@@ -4725,7 +4776,7 @@ function listCurationFacetCounts(
     const allowedTypes = normalizeAllowedReleaseTypes(resolvedCfg.allowedReleaseTypes);
     const favCandidates = getDb()
       .prepare(
-        `SELECT id, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override, is_favorite
+        `SELECT id, system_name, release_type, release_tags_json, genres_json, status, file_size_bytes, sync_override, is_favorite
          FROM catalog_releases ${favWhere}`,
       )
       .all(...favArgs) as RuleFilterRow[];
@@ -4759,7 +4810,7 @@ function listCurationFacetCounts(
     );
     const candidates = getDb()
       .prepare(
-        `SELECT id, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override
+        `SELECT id, system_name, release_type, release_tags_json, genres_json, status, file_size_bytes, sync_override
          FROM catalog_releases ${overrideWhere}`,
       )
       .all(...overrideArgs) as RuleFilterRow[];
@@ -5008,7 +5059,7 @@ function listRatingsFacetCounts(
     const allowedTypes = normalizeAllowedReleaseTypes(resolvedCfg.allowedReleaseTypes);
     const candidates = getDb()
       .prepare(
-        `SELECT id, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override, user_rating
+        `SELECT id, system_name, release_type, release_tags_json, genres_json, status, file_size_bytes, sync_override, user_rating
          FROM catalog_releases ${where}`,
       )
       .all(...args) as RuleFilterRow[];
@@ -5379,7 +5430,7 @@ export function queryRepositoryItemIds(params: CatalogQueryFilterParams): {
   const { where, args, orderBy, orderArgs } = buildCatalogWhereAndOrder(params, cfg);
   let rows = getDb()
     .prepare(
-      `SELECT id, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override
+      `SELECT id, system_name, release_type, release_tags_json, genres_json, status, file_size_bytes, sync_override
        FROM catalog_releases ${where} ORDER BY ${orderBy}`,
     )
     .all(...args, ...orderArgs) as RuleFilterRow[];
@@ -5933,11 +5984,13 @@ export function queryRepositoryItems(
     const getMatchesSyncRules = (): boolean => {
       if (matchesSyncRulesVal === undefined) {
         const parsedTags = parseJsonStringArrayFast(row.release_tags_json);
+        const parsedGenres = rowGenres ?? parseJsonStringArrayFast(row.genres_json);
         matchesSyncRulesVal = doesCatalogReleaseMatchCompiledSyncRules(
           {
             systemName: rawSystemName,
             releaseType: row.release_type ? String(row.release_type) : null,
             releaseTags: parsedTags,
+            genres: parsedGenres,
             fileRoles: ruleIndexMap?.get(rid)?.fileRoles,
             syncOverride: override,
           },
@@ -5955,11 +6008,13 @@ export function queryRepositoryItems(
           matchesSyncRulesIgnoringOverrideVal = getMatchesSyncRules();
         } else {
           const parsedTags = parseJsonStringArrayFast(row.release_tags_json);
+          const parsedGenres = rowGenres ?? parseJsonStringArrayFast(row.genres_json);
           matchesSyncRulesIgnoringOverrideVal = doesCatalogReleaseMatchCompiledSyncRules(
             {
               systemName: rawSystemName,
               releaseType: row.release_type ? String(row.release_type) : null,
               releaseTags: parsedTags,
+              genres: parsedGenres,
               fileRoles: ruleIndexMap?.get(rid)?.fileRoles,
               syncOverride: override,
             },
@@ -6316,6 +6371,7 @@ export function listCatalogReleasesForRuleSync(
         systemName: String(row.system_name || ''),
         releaseType: row.release_type ? String(row.release_type) : null,
         releaseTags: parseJsonStringArrayFast(row.release_tags_json),
+        genres: parseJsonStringArrayFast(row.genres_json),
         fileRoles: ruleIndexMap.get(rid)?.fileRoles,
         syncOverride: row.sync_override ? String(row.sync_override) : 'default',
       },
@@ -6414,7 +6470,7 @@ function getOrComputePreflightCatalogTally(
   // Sequential scan without ORDER BY (maintains top-8 samplePendingReleases in JS in O(1) per row)
   const rows = conn
     .prepare(
-      `SELECT id, title, system_name, release_type, release_tags_json, status, file_size_bytes, sync_override,
+      `SELECT id, title, system_name, release_type, release_tags_json, genres_json, status, file_size_bytes, sync_override,
               COALESCE(published_at, remote_updated_at, discovered_at, '') AS sort_ts
        FROM catalog_releases`,
     )
@@ -6454,6 +6510,7 @@ function getOrComputePreflightCatalogTally(
         systemName: rawSys,
         releaseType: row.release_type ? String(row.release_type) : null,
         releaseTags: parseJsonStringArrayFast(row.release_tags_json),
+        genres: parseJsonStringArrayFast(row.genres_json),
         fileRoles: ruleData?.fileRoles,
         syncOverride: override,
       },
@@ -6569,9 +6626,15 @@ export function computeSyncPreflightSummary(): SyncPreflightSummary {
 
   return {
     generatedAt: new Date().toISOString(),
-    ruleScopeLabel: formatSyncRuleScopeSummary(cfg.systemFilter, cfg.allowedReleaseTypes),
+    ruleScopeLabel: formatSyncRuleScopeSummary(
+      cfg.systemFilter,
+      cfg.allowedReleaseTypes,
+      cfg.genreFilterMode,
+      cfg.genreFilterList,
+    ),
     hasCustomSystemFilter: explicitConsoles.length > 0,
     hasCustomTypeFilter: allowedTypes.length > 0,
+    hasCustomGenreFilter: compiled.compiledGenres.isActive,
     targetSystemsCount: targetSystems.length,
     targetSystems,
     freshConsoles: freshness.fresh,
@@ -6592,6 +6655,41 @@ export function computeSyncPreflightSummary(): SyncPreflightSummary {
     autoDownloadNewReleases: Boolean(cfg.autoDownloadNewReleases),
     lastWatermarkAt: cfg.lastWatermarkAt,
     scheduleEnabled: Boolean(cfg.scheduleEnabled),
+  };
+}
+
+export function listCatalogGenreCounts(): {
+  genres: Array<{ name: string; count: number }>;
+  totalCataloged: number;
+} {
+  const rows = getDb()
+    .prepare(`SELECT genres_json FROM catalog_releases`)
+    .all() as Array<{ genres_json: string | null }>;
+
+  const countsByLower = new Map<string, { name: string; count: number }>();
+  for (let i = 0; i < rows.length; i += 1) {
+    const genres = parseUniqueTrimmedJsonArrayFast(rows[i].genres_json);
+    const seenInRow = new Set<string>();
+    for (let j = 0; j < genres.length; j += 1) {
+      const label = genres[j];
+      const lower = label.toLowerCase();
+      if (seenInRow.has(lower)) continue;
+      seenInRow.add(lower);
+      const existing = countsByLower.get(lower);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        countsByLower.set(lower, { name: label, count: 1 });
+      }
+    }
+  }
+
+  const genres = Array.from(countsByLower.values()).sort(
+    (a, b) => b.count - a.count || a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }),
+  );
+  return {
+    genres,
+    totalCataloged: rows.length,
   };
 }
 

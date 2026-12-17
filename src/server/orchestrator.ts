@@ -105,6 +105,11 @@ import {
   normalizeAllowedReleaseTypes,
 } from '../shared/releaseTypeFilter.ts';
 import {
+  compileGenreFilter,
+  evaluateGenreFilterMatchCompiled,
+  isGenreFilterActive,
+} from '../shared/genreFilter.ts';
+import {
   buildUpdatedSystemIndexCursor,
   type CatalogIndexMode,
   type CatalogIndexPhase,
@@ -1591,7 +1596,8 @@ export class ScraperOrchestrator extends EventEmitter {
       }
       if (
         (input.systemFilter !== undefined && input.systemFilter.trim().length > 0) ||
-        (Array.isArray(input.allowedReleaseTypes) && input.allowedReleaseTypes.length > 0)
+        (Array.isArray(input.allowedReleaseTypes) && input.allowedReleaseTypes.length > 0) ||
+        isGenreFilterActive(updated.genreFilterMode, updated.genreFilterList)
       ) {
         recordAchievementCounter('sync_rules_customized', 1, 'set');
       }
@@ -7682,6 +7688,7 @@ export class ScraperOrchestrator extends EventEmitter {
     let liveCfg: ScraperConfigInternal = cfg;
     let liveAllowedReleaseTypes = normalizeAllowedReleaseTypes(liveCfg.allowedReleaseTypes);
     let liveHasReleaseTypeFilter = liveAllowedReleaseTypes.length > 0;
+    let liveCompiledGenreFilter = compileGenreFilter(liveCfg.genreFilterMode, liveCfg.genreFilterList);
     let observedRuleRevision = this.syncRulesRevision;
     let observedRuntimeRevision = this.runtimeConfigRevision;
     let appliedRuleVersion = 0;
@@ -7912,17 +7919,19 @@ export class ScraperOrchestrator extends EventEmitter {
         liveCfg = freshCfg;
         liveAllowedReleaseTypes = normalizeAllowedReleaseTypes(freshCfg.allowedReleaseTypes);
         liveHasReleaseTypeFilter = liveAllowedReleaseTypes.length > 0;
+        liveCompiledGenreFilter = compileGenreFilter(freshCfg.genreFilterMode, freshCfg.genreFilterList);
         liveTargetSystems = resolveTargetConsoleScope(freshCfg.systemFilter, combinedDiscovered);
 
+        const rulesWidened = diff.releaseTypesWidened || diff.genresWidened;
         if (diff.changed) {
           appliedRuleVersion += 1;
           lastAppliedRuleDiff = diff;
-          if (diff.releaseTypesWidened) {
+          if (rulesWidened) {
             lastWidenedRuleVersion = appliedRuleVersion;
           }
         }
 
-        if (diff.releaseTypesWidened) {
+        if (rulesWidened) {
           for (const url of typeSkippedReleaseUrls) {
             visitedReleasePages.delete(url);
           }
@@ -8053,6 +8062,39 @@ export class ScraperOrchestrator extends EventEmitter {
           );
           persistCounters();
           return;
+        }
+        if (liveCompiledGenreFilter.isActive && groupSyncOverride !== 'pin') {
+          const releaseGenres =
+            effectiveMeta?.genres && effectiveMeta.genres.length > 0
+              ? effectiveMeta.genres
+              : existingGroupItem?.genres || [];
+          const genreMatch = evaluateGenreFilterMatchCompiled(
+            releaseGenres,
+            liveCompiledGenreFilter,
+          );
+          if (!genreMatch.allowed) {
+            typeSkippedReleaseUrls.add(canonicalPageUrl);
+            for (const rel of uniqueReleases) {
+              processedFileUrls.add(rel.remoteUrl);
+              typeSkippedFileUrls.add(rel.remoteUrl);
+            }
+            newFound += uniqueReleases.length;
+            skippedCount += uniqueReleases.length;
+            skippedByTypeCount += uniqueReleases.length;
+            const reasonDetail =
+              liveCompiledGenreFilter.mode === 'exclude'
+                ? `Excluded genre: ${genreMatch.matchedGenres.join(', ')}`
+                : releaseGenres.length > 0
+                  ? `Genres (${releaseGenres.join(', ')}) not in allowed genre list`
+                  : 'No matching genre in allowed genre list';
+            runLogger(
+              'info',
+              `${isDryRun ? `[Dry Run · ${dryRunScopeTag}] ` : ''}[Genre Filter] Skipped ${effectiveMeta?.title || canonicalPageUrl}`,
+              reasonDetail,
+            );
+            persistCounters();
+            return;
+          }
         }
 
         // Evaluate per-file release type allowlist before creating catalog rows or downloading archives
@@ -9165,6 +9207,7 @@ export class ScraperOrchestrator extends EventEmitter {
                   systemName: sim.systemSlug,
                   releaseType: wpTags[0] || 'Retail ROM',
                   releaseTags: wpTags,
+                  genres: sim.post.genres,
                   fileRoles: hintRoles,
                 },
                 liveCfg,
@@ -9265,6 +9308,7 @@ export class ScraperOrchestrator extends EventEmitter {
                       systemName: item.systemName,
                       releaseType: item.releaseType,
                       releaseTags: item.releaseTags,
+                      genres: item.genres,
                       fileRoles: workerFileRoles,
                       syncOverride: item.syncOverride,
                     },
@@ -9325,7 +9369,12 @@ export class ScraperOrchestrator extends EventEmitter {
         skippedByTypeCount += summaryExcludedByRules;
         runSummarySnapshot = {
           strategy: 'index_first',
-          ruleScopeLabel: formatSyncRuleScopeSummary(liveCfg.systemFilter, liveCfg.allowedReleaseTypes),
+          ruleScopeLabel: formatSyncRuleScopeSummary(
+            liveCfg.systemFilter,
+            liveCfg.allowedReleaseTypes,
+            liveCfg.genreFilterMode,
+            liveCfg.genreFilterList,
+          ),
           totalRuleMatched: summaryTotalRuleMatched,
           wouldDownloadCount: isDryRun ? summaryWouldDownload : downloadedCount,
           alreadyOnDiskCount: summaryAlreadyOnDisk,
@@ -9380,6 +9429,32 @@ export class ScraperOrchestrator extends EventEmitter {
           let rulesWidened = false;
 
           const shouldSkipWpPostBeforeHtml = (post: WpPostMetadata): boolean => {
+            if (liveCompiledGenreFilter.isActive) {
+              const genreMatch = evaluateGenreFilterMatchCompiled(
+                post.genres,
+                liveCompiledGenreFilter,
+              );
+              if (!genreMatch.allowed) {
+                if (post.link) {
+                  typeSkippedReleaseUrls.add(post.link.split('#')[0]);
+                }
+                newFound += 1;
+                skippedCount += 1;
+                skippedByTypeCount += 1;
+                const reasonDetail =
+                  liveCompiledGenreFilter.mode === 'exclude'
+                    ? `Excluded genre: ${genreMatch.matchedGenres.join(', ')} (excluded before fetching release page)`
+                    : genreMatch.releaseGenres.length > 0
+                      ? `Genres (${genreMatch.releaseGenres.join(', ')}) not in allowed genre list`
+                      : 'No matching genre in allowed genre list';
+                runLogger(
+                  'info',
+                  `${isDryRun ? `[Dry Run · ${dryRunScopeTag}] ` : ''}[Genre Filter] Skipped ${post.title || post.link || `#${post.wpPostId}`}`,
+                  reasonDetail,
+                );
+                return true;
+              }
+            }
             if (!liveHasReleaseTypeFilter) return false;
             const hintFilenames = (post.downloadHints || []).map((h) => h.filename);
             const hintRoles = (post.downloadHints || []).map((h) =>
@@ -9906,7 +9981,12 @@ export class ScraperOrchestrator extends EventEmitter {
         if (isDeltaMode || options?.legacyFullCrawl) {
           runSummarySnapshot = {
             strategy: options?.legacyFullCrawl ? 'legacy_crawl' : 'incremental_delta',
-            ruleScopeLabel: formatSyncRuleScopeSummary(liveCfg.systemFilter, liveCfg.allowedReleaseTypes),
+            ruleScopeLabel: formatSyncRuleScopeSummary(
+              liveCfg.systemFilter,
+              liveCfg.allowedReleaseTypes,
+              liveCfg.genreFilterMode,
+              liveCfg.genreFilterList,
+            ),
             totalRuleMatched: deltaMatchedCount,
             wouldDownloadCount: isDryRun ? Math.max(deltaWouldDownloadCount, Math.max(0, newFound - skippedCount)) : downloadedCount,
             alreadyOnDiskCount: deltaAlreadyOnDiskCount,
