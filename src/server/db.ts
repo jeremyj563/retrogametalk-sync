@@ -42,6 +42,13 @@ import {
   type StorageFolderMappingConfig,
 } from '../shared/storageFolderMappings.ts';
 import {
+  canonicalizePeerRemoteUrl,
+  type PeerCurationDiffSummary,
+  type PeerCurationSnapshot,
+  type PeerManifestFile,
+  type PeerManifestRelease,
+} from '../shared/peerSync.ts';
+import {
   generateUuidDeviceProfileId,
   makeStableDeviceProfileId,
   normalizeDeviceRomNaming,
@@ -961,6 +968,13 @@ export function getInternalConfig(): ScraperConfigInternal {
     systemIndexState = {};
   }
 
+  let peerSyncToken = decryptSecret(String(row.peer_sync_token_enc || ''));
+  if (process.env.PEER_SYNC_TOKEN !== undefined && process.env.PEER_SYNC_TOKEN !== '') {
+    peerSyncToken = String(process.env.PEER_SYNC_TOKEN).trim();
+    envOverrides.push('PEER_SYNC_TOKEN');
+  }
+  const lastPeerUrl = String(row.last_peer_url || '').trim();
+
   return {
     baseUrl,
     loginUrl,
@@ -1006,6 +1020,9 @@ export function getInternalConfig(): ScraperConfigInternal {
     discExportConfig,
     autoDownloadNewReleases,
     systemIndexState,
+    peerSyncToken,
+    hasPeerSyncToken: peerSyncToken.length > 0,
+    lastPeerUrl,
     updatedAt: String(row.updated_at),
     envOverrides,
   };
@@ -1013,10 +1030,12 @@ export function getInternalConfig(): ScraperConfigInternal {
 
 export function getPublicConfig(): ScraperConfigPublic {
   const internal = getInternalConfig();
+  const { peerSyncToken: _redactedPeerToken, ...safeRest } = internal;
   return {
-    ...internal,
+    ...safeRest,
     password: '',
     hasPassword: Boolean(internal.password),
+    hasPeerSyncToken: Boolean(internal.peerSyncToken),
   };
 }
 
@@ -1286,6 +1305,7 @@ export function updateConfig(input: ConfigUpdateInput): ScraperConfigPublic {
       storage_folder_config_json = ?,
       disc_export_config_json = ?,
       auto_download_new_releases = ?,
+      last_peer_url = ?,
       last_authenticated_at = ?,
       updated_at = ?
     WHERE id = 1
@@ -1340,6 +1360,7 @@ export function updateConfig(input: ConfigUpdateInput): ScraperConfigPublic {
     input.autoDownloadNewReleases !== undefined
       ? (input.autoDownloadNewReleases ? 1 : 0)
       : Number(current.auto_download_new_releases ?? 1),
+    input.lastPeerUrl !== undefined ? String(input.lastPeerUrl).trim() : String(current.last_peer_url || ''),
     authCredentialsChanged ? null : (current.last_authenticated_at ? String(current.last_authenticated_at) : null),
     now,
   );
@@ -5156,7 +5177,9 @@ function normalizeFilterList(raw: string | string[] | undefined): string[] {
 }
 
 function normalizeMatchMode(raw: string | undefined): FilterMatchMode {
-  return raw === 'all' ? 'all' : 'any';
+  if (raw === 'all') return 'all';
+  if (raw === 'exclude') return 'exclude';
+  return 'any';
 }
 
 function appendJsonFacetCondition(
@@ -5171,8 +5194,14 @@ function appendJsonFacetCondition(
 
   const expr = jsonFacetColumnExpr(columnName);
   const placeholders = values.map(() => '?').join(', ');
+  const mode = normalizeMatchMode(rawMode);
 
-  if (normalizeMatchMode(rawMode) === 'all' && values.length > 1) {
+  if (mode === 'exclude') {
+    conditions.push(
+      `NOT EXISTS (SELECT 1 FROM json_each(${expr}) AS je WHERE TRIM(CAST(je.value AS TEXT)) IN (${placeholders}))`,
+    );
+    args.push(...values);
+  } else if (mode === 'all' && values.length > 1) {
     conditions.push(
       `(SELECT COUNT(DISTINCT TRIM(CAST(je.value AS TEXT))) FROM json_each(${expr}) AS je WHERE TRIM(CAST(je.value AS TEXT)) IN (${placeholders})) = ?`,
     );
@@ -5593,11 +5622,18 @@ const BIT_SYNC_RULES = 1 << 13;
 function matchesFacetValues(
   values: readonly string[],
   filterSet: ReadonlySet<string>,
-  isAllMode: boolean,
+  mode: FilterMatchMode,
 ): boolean {
   if (filterSet.size === 0) return true;
+  if (mode === 'exclude') {
+    if (values.length === 0) return true;
+    for (let i = 0; i < values.length; i += 1) {
+      if (filterSet.has(values[i])) return false;
+    }
+    return true;
+  }
   if (values.length === 0) return false;
-  if (!isAllMode || filterSet.size === 1) {
+  if (mode !== 'all' || filterSet.size === 1) {
     for (let i = 0; i < values.length; i += 1) {
       if (filterSet.has(values[i])) return true;
     }
@@ -5745,11 +5781,11 @@ export function queryRepositoryItems(
   const languageFilterSet = new Set<string>(normalizeFilterList(params.language));
   const sourceFilterSet = new Set<string>(normalizeFilterList(params.source));
 
-  const tagIsAllMode = normalizeMatchMode(params.tagMode) === 'all';
-  const genreIsAllMode = normalizeMatchMode(params.genreMode) === 'all';
-  const regionIsAllMode = normalizeMatchMode(params.regionMode) === 'all';
-  const languageIsAllMode = normalizeMatchMode(params.languageMode) === 'all';
-  const sourceIsAllMode = normalizeMatchMode(params.sourceMode) === 'all';
+  const tagMatchMode = normalizeMatchMode(params.tagMode);
+  const genreMatchMode = normalizeMatchMode(params.genreMode);
+  const regionMatchMode = normalizeMatchMode(params.regionMode);
+  const languageMatchMode = normalizeMatchMode(params.languageMode);
+  const sourceMatchMode = normalizeMatchMode(params.sourceMode);
 
   const rawStatuses = normalizeFilterList(params.status);
   const statusFilterSet = new Set<string>();
@@ -5941,31 +5977,31 @@ export function queryRepositoryItems(
 
     if (tagFilterSet.size > 0) {
       rowTags = extractReleaseTagValuesFast(row);
-      if (!matchesFacetValues(rowTags, tagFilterSet, tagIsAllMode)) {
+      if (!matchesFacetValues(rowTags, tagFilterSet, tagMatchMode)) {
         failMask |= BIT_TAG;
       }
     }
     if (genreFilterSet.size > 0) {
       rowGenres = parseUniqueTrimmedJsonArrayFast(row.genres_json);
-      if (!matchesFacetValues(rowGenres, genreFilterSet, genreIsAllMode)) {
+      if (!matchesFacetValues(rowGenres, genreFilterSet, genreMatchMode)) {
         failMask |= BIT_GENRE;
       }
     }
     if (regionFilterSet.size > 0) {
       rowRegions = parseUniqueTrimmedJsonArrayFast(row.regions_json);
-      if (!matchesFacetValues(rowRegions, regionFilterSet, regionIsAllMode)) {
+      if (!matchesFacetValues(rowRegions, regionFilterSet, regionMatchMode)) {
         failMask |= BIT_REGION;
       }
     }
     if (languageFilterSet.size > 0) {
       rowLanguages = parseUniqueTrimmedJsonArrayFast(row.languages_json);
-      if (!matchesFacetValues(rowLanguages, languageFilterSet, languageIsAllMode)) {
+      if (!matchesFacetValues(rowLanguages, languageFilterSet, languageMatchMode)) {
         failMask |= BIT_LANGUAGE;
       }
     }
     if (sourceFilterSet.size > 0) {
       rowSources = parseUniqueTrimmedJsonArrayFast(row.sources_json);
-      if (!matchesFacetValues(rowSources, sourceFilterSet, sourceIsAllMode)) {
+      if (!matchesFacetValues(rowSources, sourceFilterSet, sourceMatchMode)) {
         failMask |= BIT_SOURCE;
       }
     }
@@ -6100,27 +6136,27 @@ export function queryRepositoryItems(
       }
     }
 
-    if (tagIsAllMode ? failMask === 0 : (failMask & ~BIT_TAG) === 0) {
+    if (tagMatchMode === 'all' ? failMask === 0 : (failMask & ~BIT_TAG) === 0) {
       if (rowTags === null) rowTags = extractReleaseTagValuesFast(row);
       tallyValuesIntoCounts(rowTags, tagCounts);
     }
 
-    if (genreIsAllMode ? failMask === 0 : (failMask & ~BIT_GENRE) === 0) {
+    if (genreMatchMode === 'all' ? failMask === 0 : (failMask & ~BIT_GENRE) === 0) {
       if (rowGenres === null) rowGenres = parseUniqueTrimmedJsonArrayFast(row.genres_json);
       tallyValuesIntoCounts(rowGenres, genreCounts);
     }
 
-    if (regionIsAllMode ? failMask === 0 : (failMask & ~BIT_REGION) === 0) {
+    if (regionMatchMode === 'all' ? failMask === 0 : (failMask & ~BIT_REGION) === 0) {
       if (rowRegions === null) rowRegions = parseUniqueTrimmedJsonArrayFast(row.regions_json);
       tallyValuesIntoCounts(rowRegions, regionCounts);
     }
 
-    if (languageIsAllMode ? failMask === 0 : (failMask & ~BIT_LANGUAGE) === 0) {
+    if (languageMatchMode === 'all' ? failMask === 0 : (failMask & ~BIT_LANGUAGE) === 0) {
       if (rowLanguages === null) rowLanguages = parseUniqueTrimmedJsonArrayFast(row.languages_json);
       tallyValuesIntoCounts(rowLanguages, languageCounts);
     }
 
-    if (sourceIsAllMode ? failMask === 0 : (failMask & ~BIT_SOURCE) === 0) {
+    if (sourceMatchMode === 'all' ? failMask === 0 : (failMask & ~BIT_SOURCE) === 0) {
       if (rowSources === null) rowSources = parseUniqueTrimmedJsonArrayFast(row.sources_json);
       tallyValuesIntoCounts(rowSources, sourceCounts);
     }
@@ -9333,3 +9369,831 @@ export function listKnownDownloadMirrorHosts(
     return [];
   }
 }
+
+// ============================================================================
+// Local Disk Reconciliation & Peer-to-Peer Instance Sync Helpers
+// ============================================================================
+
+export function getPeerSyncTokenState(): {
+  token: string;
+  hasToken: boolean;
+  lockedByEnv: boolean;
+} {
+  const envToken = String(process.env.PEER_SYNC_TOKEN || '').trim();
+  if (envToken) {
+    return { token: envToken, hasToken: true, lockedByEnv: true };
+  }
+  const row = getDb()
+    .prepare('SELECT peer_sync_token_enc FROM scraper_config WHERE id = 1')
+    .get() as { peer_sync_token_enc?: string } | undefined;
+  const token = decryptSecret(String(row?.peer_sync_token_enc || '')).trim();
+  return { token, hasToken: token.length > 0, lockedByEnv: false };
+}
+
+export function setPeerSyncToken(rawToken: string | null): {
+  token: string;
+  hasToken: boolean;
+  lockedByEnv: boolean;
+} {
+  const envToken = String(process.env.PEER_SYNC_TOKEN || '').trim();
+  if (envToken) {
+    throw new Error('Peer Pairing Token is locked by the PEER_SYNC_TOKEN environment variable.');
+  }
+  const nextToken = rawToken ? String(rawToken).trim() : '';
+  if (nextToken.length > 256) {
+    throw new Error('Peer Pairing Token must be 256 characters or fewer.');
+  }
+  const enc = nextToken ? encryptSecret(nextToken) : '';
+  const now = new Date().toISOString();
+  runNonCatalogWrite(() => {
+    getDb()
+      .prepare('UPDATE scraper_config SET peer_sync_token_enc = ?, updated_at = ? WHERE id = 1')
+      .run(enc, now);
+  });
+  return { token: nextToken, hasToken: nextToken.length > 0, lockedByEnv: false };
+}
+
+export function setLastPeerUrl(rawUrl: string): void {
+  const nextUrl = String(rawUrl || '').trim();
+  const now = new Date().toISOString();
+  runNonCatalogWrite(() => {
+    getDb()
+      .prepare('UPDATE scraper_config SET last_peer_url = ?, updated_at = ? WHERE id = 1')
+      .run(nextUrl, now);
+  });
+}
+
+export interface ReleaseDiskReconcileSnapshot {
+  id: number;
+  remoteUrl: string;
+  remotePath: string;
+  localPath: string;
+  systemName: string;
+  title: string;
+  status: ItemStatus;
+  coverLocalPath: string | null;
+  hasMetadata: boolean;
+  files: {
+    id: number;
+    filename: string;
+    localPath: string;
+    remoteUrl: string;
+    downloadUrl: string;
+    remotePath: string;
+    displayLabel: string;
+    fileRole: string;
+    status: ItemStatus;
+    fileSizeBytes: number;
+  }[];
+}
+
+export function listReleaseDiskStatesForReconciliation(): {
+  byLocalPath: Map<string, ReleaseDiskReconcileSnapshot>;
+  byCanonicalUrl: Map<string, ReleaseDiskReconcileSnapshot>;
+  all: ReleaseDiskReconcileSnapshot[];
+} {
+  const releaseRows = getDb()
+    .prepare(
+      `SELECT id, remote_url, remote_path, local_path, system_name, title, status,
+              cover_local_path, metadata_json
+       FROM catalog_releases`,
+    )
+    .all() as {
+    id: number;
+    remote_url: string;
+    remote_path: string;
+    local_path: string;
+    system_name: string;
+    title: string;
+    status: string;
+    cover_local_path: string | null;
+    metadata_json: string | null;
+  }[];
+
+  const fileRows = getDb()
+    .prepare(
+      `SELECT id, release_id, filename, local_path, remote_url, download_url, remote_path,
+              display_label, file_role, status, file_size_bytes
+       FROM catalog_release_files`,
+    )
+    .all() as {
+    id: number;
+    release_id: number;
+    filename: string;
+    local_path: string;
+    remote_url: string;
+    download_url: string;
+    remote_path: string;
+    display_label: string;
+    file_role: string | null;
+    status: string;
+    file_size_bytes: number;
+  }[];
+
+  const filesByRelease = new Map<number, ReleaseDiskReconcileSnapshot['files']>();
+  for (const fr of fileRows) {
+    const rid = Number(fr.release_id);
+    const list = filesByRelease.get(rid) || [];
+    list.push({
+      id: Number(fr.id),
+      filename: String(fr.filename || ''),
+      localPath: String(fr.local_path || ''),
+      remoteUrl: String(fr.remote_url || ''),
+      downloadUrl: String(fr.download_url || ''),
+      remotePath: String(fr.remote_path || ''),
+      displayLabel: String(fr.display_label || fr.filename || ''),
+      fileRole: String(fr.file_role || 'ROM'),
+      status: String(fr.status || 'available') as ItemStatus,
+      fileSizeBytes: Number(fr.file_size_bytes || 0),
+    });
+    filesByRelease.set(rid, list);
+  }
+
+  const byLocalPath = new Map<string, ReleaseDiskReconcileSnapshot>();
+  const byCanonicalUrl = new Map<string, ReleaseDiskReconcileSnapshot>();
+  const all: ReleaseDiskReconcileSnapshot[] = [];
+
+  for (const rr of releaseRows) {
+    const id = Number(rr.id);
+    const snap: ReleaseDiskReconcileSnapshot = {
+      id,
+      remoteUrl: String(rr.remote_url || ''),
+      remotePath: String(rr.remote_path || ''),
+      localPath: rr.local_path ? path.resolve(String(rr.local_path)) : '',
+      systemName: String(rr.system_name || ''),
+      title: String(rr.title || ''),
+      status: String(rr.status || 'available') as ItemStatus,
+      coverLocalPath: rr.cover_local_path ? String(rr.cover_local_path) : null,
+      hasMetadata: Boolean(rr.metadata_json && String(rr.metadata_json).trim().length > 2),
+      files: filesByRelease.get(id) || [],
+    };
+    all.push(snap);
+    if (snap.localPath) {
+      byLocalPath.set(snap.localPath, snap);
+    }
+    const canon = canonicalizePeerRemoteUrl(snap.remoteUrl);
+    if (canon) {
+      byCanonicalUrl.set(canon, snap);
+    }
+  }
+
+  return { byLocalPath, byCanonicalUrl, all };
+}
+
+export function markMissingReleaseFilesOffloaded(
+  missingByRelease: Map<number, number[]>,
+): { releasesOffloaded: number; filesOffloaded: number } {
+  if (missingByRelease.size === 0) {
+    return { releasesOffloaded: 0, filesOffloaded: 0 };
+  }
+
+  const resetFileStmt = getDb().prepare(
+    `UPDATE catalog_release_files
+     SET status = 'available', downloaded_at = NULL, error_message = NULL
+     WHERE id = ?`,
+  );
+  const resetReleaseStmt = getDb().prepare(
+    `UPDATE catalog_releases
+     SET status = 'available',
+         downloaded_at = NULL,
+         error_message = NULL,
+         size_is_estimated = CASE WHEN file_size_bytes > 0 THEN 1 ELSE 0 END
+     WHERE id = ?`,
+  );
+
+  let releasesOffloaded = 0;
+  let filesOffloaded = 0;
+
+  const tx = getDb().transaction(() => {
+    for (const [releaseId, fileIds] of missingByRelease.entries()) {
+      for (const fileId of fileIds) {
+        const res = resetFileStmt.run(fileId);
+        if (res.changes > 0) {
+          filesOffloaded += 1;
+        }
+      }
+      if (fileIds.length === 0) {
+        // Release marked downloaded with 0 catalog_release_files rows and no files on disk
+        resetReleaseStmt.run(releaseId);
+        releasesOffloaded += 1;
+        continue;
+      }
+      const recomputed = recomputeReleaseRollup(releaseId);
+      if (recomputed && recomputed.status !== 'downloaded' && recomputed.status !== 'skipped') {
+        releasesOffloaded += 1;
+      }
+    }
+  });
+  tx();
+
+  return { releasesOffloaded, filesOffloaded };
+}
+
+export function exportPeerCurationSnapshot(): PeerCurationSnapshot {
+  const db = getDb();
+
+  const favRows = db
+    .prepare(`SELECT remote_url FROM catalog_releases WHERE is_favorite = 1`)
+    .all() as { remote_url: string }[];
+  const favorites = Array.from(
+    new Set(favRows.map((r) => canonicalizePeerRemoteUrl(r.remote_url)).filter(Boolean)),
+  ).sort();
+
+  const colRows = db
+    .prepare(
+      `SELECT id, name, description
+       FROM user_collections
+       ORDER BY sort_order ASC, name COLLATE NOCASE ASC`,
+    )
+    .all() as { id: number; name: string; description: string | null }[];
+
+  const colMemberRows = db
+    .prepare(
+      `SELECT uci.collection_id, cr.remote_url
+       FROM user_collection_items uci
+       INNER JOIN catalog_releases cr ON cr.id = uci.release_id`,
+    )
+    .all() as { collection_id: number; remote_url: string }[];
+
+  const membersByCol = new Map<number, Set<string>>();
+  for (const mr of colMemberRows) {
+    const cid = Number(mr.collection_id);
+    const canon = canonicalizePeerRemoteUrl(mr.remote_url);
+    if (!canon) continue;
+    let set = membersByCol.get(cid);
+    if (!set) {
+      set = new Set<string>();
+      membersByCol.set(cid, set);
+    }
+    set.add(canon);
+  }
+
+  const collections = colRows.map((c) => ({
+    name: String(c.name).trim(),
+    description: c.description ? String(c.description) : null,
+    remoteUrls: Array.from(membersByCol.get(Number(c.id)) || []).sort(),
+  }));
+
+  const ratingRows = db
+    .prepare(
+      `SELECT remote_url, user_rating, user_rating_votes
+       FROM catalog_releases
+       WHERE user_rating IS NOT NULL AND user_rating > 0`,
+    )
+    .all() as { remote_url: string; user_rating: number; user_rating_votes: number | null }[];
+
+  const ratings: PeerCurationSnapshot['ratings'] = [];
+  for (const rr of ratingRows) {
+    const canon = canonicalizePeerRemoteUrl(rr.remote_url);
+    const val = normalizeUserRating(rr.user_rating);
+    if (!canon || val === null) continue;
+    ratings.push({
+      remoteUrl: canon,
+      userRating: val,
+      userRatingVotes: normalizeVoteCount(rr.user_rating_votes),
+    });
+  }
+
+  const overrideRows = db
+    .prepare(
+      `SELECT remote_url, sync_override
+       FROM catalog_releases
+       WHERE sync_override IN ('pin', 'ignore')`,
+    )
+    .all() as { remote_url: string; sync_override: string }[];
+
+  const syncOverrides: PeerCurationSnapshot['syncOverrides'] = [];
+  for (const orow of overrideRows) {
+    const canon = canonicalizePeerRemoteUrl(orow.remote_url);
+    const ov = orow.sync_override === 'pin' ? 'pin' : orow.sync_override === 'ignore' ? 'ignore' : null;
+    if (!canon || !ov) continue;
+    syncOverrides.push({ remoteUrl: canon, syncOverride: ov });
+  }
+
+  return { favorites, collections, ratings, syncOverrides };
+}
+
+export async function listDownloadedReleasesForPeerManifestAsync(
+  downloadDir: string,
+): Promise<{ releases: PeerManifestRelease[]; totalBytes: number }> {
+  const root = path.resolve(downloadDir);
+  const db = getDb();
+
+  const rows = db
+    .prepare(
+      `SELECT id, remote_url, remote_path, local_path, system_name, title,
+              release_type, release_tags_json, published_at, remote_updated_at,
+              cover_local_path, screenshots_json, metadata_json
+       FROM catalog_releases
+       WHERE status IN ('downloaded', 'skipped')
+       ORDER BY system_name ASC, title COLLATE NOCASE ASC`,
+    )
+    .all() as {
+    id: number;
+    remote_url: string;
+    remote_path: string;
+    local_path: string;
+    system_name: string;
+    title: string;
+    release_type: string | null;
+    release_tags_json: string | null;
+    published_at: string | null;
+    remote_updated_at: string | null;
+    cover_local_path: string | null;
+    screenshots_json: string | null;
+    metadata_json: string | null;
+  }[];
+
+  if (rows.length === 0) {
+    return { releases: [], totalBytes: 0 };
+  }
+
+  const releaseIds = rows.map((r) => Number(r.id));
+  const filesMap = loadFilesByReleaseIds(releaseIds);
+
+  const releases: PeerManifestRelease[] = [];
+  let totalBytes = 0;
+
+  for (let i = 0; i < rows.length; i += 1) {
+    if (i > 0 && i % 50 === 0) {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+    const row = rows[i];
+    const rid = Number(row.id);
+    const dbFiles = (filesMap.get(rid) || []).filter(
+      (f) => f.status === 'downloaded' || f.status === 'skipped',
+    );
+    const verifiedFiles: PeerManifestFile[] = [];
+    let releaseBytes = 0;
+
+    for (const f of dbFiles) {
+      const resolved = path.resolve(f.localPath);
+      if (!isStrictlyInsideDir(resolved, root)) continue;
+      try {
+        const st = await fs.promises.stat(resolved);
+        if (!st.isFile() || st.size <= 0) continue;
+        verifiedFiles.push({
+          id: f.id,
+          filename: f.filename,
+          displayLabel: f.displayLabel || f.filename,
+          fileRole: f.fileRole || 'ROM',
+          fileSizeBytes: st.size,
+          remoteUrl: f.remoteUrl,
+          remotePath: f.remotePath,
+          downloadedAt: f.downloadedAt || st.mtime.toISOString(),
+        });
+        releaseBytes += st.size;
+      } catch {
+        // File missing on disk — omit from peer manifest
+      }
+    }
+
+    if (verifiedFiles.length === 0) continue;
+
+    let parsedTags: string[] = [];
+    try {
+      const raw = JSON.parse(String(row.release_tags_json || '[]'));
+      if (Array.isArray(raw)) {
+        parsedTags = raw.map((t) => String(t).trim()).filter(Boolean);
+      }
+    } catch {
+      parsedTags = [];
+    }
+
+    let parsedMeta: Record<string, unknown> | null = null;
+    try {
+      if (row.metadata_json) {
+        const m = JSON.parse(String(row.metadata_json));
+        if (m && typeof m === 'object' && !Array.isArray(m)) {
+          parsedMeta = m as Record<string, unknown>;
+        }
+      }
+    } catch {
+      parsedMeta = null;
+    }
+
+    let hasCover = false;
+    let coverFilename: string | null = null;
+    if (row.cover_local_path) {
+      const resolvedCover = path.resolve(String(row.cover_local_path));
+      if (isStrictlyInsideDir(resolvedCover, root)) {
+        try {
+          const cst = await fs.promises.stat(resolvedCover);
+          if (cst.isFile() && cst.size > 0) {
+            hasCover = true;
+            coverFilename = path.basename(resolvedCover);
+          }
+        } catch {
+          // Cover missing
+        }
+      }
+    }
+
+    const screenshotNames: string[] = [];
+    try {
+      const rawShots = JSON.parse(String(row.screenshots_json || '[]'));
+      if (Array.isArray(rawShots)) {
+        for (const s of rawShots) {
+          const resolvedShot = path.resolve(String(s || ''));
+          if (!isStrictlyInsideDir(resolvedShot, root)) continue;
+          try {
+            const sst = await fs.promises.stat(resolvedShot);
+            if (sst.isFile() && sst.size > 0) {
+              screenshotNames.push(path.basename(resolvedShot));
+            }
+          } catch {
+            // Skip missing screenshot
+          }
+        }
+      }
+    } catch {
+      // Ignore invalid screenshots_json
+    }
+
+    const canonicalSys = canonicalizeSystemSlug(String(row.system_name || '')) || String(row.system_name || '');
+    releases.push({
+      id: rid,
+      remoteUrl: String(row.remote_url),
+      remotePath: String(row.remote_path || ''),
+      systemName: canonicalSys,
+      title: String(row.title || ''),
+      releaseType: String(row.release_type || parsedTags[0] || 'Retail ROM'),
+      releaseTags: parsedTags,
+      publishedAt: row.published_at ? String(row.published_at) : null,
+      remoteUpdatedAt: row.remote_updated_at ? String(row.remote_updated_at) : null,
+      metadata: parsedMeta,
+      hasCover,
+      coverFilename,
+      screenshotNames,
+      files: verifiedFiles,
+      totalBytes: releaseBytes,
+    });
+    totalBytes += releaseBytes;
+  }
+
+  return { releases, totalBytes };
+}
+
+export function getPeerFileRecordById(fileId: number): {
+  id: number;
+  releaseId: number;
+  filename: string;
+  localPath: string;
+  fileSizeBytes: number;
+  status: string;
+} | null {
+  const row = getDb()
+    .prepare(
+      `SELECT id, release_id, filename, local_path, file_size_bytes, status
+       FROM catalog_release_files
+       WHERE id = ?`,
+    )
+    .get(fileId) as
+    | {
+        id: number;
+        release_id: number;
+        filename: string;
+        local_path: string;
+        file_size_bytes: number;
+        status: string;
+      }
+    | undefined;
+  if (!row) return null;
+  return {
+    id: Number(row.id),
+    releaseId: Number(row.release_id),
+    filename: String(row.filename || ''),
+    localPath: String(row.local_path || ''),
+    fileSizeBytes: Number(row.file_size_bytes || 0),
+    status: String(row.status || ''),
+  };
+}
+
+export function getPeerReleaseAssetRecordById(releaseId: number): {
+  id: number;
+  localPath: string;
+  coverLocalPath: string | null;
+  screenshotLocalPaths: string[];
+} | null {
+  const row = getDb()
+    .prepare(
+      `SELECT id, local_path, cover_local_path, screenshots_json
+       FROM catalog_releases
+       WHERE id = ?`,
+    )
+    .get(releaseId) as
+    | {
+        id: number;
+        local_path: string;
+        cover_local_path: string | null;
+        screenshots_json: string | null;
+      }
+    | undefined;
+  if (!row) return null;
+  let screenshotLocalPaths: string[] = [];
+  try {
+    const parsed = JSON.parse(String(row.screenshots_json || '[]'));
+    if (Array.isArray(parsed)) {
+      screenshotLocalPaths = parsed.map((s) => String(s)).filter(Boolean);
+    }
+  } catch {
+    screenshotLocalPaths = [];
+  }
+  return {
+    id: Number(row.id),
+    localPath: String(row.local_path || ''),
+    coverLocalPath: row.cover_local_path ? String(row.cover_local_path) : null,
+    screenshotLocalPaths,
+  };
+}
+
+export function listLocalDownloadedIndexForPeerDiff(): Map<
+  string,
+  {
+    releaseId: number;
+    status: string;
+    localPath: string;
+    downloadedFilesByLower: Map<string, { fileSizeBytes: number; localPath: string }>;
+  }
+> {
+  const db = getDb();
+  const relRows = db
+    .prepare(`SELECT id, remote_url, status, local_path FROM catalog_releases`)
+    .all() as { id: number; remote_url: string; status: string; local_path: string }[];
+
+  const fileRows = db
+    .prepare(
+      `SELECT release_id, filename, local_path, file_size_bytes, status
+       FROM catalog_release_files
+       WHERE status IN ('downloaded', 'skipped')`,
+    )
+    .all() as {
+    release_id: number;
+    filename: string;
+    local_path: string;
+    file_size_bytes: number;
+    status: string;
+  }[];
+
+  const filesByRel = new Map<number, Map<string, { fileSizeBytes: number; localPath: string }>>();
+  for (const fr of fileRows) {
+    const rid = Number(fr.release_id);
+    let inner = filesByRel.get(rid);
+    if (!inner) {
+      inner = new Map();
+      filesByRel.set(rid, inner);
+    }
+    inner.set(String(fr.filename || '').toLowerCase(), {
+      fileSizeBytes: Number(fr.file_size_bytes || 0),
+      localPath: String(fr.local_path || ''),
+    });
+  }
+
+  const out = new Map<
+    string,
+    {
+      releaseId: number;
+      status: string;
+      localPath: string;
+      downloadedFilesByLower: Map<string, { fileSizeBytes: number; localPath: string }>;
+    }
+  >();
+
+  for (const r of relRows) {
+    const canon = canonicalizePeerRemoteUrl(r.remote_url);
+    if (!canon) continue;
+    const rid = Number(r.id);
+    out.set(canon, {
+      releaseId: rid,
+      status: String(r.status || ''),
+      localPath: String(r.local_path || ''),
+      downloadedFilesByLower: filesByRel.get(rid) || new Map(),
+    });
+  }
+  return out;
+}
+
+function evaluateOrApplyAdditiveCurationMerge(
+  curation: PeerCurationSnapshot,
+  apply: boolean,
+  incomingReleaseUrls?: ReadonlySet<string>,
+): PeerCurationDiffSummary {
+  const db = getDb();
+
+  const relRows = db
+    .prepare(
+      `SELECT id, remote_url, is_favorite, user_rating, sync_override
+       FROM catalog_releases`,
+    )
+    .all() as {
+    id: number;
+    remote_url: string;
+    is_favorite: number;
+    user_rating: number | null;
+    sync_override: string | null;
+  }[];
+
+  const relByCanon = new Map<
+    string,
+    { id: number; isFavorite: boolean; hasRating: boolean; syncOverride: string }
+  >();
+  for (const r of relRows) {
+    const canon = canonicalizePeerRemoteUrl(r.remote_url);
+    if (!canon) continue;
+    relByCanon.set(canon, {
+      id: Number(r.id),
+      isFavorite: Boolean(r.is_favorite),
+      hasRating: r.user_rating !== null && Number(r.user_rating) > 0,
+      syncOverride: normalizeSyncOverride(r.sync_override),
+    });
+  }
+
+  // During dry-run preview, treat releases that will be pulled from the peer as virtual empty rows
+  // so preview counts accurately reflect what will merge after the pull completes.
+  if (!apply && incomingReleaseUrls) {
+    let syntheticId = -1;
+    for (const rawUrl of incomingReleaseUrls) {
+      const canon = canonicalizePeerRemoteUrl(rawUrl);
+      if (!canon || relByCanon.has(canon)) continue;
+      relByCanon.set(canon, {
+        id: syntheticId--,
+        isFavorite: false,
+        hasRating: false,
+        syncOverride: 'default',
+      });
+    }
+  }
+
+  const colRows = db
+    .prepare(`SELECT id, name FROM user_collections`)
+    .all() as { id: number; name: string }[];
+  const colByLowerName = new Map<string, number>();
+  for (const c of colRows) {
+    colByLowerName.set(String(c.name || '').trim().toLowerCase(), Number(c.id));
+  }
+
+  const existingMemberships = new Set<string>();
+  const memberRows = db
+    .prepare(`SELECT collection_id, release_id FROM user_collection_items`)
+    .all() as { collection_id: number; release_id: number }[];
+  for (const m of memberRows) {
+    existingMemberships.add(`${m.collection_id}:${m.release_id}`);
+  }
+
+  let newFavorites = 0;
+  let newCollections = 0;
+  let newCollectionMemberships = 0;
+  let newRatings = 0;
+  let newSyncOverrides = 0;
+
+  const favoriteIdsToSet: number[] = [];
+  const ratingUpdates: { id: number; rating: number; votes: number | null }[] = [];
+  const overrideUpdates: { id: number; override: 'pin' | 'ignore' }[] = [];
+  const collectionsToCreate: { name: string; description: string | null; lower: string }[] = [];
+  const collectionMembershipsToAdd: { colLower: string; releaseId: number }[] = [];
+
+  const seenFavIds = new Set<number>();
+  for (const rawUrl of curation.favorites || []) {
+    const rel = relByCanon.get(canonicalizePeerRemoteUrl(rawUrl));
+    if (!rel || rel.isFavorite || seenFavIds.has(rel.id)) continue;
+    seenFavIds.add(rel.id);
+    favoriteIdsToSet.push(rel.id);
+    newFavorites += 1;
+  }
+
+  const seenRatingIds = new Set<number>();
+  for (const entry of curation.ratings || []) {
+    const rel = relByCanon.get(canonicalizePeerRemoteUrl(entry.remoteUrl));
+    const normRating = normalizeUserRating(entry.userRating);
+    if (!rel || rel.hasRating || normRating === null || seenRatingIds.has(rel.id)) continue;
+    seenRatingIds.add(rel.id);
+    ratingUpdates.push({
+      id: rel.id,
+      rating: normRating,
+      votes: normalizeVoteCount(entry.userRatingVotes),
+    });
+    newRatings += 1;
+  }
+
+  const seenOverrideIds = new Set<number>();
+  for (const entry of curation.syncOverrides || []) {
+    const rel = relByCanon.get(canonicalizePeerRemoteUrl(entry.remoteUrl));
+    const ov = entry.syncOverride === 'pin' ? 'pin' : entry.syncOverride === 'ignore' ? 'ignore' : null;
+    if (!rel || !ov || rel.syncOverride !== 'default' || seenOverrideIds.has(rel.id)) continue;
+    seenOverrideIds.add(rel.id);
+    overrideUpdates.push({ id: rel.id, override: ov });
+    newSyncOverrides += 1;
+  }
+
+  const plannedNewCols = new Set<string>();
+  const plannedMemberships = new Set<string>();
+  for (const col of curation.collections || []) {
+    const cleanName = String(col.name || '').trim().slice(0, 80);
+    if (!cleanName) continue;
+    const lower = cleanName.toLowerCase();
+    const existingColId = colByLowerName.get(lower);
+
+    const matchedReleaseIds: number[] = [];
+    for (const rawUrl of col.remoteUrls || []) {
+      const rel = relByCanon.get(canonicalizePeerRemoteUrl(rawUrl));
+      if (!rel) continue;
+      if (existingColId !== undefined && existingMemberships.has(`${existingColId}:${rel.id}`)) {
+        continue;
+      }
+      const planKey = `${lower}:${rel.id}`;
+      if (plannedMemberships.has(planKey)) continue;
+      plannedMemberships.add(planKey);
+      matchedReleaseIds.push(rel.id);
+    }
+
+    if (existingColId === undefined && !plannedNewCols.has(lower)) {
+      // Only create a brand-new collection if it has at least one matching release locally (or is non-empty on source)
+      if (matchedReleaseIds.length > 0 || (col.remoteUrls || []).length === 0) {
+        plannedNewCols.add(lower);
+        collectionsToCreate.push({
+          name: cleanName,
+          description: col.description ? String(col.description).trim().slice(0, 240) : null,
+          lower,
+        });
+        newCollections += 1;
+      }
+    }
+
+    for (const releaseId of matchedReleaseIds) {
+      collectionMembershipsToAdd.push({ colLower: lower, releaseId });
+      newCollectionMemberships += 1;
+    }
+  }
+
+  const totalChanges =
+    newFavorites + newCollections + newCollectionMemberships + newRatings + newSyncOverrides;
+
+  if (apply && totalChanges > 0) {
+    const now = new Date().toISOString();
+    const favStmt = db.prepare(`UPDATE catalog_releases SET is_favorite = 1 WHERE id = ?`);
+    const ratingStmt = db.prepare(
+      `UPDATE catalog_releases
+       SET user_rating = ?, user_rating_votes = COALESCE(?, user_rating_votes), rating_synced_at = ?
+       WHERE id = ? AND (user_rating IS NULL OR user_rating <= 0)`,
+    );
+    const overrideStmt = db.prepare(
+      `UPDATE catalog_releases
+       SET sync_override = ?
+       WHERE id = ? AND (sync_override IS NULL OR sync_override = '' OR sync_override = 'default')`,
+    );
+    const createColStmt = db.prepare(
+      `INSERT INTO user_collections (name, description, sort_order, created_at, updated_at)
+       VALUES (?, ?, (SELECT COALESCE(MAX(sort_order), 0) + 1 FROM user_collections), ?, ?)`,
+    );
+    const addMemberStmt = db.prepare(
+      `INSERT OR IGNORE INTO user_collection_items (collection_id, release_id, added_at)
+       VALUES (?, ?, ?)`,
+    );
+
+    const tx = db.transaction(() => {
+      for (const id of favoriteIdsToSet) {
+        favStmt.run(id);
+      }
+      for (const ru of ratingUpdates) {
+        ratingStmt.run(ru.rating, ru.votes, now, ru.id);
+      }
+      for (const ou of overrideUpdates) {
+        overrideStmt.run(ou.override, ou.id);
+      }
+      for (const col of collectionsToCreate) {
+        const res = createColStmt.run(col.name, col.description, now, now);
+        colByLowerName.set(col.lower, Number(res.lastInsertRowid));
+      }
+      for (const mem of collectionMembershipsToAdd) {
+        const cid = colByLowerName.get(mem.colLower);
+        if (cid !== undefined) {
+          addMemberStmt.run(cid, mem.releaseId, now);
+        }
+      }
+    });
+    tx();
+  }
+
+  return {
+    newFavorites,
+    newCollections,
+    newCollectionMemberships,
+    newRatings,
+    newSyncOverrides,
+    totalChanges,
+  };
+}
+
+export function previewAdditiveCurationMerge(
+  curation: PeerCurationSnapshot,
+  incomingReleaseUrls?: ReadonlySet<string>,
+): PeerCurationDiffSummary {
+  return evaluateOrApplyAdditiveCurationMerge(curation, false, incomingReleaseUrls);
+}
+
+export function applyAdditiveCurationMerge(
+  curation: PeerCurationSnapshot,
+): PeerCurationDiffSummary {
+  return evaluateOrApplyAdditiveCurationMerge(curation, true);
+}
+

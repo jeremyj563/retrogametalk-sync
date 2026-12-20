@@ -4,6 +4,19 @@ All notable changes to **RetroGameTalk Sync** are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to bare `1.x.y` [Semantic Versioning](https://semver.org/).
 
+## [1.69.0] - 2026-12-19
+
+- Added **Local Storage Reconciliation & Peer-to-Peer Instance Sync** under **System Settings**:
+  - **Smart Local Disk Reconciliation (`orchestrator.ts`, `db.ts`, `POST /api/storage/reconcile`)**: Upgraded the disk scanner so **Scan Local Storage** (and startup scans) detects newly copied ROM archives even for releases already indexed as `Available`, imports missing `metadata.json` and artwork, adds an opt-in **"Also mark missing files as Available"** checkbox for manually offloaded files without losing metadata or curation, and includes a copyable **CLI / rsync Helper** snippet.
+  - **Direct Peer-to-Peer Pull & Verified Source Cleanup (`peerSync.ts`, `server.ts`, `StoragePeerSyncSection.tsx`)**: Connect to another `rgt-sync` instance over LAN or Tailscale, preview missing downloads by console and transfer size, pull verified archives atomically (`.part` staging + byte-size & SHA-256 check + disk-space reserve guardrail) with live SSE progress and cancel support, and optionally enable **"Free space on source after verified transfer"** when a **Peer Pairing Token** (`PEER_SYNC_TOKEN`, SQLite migration `v38`) is configured on the source instance.
+  - **Additive Curation Merge (`db.ts`, `peerSync.ts`)**: Optionally merge **Favorites**, **Collections** (case-insensitive name match + auto-create missing), **Ratings** (fill when empty), and **Pin / Ignore** sync overrides (fill when default) from a peer instance without ever overwriting existing home-server values.
+
+## [1.68.0] - 2026-12-17
+
+- Added **Exclude (NOT)** match mode and **Invert** selection across **Catalog** multi-select filter checklists:
+  - **Exclude (NOT) Facet Mode (`db.ts`, `MultiSelectFilterDropdown.tsx`, `CatalogPanel.tsx`)**: Extended the match switcher on **Types**, **Genres**, **Regions**, **Languages**, and **Sources** from **Any / All** to **Any / All / Exclude** (supporting both single- and multi-value exclusions across catalog queries, **Download Filtered**, and bulk ID lookups while keeping uncategorized titles visible and preserving disjunctive facet counts), with crimson trigger indicators, minus checkboxes, and `[NOT]` active filter chips.
+  - **One-Click Invert Action (`MultiSelectFilterDropdown.tsx`)**: Added an **Invert** action beside **Clear** in all seven catalog filter checklists (**Systems**, **Status**, **Types**, **Genres**, **Regions**, **Languages**, and **Sources**) that flips checked and unchecked options across currently visible items while preserving off-search selections.
+
 ## [1.67.0] - 2026-12-17
 
 - Added **Genre Filter** to **Sync Rules** (applying to both **Incremental Sync** and **Full Sync**, plus **Sync Preflight**, **Live Rule Reload**, **Catalog Sync Rules**, and **Config Backup**):

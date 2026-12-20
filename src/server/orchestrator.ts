@@ -23,7 +23,6 @@ import {
   getCatalogTotalsAndSystems,
   listQueuedReleaseByteEntries,
   getDataDir,
-  getExistingReleaseLocalPaths,
   getInternalConfig,
   getLastAuthenticatedAt,
   getQueueRecoveryState,
@@ -40,12 +39,14 @@ import {
   listKnownDownloadMirrorHosts,
   listPausedQueuedReleaseIds,
   listPinnedCatalogReleases,
+  listReleaseDiskStatesForReconciliation,
   listReleasesNeedingRetry,
   listSyncRuns,
   markCatalogItemsQueuedDetailed,
   markCatalogItemsQueuedDetailedAsync,
   markCatalogReleaseFailed,
   markCatalogReleaseRemoteChecked,
+  markMissingReleaseFilesOffloaded,
   markReleaseFileQueuedForRetry,
   mergeCatalogReleaseDetailMetadata,
   persistDiscoveredReleaseDownloadHints,
@@ -160,6 +161,13 @@ import {
   type DiskSpaceEvaluation,
   type QueuedReleaseByteEntry,
 } from '../shared/diskGuardrails.ts';
+import {
+  canonicalizePeerRemoteUrl,
+  type PeerPreviewResponse,
+  type PeerPullStatusSnapshot,
+  type StorageReconcileResult,
+} from '../shared/peerSync.ts';
+import { PeerSyncCoordinator } from './peerSync.ts';
 import {
   DEFAULT_STORAGE_PROBE_TIMEOUT_MS,
   STORAGE_RECOVERY_POLL_INTERVAL_MS,
@@ -772,8 +780,9 @@ export class ScraperOrchestrator extends EventEmitter {
     systemDiskUsage: Map<string, { filesOnDisk: number; bytesOnDisk: number }>;
   } | null = null;
   private diskStatsRefreshPromise: Promise<void> | null = null;
-  private diskReconciliationPromise: Promise<{ releasesImported: number; filesImported: number }> | null = null;
+  private diskReconciliationPromise: Promise<StorageReconcileResult> | null = null;
   private diskStatsDirty = true;
+  private readonly peerSync = new PeerSyncCoordinator();
   private storageProber: StorageHealthProber;
   private storageOfflineHaltedRunId: number | null = null;
   private storageOfflineHaltedError: {
@@ -911,23 +920,142 @@ export class ScraperOrchestrator extends EventEmitter {
     this.ratingsAutoRefreshTimer.unref();
   }
 
-  public waitForDiskReconciliation(): Promise<{ releasesImported: number; filesImported: number }> {
-    return this.diskReconciliationPromise ?? Promise.resolve({ releasesImported: 0, filesImported: 0 });
+  public waitForDiskReconciliation(): Promise<StorageReconcileResult> {
+    return (
+      this.diskReconciliationPromise ??
+      Promise.resolve({
+        scannedDirectories: 0,
+        releasesImported: 0,
+        releasesUpgraded: 0,
+        filesImported: 0,
+        releasesOffloaded: 0,
+        filesOffloaded: 0,
+        skippedMissingCheck: false,
+        elapsedMs: 0,
+        downloadDir: getInternalConfig().downloadDir,
+      })
+    );
+  }
+
+  public async reconcileLocalStorageAsync(options?: {
+    detectMissing?: boolean;
+  }): Promise<StorageReconcileResult> {
+    const detectMissing = options?.detectMissing === true;
+    const cfg = getInternalConfig();
+    if (this.diskReconciliationPromise) {
+      await this.diskReconciliationPromise.catch(() => undefined);
+    }
+
+    const promise = this.reconcileDiskCatalogAsync(cfg, { detectMissing });
+    this.diskReconciliationPromise = promise;
+    try {
+      const res = await promise;
+      if (
+        res.releasesImported > 0 ||
+        res.releasesUpgraded > 0 ||
+        res.filesImported > 0 ||
+        res.releasesOffloaded > 0 ||
+        res.filesOffloaded > 0
+      ) {
+        runSilentBaselineCatchUp();
+        this.diskStatsCache = null;
+        this.diskStatsDirty = true;
+        this.emitCatalogUpdated('storage_reconciled');
+        this.emitStatus();
+      }
+      this.scheduleDiskStatsRefresh(cfg.downloadDir, true);
+      return res;
+    } finally {
+      if (this.diskReconciliationPromise === promise) {
+        this.diskReconciliationPromise = null;
+      }
+    }
+  }
+
+  public getPeerPullStatus(): PeerPullStatusSnapshot {
+    return this.peerSync.getStatus();
+  }
+
+  public async previewPeer(peerUrl: string, peerToken?: string): Promise<PeerPreviewResponse> {
+    return this.peerSync.previewPeer(peerUrl, peerToken);
+  }
+
+  public async startPeerPull(options: {
+    peerUrl: string;
+    peerToken?: string;
+    systems?: string[];
+    mergeCuration?: boolean;
+    freeSourceSpace?: boolean;
+  }): Promise<PeerPullStatusSnapshot> {
+    return this.peerSync.startPeerPull({
+      peerUrl: options.peerUrl,
+      peerToken: options.peerToken,
+      systems: options.systems,
+      mergeCuration: options.mergeCuration === true,
+      freeSourceSpace: options.freeSourceSpace === true,
+      onStatusChange: () => {
+        this.emitStatus();
+      },
+      onCatalogUpdated: (reason) => {
+        if (reason === 'peer_file_pulled' || reason === 'peer_pull_completed') {
+          this.diskStatsCache = null;
+          this.diskStatsDirty = true;
+        }
+        if (reason === 'peer_pull_completed') {
+          runSilentBaselineCatchUp();
+          this.scheduleDiskStatsRefresh(getInternalConfig().downloadDir, true);
+        }
+        this.emitCatalogUpdated(reason);
+      },
+      onLog: (level, message, detail) => {
+        this.log(level, message, detail ?? null);
+      },
+      assertDiskHeadroom: async (requiredBytes: number) => {
+        const cfg = getInternalConfig();
+        const diskEval = await this.checkRuntimeStorageAndDiskGuardrailAsync(
+          cfg.downloadDir,
+          cfg.minFreeDiskGb,
+          requiredBytes,
+        );
+        if (diskEval.belowReserveNow || diskEval.exceedsUsable) {
+          throw new DiskSpaceGuardrailError(diskEval);
+        }
+      },
+    });
+  }
+
+  public cancelPeerPull(): PeerPullStatusSnapshot {
+    const snap = this.peerSync.cancelPull();
+    this.emitStatus();
+    return snap.status;
   }
 
   private scheduleBackgroundDiskReconciliation(cfg: ScraperConfigInternal): void {
+    const emptyResult: StorageReconcileResult = {
+      scannedDirectories: 0,
+      releasesImported: 0,
+      releasesUpgraded: 0,
+      filesImported: 0,
+      releasesOffloaded: 0,
+      filesOffloaded: 0,
+      skippedMissingCheck: false,
+      elapsedMs: 0,
+      downloadDir: cfg.downloadDir,
+    };
     this.diskReconciliationPromise = new Promise((resolve) => {
       const timer = setImmediate(() => {
         if (this.shuttingDown) {
-          resolve({ releasesImported: 0, filesImported: 0 });
+          resolve(emptyResult);
           return;
         }
-        void this.reconcileDiskCatalogAsync(cfg)
+        void this.reconcileDiskCatalogAsync(cfg, { detectMissing: false })
           .then((res) => {
             if (!this.shuttingDown) {
-              if (res.releasesImported > 0) {
+              if (res.releasesImported > 0 || res.releasesUpgraded > 0 || res.filesImported > 0) {
                 runSilentBaselineCatchUp();
+                this.diskStatsCache = null;
                 this.diskStatsDirty = true;
+                this.emitCatalogUpdated('storage_reconciled');
                 this.emitStatus();
               }
               this.scheduleDiskStatsRefresh(cfg.downloadDir, true);
@@ -939,7 +1067,7 @@ export class ScraperOrchestrator extends EventEmitter {
             if (!this.shuttingDown) {
               this.scheduleDiskStatsRefresh(cfg.downloadDir, true);
             }
-            resolve({ releasesImported: 0, filesImported: 0 });
+            resolve(emptyResult);
           });
       });
       timer.unref?.();
@@ -948,16 +1076,42 @@ export class ScraperOrchestrator extends EventEmitter {
 
   private async reconcileDiskCatalogAsync(
     cfg: ScraperConfigInternal,
-  ): Promise<{ releasesImported: number; filesImported: number }> {
+    options?: { detectMissing?: boolean },
+  ): Promise<StorageReconcileResult> {
     const startedAtMs = Date.now();
+    const detectMissing = options?.detectMissing === true;
     const root = path.resolve(cfg.downloadDir);
     try {
-      await fs.promises.access(root);
+      const rootStat = await fs.promises.stat(root);
+      if (!rootStat.isDirectory()) {
+        return {
+          scannedDirectories: 0,
+          releasesImported: 0,
+          releasesUpgraded: 0,
+          filesImported: 0,
+          releasesOffloaded: 0,
+          filesOffloaded: 0,
+          skippedMissingCheck: detectMissing,
+          elapsedMs: Date.now() - startedAtMs,
+          downloadDir: root,
+        };
+      }
+      await fs.promises.access(root, fs.constants.R_OK);
     } catch {
-      return { releasesImported: 0, filesImported: 0 };
+      return {
+        scannedDirectories: 0,
+        releasesImported: 0,
+        releasesUpgraded: 0,
+        filesImported: 0,
+        releasesOffloaded: 0,
+        filesOffloaded: 0,
+        skippedMissingCheck: detectMissing,
+        elapsedMs: Date.now() - startedAtMs,
+        downloadDir: root,
+      };
     }
 
-    const existingLocalPaths = getExistingReleaseLocalPaths();
+    const existingState = listReleaseDiskStatesForReconciliation();
     const baseWithSlash = (() => {
       try {
         const u = new URL(cfg.baseUrl);
@@ -972,13 +1126,25 @@ export class ScraperOrchestrator extends EventEmitter {
     try {
       sysEntries = await fs.promises.readdir(root, { withFileTypes: true });
     } catch {
-      return { releasesImported: 0, filesImported: 0 };
+      return {
+        scannedDirectories: 0,
+        releasesImported: 0,
+        releasesUpgraded: 0,
+        filesImported: 0,
+        releasesOffloaded: 0,
+        filesOffloaded: 0,
+        skippedMissingCheck: detectMissing,
+        elapsedMs: Date.now() - startedAtMs,
+        downloadDir: root,
+      };
     }
 
     let releasesImported = 0;
+    let releasesUpgraded = 0;
     let filesImported = 0;
     let scannedDirs = 0;
     const reconciledSystems = new Set<string>();
+    const touchedReleaseIds = new Set<number>();
     const COVER_NAMES = ['cover.jpg', 'cover.jpeg', 'cover.png', 'cover.webp', 'cover.gif'];
 
     for (const sysEntry of sysEntries) {
@@ -1009,7 +1175,10 @@ export class ScraperOrchestrator extends EventEmitter {
 
         const releaseSlug = relEntry.name;
         const absReleaseDir = path.resolve(sysAbs, releaseSlug);
-        if (existingLocalPaths.has(absReleaseDir)) {
+        let existing = existingState.byLocalPath.get(absReleaseDir);
+
+        // Skip actively downloading releases to avoid racing with in-flight workers
+        if (existing?.status === 'downloading') {
           continue;
         }
 
@@ -1045,6 +1214,27 @@ export class ScraperOrchestrator extends EventEmitter {
           }
           releaseFiles.sort((a, b) => a.localeCompare(b));
 
+          // Fast path: already recorded as downloaded/skipped with all on-disk archive files present in DB
+          if (
+            existing &&
+            (existing.status === 'downloaded' || existing.status === 'skipped') &&
+            releaseFiles.length > 0 &&
+            existing.files.length > 0
+          ) {
+            const downloadedNames = new Set(
+              existing.files
+                .filter((f) => (f.status === 'downloaded' || f.status === 'skipped') && f.fileSizeBytes > 0)
+                .map((f) => f.filename.toLowerCase()),
+            );
+            const allFilesTracked = releaseFiles.every((fname) => downloadedNames.has(fname.toLowerCase()));
+            const needsCoverUpdate =
+              !existing.coverLocalPath && COVER_NAMES.some((c) => fileEntryByLower.has(c));
+            const needsMetaUpdate = !existing.hasMetadata && fileEntryByLower.has('metadata.json');
+            if (allFilesTracked && !needsCoverUpdate && !needsMetaUpdate) {
+              continue;
+            }
+          }
+
           let meta: ReleaseMetadata | null = null;
           const metaEntry = fileEntryByLower.get('metadata.json');
           if (metaEntry) {
@@ -1061,12 +1251,59 @@ export class ScraperOrchestrator extends EventEmitter {
             }
           }
 
+          // If not matched by local_path, try matching an already-indexed catalog release by canonical sourcePageUrl
+          if (!existing && meta?.sourcePageUrl && /^https?:\/\//i.test(meta.sourcePageUrl)) {
+            const canonUrl = canonicalizePeerRemoteUrl(meta.sourcePageUrl);
+            const matchedByUrl = canonUrl ? existingState.byCanonicalUrl.get(canonUrl) : undefined;
+            if (matchedByUrl) {
+              existing = matchedByUrl;
+              if (existing.status === 'downloading') {
+                continue;
+              }
+            }
+          }
+
           if (releaseFiles.length === 0 && !meta) {
             continue;
           }
 
-          let coverLocalPath: string | null = null;
-          if (meta?.coverLocalRelPath) {
+          // If release already exists in DB as non-downloaded and folder has no archive files (e.g. only cover/meta),
+          // don't overwrite its status or treat it as downloaded.
+          if (existing && releaseFiles.length === 0) {
+            continue;
+          }
+
+          // Verify on-disk archive files are non-empty before modifying catalog status
+          const validFiles: Array<{ filename: string; absFile: string; sizeBytes: number; mtimeIso: string }> = [];
+          for (const filename of releaseFiles) {
+            if (this.shuttingDown) break;
+            const absFile = path.join(absReleaseDir, filename);
+            try {
+              const st = await fs.promises.stat(absFile);
+              if (!st.isFile() || st.size <= 0) {
+                continue;
+              }
+              validFiles.push({
+                filename,
+                absFile,
+                sizeBytes: st.size,
+                mtimeIso: st.mtime.toISOString(),
+              });
+            } catch (statErr) {
+              this.log(
+                'debug',
+                `Disk reconciliation failed to stat file ${absFile}`,
+                formatErrorDetails(statErr),
+              );
+            }
+          }
+
+          if (existing && validFiles.length === 0) {
+            continue;
+          }
+
+          let coverLocalPath: string | null = existing?.coverLocalPath ?? null;
+          if (!coverLocalPath && meta?.coverLocalRelPath) {
             const candidate = path.resolve(absReleaseDir, meta.coverLocalRelPath);
             if (candidate.startsWith(absReleaseDir + path.sep)) {
               const relFromDir = path.relative(absReleaseDir, candidate);
@@ -1114,30 +1351,34 @@ export class ScraperOrchestrator extends EventEmitter {
           }
 
           const canonicalSys = canonicalizeSystemSlug(systemName) || systemName;
-          const remotePath = `${systemName}/${releaseSlug}`;
+          const remotePath = existing?.remotePath || `${systemName}/${releaseSlug}`;
           const remoteUrl =
-            meta?.sourcePageUrl && /^https?:\/\//i.test(meta.sourcePageUrl)
+            existing?.remoteUrl ||
+            (meta?.sourcePageUrl && /^https?:\/\//i.test(meta.sourcePageUrl)
               ? meta.sourcePageUrl.split('#')[0]
               : new URL(
                   `${encodeURIComponent(canonicalSys)}/${encodeURIComponent(releaseSlug)}/`,
                   baseWithSlash,
-                ).toString();
+                ).toString());
+
+          const wasAlreadyInDb = Boolean(existing);
+          const wasAlreadyDownloaded =
+            existing?.status === 'downloaded' || existing?.status === 'skipped';
 
           const parent = upsertCatalogRelease({
             remoteUrl,
             remotePath,
             localPath: absReleaseDir,
-            systemName: canonicalSys,
-            title: meta?.title || releaseSlug,
+            systemName: existing?.systemName || canonicalSys,
+            title: meta?.title || existing?.title || releaseSlug,
             publishedAt: meta?.publishedAt ?? null,
             remoteUpdatedAt: meta?.remoteUpdatedAt ?? null,
-            status: releaseFiles.length > 0 ? 'downloaded' : 'queued',
+            status: validFiles.length > 0 ? 'downloaded' : 'queued',
             metadata: meta,
             coverLocalPath,
             screenshotLocalPaths,
           });
-          existingLocalPaths.add(absReleaseDir);
-          releasesImported += 1;
+          touchedReleaseIds.add(parent.id);
 
           if (canonicalSys !== 'uncategorized' && canonicalSys !== 'root') {
             reconciledSystems.add(canonicalSys);
@@ -1147,48 +1388,49 @@ export class ScraperOrchestrator extends EventEmitter {
             parent.files.map((f) => [f.filename.toLowerCase(), f]),
           );
 
-          for (const filename of releaseFiles) {
+          let newlyRecordedFilesForRelease = 0;
+          for (const vf of validFiles) {
             if (this.shuttingDown) break;
-            const absFile = path.join(absReleaseDir, filename);
-            let sizeBytes = 0;
-            let mtimeIso = new Date().toISOString();
-            try {
-              const st = await fs.promises.stat(absFile);
-              sizeBytes = st.size;
-              mtimeIso = st.mtime.toISOString();
-            } catch (statErr) {
-              this.log(
-                'debug',
-                `Disk reconciliation failed to stat file ${absFile}`,
-                formatErrorDetails(statErr),
-              );
+            const existingFile = existingFileByName.get(vf.filename.toLowerCase());
+            const alreadyRecorded =
+              existingFile &&
+              (existingFile.status === 'downloaded' || existingFile.status === 'skipped') &&
+              path.resolve(existingFile.localPath) === path.resolve(vf.absFile) &&
+              existingFile.fileSizeBytes === vf.sizeBytes;
+            if (alreadyRecorded) {
               continue;
             }
-
-            const existingFile = existingFileByName.get(filename.toLowerCase());
-            const fileRemoteUrl = existingFile?.remoteUrl || `${remoteUrl}#${encodeURIComponent(filename)}`;
+            const fileRemoteUrl = existingFile?.remoteUrl || `${remoteUrl}#${encodeURIComponent(vf.filename)}`;
             const fileDownloadUrl = existingFile?.downloadUrl || fileRemoteUrl;
             upsertReleaseFile({
               releaseId: parent.id,
               targetFileId: existingFile?.id,
               remoteUrl: fileRemoteUrl,
               downloadUrl: fileDownloadUrl,
-              remotePath: existingFile?.remotePath || `${remotePath}/${filename}`,
-              localPath: absFile,
-              filename,
-              displayLabel: existingFile?.displayLabel || filename,
-              fileSizeBytes: sizeBytes,
+              remotePath: existingFile?.remotePath || `${remotePath}/${vf.filename}`,
+              localPath: vf.absFile,
+              filename: vf.filename,
+              displayLabel: existingFile?.displayLabel || vf.filename,
+              fileSizeBytes: vf.sizeBytes,
               status: 'downloaded',
-              downloadedAt: mtimeIso,
+              downloadedAt: vf.mtimeIso,
               preserveExistingDownloadedAt: true,
             });
+            newlyRecordedFilesForRelease += 1;
             filesImported += 1;
           }
 
-          if (releasesImported % 250 === 0) {
+          if (!wasAlreadyInDb) {
+            releasesImported += 1;
+          } else if (!wasAlreadyDownloaded || newlyRecordedFilesForRelease > 0) {
+            releasesUpgraded += 1;
+          }
+
+          const totalProcessed = releasesImported + releasesUpgraded;
+          if (totalProcessed > 0 && totalProcessed % 250 === 0) {
             this.log(
               'info',
-              `Reconciling disk catalog in background: ${releasesImported} release(s) (${filesImported} file(s)) imported so far...`,
+              `Reconciling disk catalog: ${releasesImported} imported, ${releasesUpgraded} upgraded (${filesImported} file(s)) so far...`,
               root,
             );
           }
@@ -1207,16 +1449,106 @@ export class ScraperOrchestrator extends EventEmitter {
       saveDiscoveredSystems(Array.from(reconciledSystems));
     }
 
-    if (releasesImported > 0) {
-      const elapsedSec = ((Date.now() - startedAtMs) / 1000).toFixed(1);
+    let releasesOffloaded = 0;
+    let filesOffloaded = 0;
+    let skippedMissingCheck = false;
+
+    if (detectMissing && !this.shuttingDown) {
+      try {
+        await fs.promises.access(root, fs.constants.R_OK);
+        const missingByRelease = new Map<number, number[]>();
+        let checkedCount = 0;
+        for (const rel of existingState.all) {
+          if (this.shuttingDown) break;
+          if (rel.status !== 'downloaded' && rel.status !== 'skipped') continue;
+          if (touchedReleaseIds.has(rel.id)) continue;
+
+          checkedCount += 1;
+          if (checkedCount % 40 === 0) {
+            await new Promise<void>((resolve) => setImmediate(resolve));
+          }
+
+          const trackedDownloadedFiles = rel.files.filter(
+            (f) => f.status === 'downloaded' || f.status === 'skipped',
+          );
+          if (trackedDownloadedFiles.length > 0) {
+            const missingIds: number[] = [];
+            for (const f of trackedDownloadedFiles) {
+              try {
+                const st = await fs.promises.stat(f.localPath);
+                if (!st.isFile() || st.size <= 0) {
+                  missingIds.push(f.id);
+                }
+              } catch {
+                missingIds.push(f.id);
+              }
+            }
+            if (missingIds.length > 0) {
+              missingByRelease.set(rel.id, missingIds);
+            }
+          } else if (rel.localPath) {
+            // Release row has 0 tracked file rows — verify whether any non-empty archive exists in folder
+            let hasAnyArchive = false;
+            try {
+              const entries = await fs.promises.readdir(rel.localPath, { withFileTypes: true });
+              for (const de of entries) {
+                if (
+                  de.isFile() &&
+                  !de.name.startsWith('.') &&
+                  !isEphemeralPartFile(de.name) &&
+                  de.name !== 'metadata.json' &&
+                  !/^cover\.(jpg|jpeg|png|webp|gif)$/i.test(de.name)
+                ) {
+                  const st = await fs.promises.stat(path.join(rel.localPath, de.name));
+                  if (st.isFile() && st.size > 0) {
+                    hasAnyArchive = true;
+                    break;
+                  }
+                }
+              }
+            } catch {
+              hasAnyArchive = false;
+            }
+            if (!hasAnyArchive) {
+              missingByRelease.set(rel.id, []);
+            }
+          }
+        }
+
+        const offloaded = markMissingReleaseFilesOffloaded(missingByRelease);
+        releasesOffloaded = offloaded.releasesOffloaded;
+        filesOffloaded = offloaded.filesOffloaded;
+      } catch {
+        skippedMissingCheck = true;
+      }
+    }
+
+    const elapsedMs = Date.now() - startedAtMs;
+    if (releasesImported > 0 || releasesUpgraded > 0 || releasesOffloaded > 0) {
+      const elapsedSec = (elapsedMs / 1000).toFixed(1);
+      const parts: string[] = [];
+      if (releasesImported > 0) parts.push(`${releasesImported} imported`);
+      if (releasesUpgraded > 0) parts.push(`${releasesUpgraded} upgraded to Downloaded`);
+      if (filesImported > 0) parts.push(`${filesImported} file(s) recorded`);
+      if (releasesOffloaded > 0) parts.push(`${releasesOffloaded} missing marked Available`);
       this.log(
         'info',
-        `Reconciled ${releasesImported} existing release(s) (${filesImported} file(s)) from local disk into catalog in ${elapsedSec}s`,
+        `Local storage scan complete in ${elapsedSec}s: ${parts.join(', ')}`,
         root,
       );
     }
 
-    return { releasesImported, filesImported };
+    return {
+      scannedDirectories: scannedDirs,
+      releasesImported,
+      releasesUpgraded,
+      filesImported,
+      releasesOffloaded,
+      filesOffloaded,
+      skippedMissingCheck,
+      elapsedMs,
+      downloadDir: root,
+    };
   }
 
   private log(level: LogLevel, message: string, detail: string | null = null, runId: number | null = null): void {
@@ -1265,7 +1597,15 @@ export class ScraperOrchestrator extends EventEmitter {
     itemId?: number,
     options?: { catalogChanged?: boolean },
   ): void {
-    if (reason === 'file_downloaded' || reason === 'deleted' || reason === 'file_skipped') {
+    if (
+      reason === 'file_downloaded' ||
+      reason === 'deleted' ||
+      reason === 'file_skipped' ||
+      reason === 'storage_reconciled' ||
+      reason === 'peer_file_pulled' ||
+      reason === 'peer_pull_completed' ||
+      reason === 'items_evicted'
+    ) {
       this.diskStatsDirty = true;
     }
     if (
@@ -4219,6 +4559,7 @@ export class ScraperOrchestrator extends EventEmitter {
       },
       systems,
       releaseTypes,
+      peerPull: this.peerSync.getStatus(),
     };
   }
 

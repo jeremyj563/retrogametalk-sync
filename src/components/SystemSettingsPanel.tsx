@@ -58,6 +58,7 @@ import { formatBytes } from '../utils/format';
 import { readJsonSafely } from '../utils/http';
 import { ConfigSaveBar } from './ConfigSaveBar';
 import { EnvLockIndicator } from './EnvLockIndicator';
+import { StoragePeerSyncSection } from './StoragePeerSyncSection';
 
 interface SystemSettingsPanelProps {
   config: ScraperConfigPublic;
@@ -1529,7 +1530,14 @@ export const SystemSettingsPanel = forwardRef<ConfigPanelHandle, SystemSettingsP
           </div>
         </section>
 
-        {/* 3. Configuration Backup & Restore */}
+        {/* 3. Local Storage Reconciliation & Peer-to-Peer Sync */}
+        <StoragePeerSyncSection
+          config={config}
+          status={status}
+          onRefreshConfig={onRefreshConfig}
+        />
+
+        {/* 4. Configuration Backup & Restore */}
         <section className="relative crt-panel-living border border-crt-border bg-crt-surface rounded-md p-6 space-y-5">
           <div aria-hidden="true" className="crt-edge-beam">
             <span />

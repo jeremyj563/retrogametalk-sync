@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
@@ -12,6 +13,7 @@ import {
   getCatalogStatsSnapshot,
   getDataDir,
   getDeviceUninstallTargets,
+  getPeerSyncTokenState,
   getPublicConfig,
   getRepositoryItemById,
   getSchemaMigrationReport,
@@ -31,10 +33,20 @@ import {
   setCatalogItemsFavorite,
   setCatalogItemsInstalled,
   setCatalogItemsSyncOverride,
+  setPeerSyncToken,
   updateStorageDeviceProfile,
   updateUserCollection,
   upsertStorageDeviceProfileOnMount,
 } from './src/server/db.ts';
+import {
+  buildLocalPeerManifest,
+  getOrComputeFileSha256,
+  hasValidPeerBearerToken,
+  rememberStreamedFileSha256,
+  resolvePeerAssetFile,
+  resolvePeerDownloadFile,
+  verifyPeerRequestAuth,
+} from './src/server/peerSync.ts';
 import {
   buildContentDispositionAttachment,
   disambiguateItemInspectionTargets,
@@ -186,8 +198,176 @@ async function bootstrap() {
   app.post('/api/app-auth/login', appAuth.handleLogin);
   app.post('/api/app-auth/logout', appAuth.handleLogout);
 
-  // Enforce App Authentication + CSRF protection on all remaining /api/* routes when APP_AUTH_PASSWORD is set
-  app.use('/api', appAuth.requireAuthMiddleware);
+  // Peer-to-peer source routes (/api/peer/*)
+  // Authenticated via optional Peer Pairing Token (mandatory for remote cleanup and when APP_AUTH_PASSWORD is set).
+  const requirePeerSourceAuth =
+    (options?: { requireToken?: boolean }): express.RequestHandler =>
+    (req, res, next) => {
+      const auth = verifyPeerRequestAuth(req.headers, options);
+      if (!auth.ok) {
+        res.status(auth.status).json({ error: auth.error });
+        return;
+      }
+      if (appAuth.isEnabled() && !auth.tokenAuthenticated) {
+        appAuth.requireAuthMiddleware(req, res, next);
+        return;
+      }
+      next();
+    };
+
+  app.get('/api/peer/manifest', requirePeerSourceAuth({ requireToken: false }), async (_req, res) => {
+    try {
+      const appVersion = orchestrator.getStatusSnapshot().build.version || '1.0.0';
+      const manifest = await buildLocalPeerManifest(appVersion);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(manifest);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/peer/files/:fileId', requirePeerSourceAuth({ requireToken: false }), async (req, res) => {
+    const fileId = Number(req.params.fileId);
+    const resolved = await resolvePeerDownloadFile(fileId);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'application/octet-stream');
+    res.setHeader('Content-Length', String(resolved.sizeBytes));
+    res.setHeader('Content-Disposition', buildContentDispositionAttachment(resolved.filename).headerValue);
+
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(resolved.absPath);
+    let bytesStreamed = 0;
+
+    stream.on('data', (chunk: Buffer | string) => {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk) : chunk;
+      hash.update(buf);
+      bytesStreamed += buf.length;
+    });
+    stream.on('end', () => {
+      if (bytesStreamed === resolved.sizeBytes) {
+        rememberStreamedFileSha256(
+          resolved.absPath,
+          resolved.sizeBytes,
+          resolved.mtimeMs,
+          hash.digest('hex'),
+        );
+      }
+    });
+    stream.on('error', (err) => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      } else {
+        res.destroy(err);
+      }
+    });
+    req.on('close', () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    });
+
+    stream.pipe(res);
+  });
+
+  app.get('/api/peer/files/:fileId/sha256', requirePeerSourceAuth({ requireToken: false }), async (req, res) => {
+    const fileId = Number(req.params.fileId);
+    const resolved = await resolvePeerDownloadFile(fileId);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+    try {
+      const sha256 = await getOrComputeFileSha256(
+        resolved.absPath,
+        resolved.sizeBytes,
+        resolved.mtimeMs,
+      );
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        fileId,
+        sha256,
+        sizeBytes: resolved.sizeBytes,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/peer/assets/:releaseId', requirePeerSourceAuth({ requireToken: false }), async (req, res) => {
+    const releaseId = Number(req.params.releaseId);
+    const rawKind = typeof req.query.kind === 'string' ? req.query.kind.trim().toLowerCase() : '';
+    if (rawKind !== 'metadata' && rawKind !== 'cover' && rawKind !== 'screenshot') {
+      res.status(400).json({ error: 'Invalid asset kind (expected metadata, cover, or screenshot).' });
+      return;
+    }
+    const name = typeof req.query.name === 'string' ? req.query.name : undefined;
+    const resolved = await resolvePeerAssetFile(releaseId, rawKind, name);
+    if (!resolved.ok) {
+      res.status(resolved.status).json({ error: resolved.error });
+      return;
+    }
+
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', resolved.contentType);
+    res.setHeader('Content-Length', String(resolved.sizeBytes));
+    const stream = fs.createReadStream(resolved.absPath);
+    stream.on('error', (err) => {
+      if (!res.headersSent) {
+        res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+      } else {
+        res.destroy(err);
+      }
+    });
+    req.on('close', () => {
+      if (!stream.destroyed) {
+        stream.destroy();
+      }
+    });
+    stream.pipe(res);
+  });
+
+  app.post('/api/peer/evict', requirePeerSourceAuth({ requireToken: true }), async (req, res) => {
+    const rawIds: unknown[] = Array.isArray(req.body?.releaseIds) ? req.body.releaseIds : [];
+    const cleanIds = Array.from(
+      new Set(
+        rawIds.map((v) => Number(v)).filter((id) => Number.isInteger(id) && id > 0),
+      ),
+    ).slice(0, 500);
+
+    if (cleanIds.length === 0) {
+      res.status(400).json({ error: 'Provide one or more valid releaseIds to evict.' });
+      return;
+    }
+
+    try {
+      const result = await orchestrator.evictCatalogItemsLocalFiles(cleanIds, {
+        ignoreInSync: false,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Enforce App Authentication + CSRF protection on all remaining /api/* routes when APP_AUTH_PASSWORD is set.
+  // Allow automation scripts (e.g., post-rsync hooks) to call POST /api/storage/reconcile with a valid Peer Pairing Token.
+  app.use('/api', (req, res, next) => {
+    if (
+      req.method === 'POST' &&
+      req.path === '/storage/reconcile' &&
+      hasValidPeerBearerToken(req.headers)
+    ) {
+      next();
+      return;
+    }
+    appAuth.requireAuthMiddleware(req, res, next);
+  });
 
   // Track in-flight /api/* requests, slow routes, 4xx/5xx responses, and premature proxy aborts
   app.use('/api', (req, res, next) => {
@@ -2174,6 +2354,154 @@ async function bootstrap() {
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
     }
+  });
+
+  // Local Storage Reconciliation & Peer-to-Peer Instance Sync management routes
+  app.post('/api/storage/reconcile', async (req, res) => {
+    const detectMissing = Boolean(req.body?.detectMissing);
+    try {
+      const result = await orchestrator.reconcileLocalStorageAsync({ detectMissing });
+      res.setHeader('Cache-Control', 'no-store');
+      res.json({
+        ok: true,
+        result,
+        status: orchestrator.getStatusSnapshot(),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/peers/token', (req, res) => {
+    const state = getPeerSyncTokenState();
+    const reveal = req.query.reveal === '1' || req.query.reveal === 'true';
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({
+      hasToken: state.hasToken,
+      lockedByEnv: state.lockedByEnv,
+      ...(reveal && state.hasToken ? { token: state.token } : {}),
+    });
+  });
+
+  app.post('/api/peers/token', (req, res) => {
+    const currentState = getPeerSyncTokenState();
+    if (currentState.lockedByEnv) {
+      res.status(409).json({
+        error: 'Peer Pairing Token is locked by the PEER_SYNC_TOKEN environment variable.',
+      });
+      return;
+    }
+
+    const action = typeof req.body?.action === 'string' ? req.body.action.trim().toLowerCase() : '';
+    try {
+      if (action === 'generate') {
+        const generated = crypto.randomBytes(24).toString('base64url');
+        const nextState = setPeerSyncToken(generated);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          hasToken: nextState.hasToken,
+          lockedByEnv: nextState.lockedByEnv,
+          token: generated,
+        });
+        return;
+      }
+      if (action === 'set') {
+        const raw = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
+        if (raw.length < 8 || raw.length > 128) {
+          res.status(400).json({ error: 'Peer Pairing Token must be between 8 and 128 characters.' });
+          return;
+        }
+        const nextState = setPeerSyncToken(raw);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          hasToken: nextState.hasToken,
+          lockedByEnv: nextState.lockedByEnv,
+        });
+        return;
+      }
+      if (action === 'clear') {
+        const nextState = setPeerSyncToken(null);
+        res.setHeader('Cache-Control', 'no-store');
+        res.json({
+          ok: true,
+          hasToken: nextState.hasToken,
+          lockedByEnv: nextState.lockedByEnv,
+        });
+        return;
+      }
+      res.status(400).json({ error: 'Invalid action (expected generate, set, or clear).' });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/peers/preview', async (req, res) => {
+    const peerUrl = typeof req.body?.peerUrl === 'string' ? req.body.peerUrl.trim() : '';
+    const peerToken = typeof req.body?.peerToken === 'string' ? req.body.peerToken.trim() : undefined;
+    if (!peerUrl) {
+      res.status(400).json({ error: 'Enter the URL of the peer rgt-sync instance.' });
+      return;
+    }
+    try {
+      const preview = await orchestrator.previewPeer(peerUrl, peerToken || undefined);
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(preview);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const statusCode = /Invalid|must use|blocked|Enter|URL/i.test(msg)
+        ? 400
+        : /rejected|Pairing Token|401|403/i.test(msg)
+          ? 401
+          : 502;
+      res.status(statusCode).json({ error: msg });
+    }
+  });
+
+  app.post('/api/peers/pull', async (req, res) => {
+    const peerUrl = typeof req.body?.peerUrl === 'string' ? req.body.peerUrl.trim() : '';
+    const peerToken = typeof req.body?.peerToken === 'string' ? req.body.peerToken.trim() : undefined;
+    const systems = Array.isArray(req.body?.systems)
+      ? req.body.systems.map((s: unknown) => String(s || '').trim()).filter(Boolean)
+      : undefined;
+    const mergeCuration = Boolean(req.body?.mergeCuration);
+    const freeSourceSpace = Boolean(req.body?.freeSourceSpace);
+
+    if (!peerUrl) {
+      res.status(400).json({ error: 'Enter the URL of the peer rgt-sync instance.' });
+      return;
+    }
+    try {
+      const peerPull = await orchestrator.startPeerPull({
+        peerUrl,
+        peerToken: peerToken || undefined,
+        systems,
+        mergeCuration,
+        freeSourceSpace,
+      });
+      res.setHeader('Cache-Control', 'no-store');
+      res.status(202).json({ ok: true, peerPull });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const statusCode = /already in progress/i.test(msg)
+        ? 409
+        : /Invalid|must use|blocked|Cannot enable|Pairing Token/i.test(msg)
+          ? 400
+          : 502;
+      res.status(statusCode).json({ error: msg });
+    }
+  });
+
+  app.get('/api/peers/pull/status', (_req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    res.json(orchestrator.getPeerPullStatus());
+  });
+
+  app.post('/api/peers/pull/cancel', (_req, res) => {
+    const peerPull = orchestrator.cancelPeerPull();
+    res.setHeader('Cache-Control', 'no-store');
+    res.json({ ok: true, peerPull });
   });
 
   app.post('/api/auth/test', async (_req, res) => {

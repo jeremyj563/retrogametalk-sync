@@ -111,11 +111,15 @@ export interface ScraperConfigPublic {
   discExportConfig?: import('../shared/discExport.ts').DiscExportConfig;
   autoDownloadNewReleases: boolean;
   systemIndexState?: Record<string, SystemIndexCursor>;
+  hasPeerSyncToken?: boolean;
+  lastPeerUrl?: string;
   updatedAt: string;
   envOverrides: string[];
 }
 
-export type ScraperConfigInternal = ScraperConfigPublic;
+export type ScraperConfigInternal = ScraperConfigPublic & {
+  peerSyncToken?: string;
+};
 
 export interface ConfigUpdateInput {
   baseUrl?: string;
@@ -151,6 +155,7 @@ export interface ConfigUpdateInput {
   storageFolderConfig?: import('../shared/storageFolderMappings.ts').StorageFolderMappingConfig;
   discExportConfig?: import('../shared/discExport.ts').DiscExportConfig;
   autoDownloadNewReleases?: boolean;
+  lastPeerUrl?: string;
 }
 
 export interface AppAuthStatus {
@@ -274,7 +279,7 @@ export interface ReleaseMetadata {
   fetchedAt: string;
 }
 
-export type FilterMatchMode = 'any' | 'all';
+export type FilterMatchMode = 'any' | 'all' | 'exclude';
 export type CatalogDownloadedFilter = 'all' | 'only' | 'exclude';
 export type CatalogInstalledFilter = 'all' | 'only' | 'exclude' | 'outdated';
 
@@ -713,6 +718,7 @@ export interface ServiceStatusSnapshot {
   indexer: CatalogIndexerStatus;
   ratingsSync?: RatingsSyncStatus;
   queueAutoResume?: import('../shared/queueAutoResume.ts').QueueAutoResumeStatus | null;
+  peerPull?: import('../shared/peerSync.ts').PeerPullStatusSnapshot;
   totals: {
     totalCatalogItems: number;
     availableItems: number;

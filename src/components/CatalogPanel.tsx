@@ -444,7 +444,16 @@ function sanitizeStoredStatuses(arr: unknown, legacySingle?: unknown): string[] 
 }
 
 function sanitizeStoredMatchMode(raw: unknown): FilterMatchMode {
-  return raw === 'all' ? 'all' : 'any';
+  if (raw === 'all') return 'all';
+  if (raw === 'exclude') return 'exclude';
+  return 'any';
+}
+
+function effectiveMatchMode(values: readonly string[], mode: FilterMatchMode): FilterMatchMode {
+  if (values.length === 0) return 'any';
+  if (mode === 'exclude') return 'exclude';
+  if (mode === 'all' && values.length > 1) return 'all';
+  return 'any';
 }
 
 function sanitizeStoredInstalledFilter(raw: unknown): CatalogInstalledFilter {
@@ -553,15 +562,15 @@ function buildCatalogQueryKey(
     prefs.minRating,
     prefs.ratingMode,
     prefs.tags,
-    prefs.tags.length > 1 ? prefs.tagsMode : 'any',
+    effectiveMatchMode(prefs.tags, prefs.tagsMode),
     prefs.genres,
-    prefs.genres.length > 1 ? prefs.genresMode : 'any',
+    effectiveMatchMode(prefs.genres, prefs.genresMode),
     prefs.regions,
-    prefs.regions.length > 1 ? prefs.regionsMode : 'any',
+    effectiveMatchMode(prefs.regions, prefs.regionsMode),
     prefs.languages,
-    prefs.languages.length > 1 ? prefs.languagesMode : 'any',
+    effectiveMatchMode(prefs.languages, prefs.languagesMode),
     prefs.sources,
-    prefs.sources.length > 1 ? prefs.sourcesMode : 'any',
+    effectiveMatchMode(prefs.sources, prefs.sourcesMode),
   ]);
 }
 
@@ -902,15 +911,15 @@ export function CatalogPanel({
         minRating,
         ratingMode,
         tags,
-        tags.length > 1 ? tagsMode : 'any',
+        effectiveMatchMode(tags, tagsMode),
         genres,
-        genres.length > 1 ? genresMode : 'any',
+        effectiveMatchMode(genres, genresMode),
         regions,
-        regions.length > 1 ? regionsMode : 'any',
+        effectiveMatchMode(regions, regionsMode),
         languages,
-        languages.length > 1 ? languagesMode : 'any',
+        effectiveMatchMode(languages, languagesMode),
         sources,
-        sources.length > 1 ? sourcesMode : 'any',
+        effectiveMatchMode(sources, sourcesMode),
       ]),
     [
       search,
@@ -1053,15 +1062,20 @@ export function CatalogPanel({
       if (ratingMode !== 'all') qs.set('ratingMode', ratingMode);
       if (minRating !== null && ratingMode !== 'unrated') qs.set('minRating', minRating.toFixed(1));
       for (const t of tags) qs.append('tag', t);
-      if (tags.length > 1) qs.set('tagMode', tagsMode);
+      const effTagMode = effectiveMatchMode(tags, tagsMode);
+      if (effTagMode !== 'any') qs.set('tagMode', effTagMode);
       for (const g of genres) qs.append('genre', g);
-      if (genres.length > 1) qs.set('genreMode', genresMode);
+      const effGenreMode = effectiveMatchMode(genres, genresMode);
+      if (effGenreMode !== 'any') qs.set('genreMode', effGenreMode);
       for (const r of regions) qs.append('region', r);
-      if (regions.length > 1) qs.set('regionMode', regionsMode);
+      const effRegionMode = effectiveMatchMode(regions, regionsMode);
+      if (effRegionMode !== 'any') qs.set('regionMode', effRegionMode);
       for (const l of languages) qs.append('language', l);
-      if (languages.length > 1) qs.set('languageMode', languagesMode);
+      const effLanguageMode = effectiveMatchMode(languages, languagesMode);
+      if (effLanguageMode !== 'any') qs.set('languageMode', effLanguageMode);
       for (const s of sources) qs.append('source', s);
-      if (sources.length > 1) qs.set('sourceMode', sourcesMode);
+      const effSourceMode = effectiveMatchMode(sources, sourcesMode);
+      if (effSourceMode !== 'any') qs.set('sourceMode', effSourceMode);
       return qs;
     },
     [
@@ -2708,15 +2722,18 @@ export function CatalogPanel({
       minRating: minRating !== null && ratingMode !== 'unrated' ? minRating : undefined,
       ratingMode: ratingMode !== 'all' ? ratingMode : undefined,
       tag: tags,
-      tagMode: tags.length > 1 ? tagsMode : undefined,
+      tagMode: effectiveMatchMode(tags, tagsMode) !== 'any' ? effectiveMatchMode(tags, tagsMode) : undefined,
       genre: genres,
-      genreMode: genres.length > 1 ? genresMode : undefined,
+      genreMode: effectiveMatchMode(genres, genresMode) !== 'any' ? effectiveMatchMode(genres, genresMode) : undefined,
       region: regions,
-      regionMode: regions.length > 1 ? regionsMode : undefined,
+      regionMode: effectiveMatchMode(regions, regionsMode) !== 'any' ? effectiveMatchMode(regions, regionsMode) : undefined,
       language: languages,
-      languageMode: languages.length > 1 ? languagesMode : undefined,
+      languageMode:
+        effectiveMatchMode(languages, languagesMode) !== 'any'
+          ? effectiveMatchMode(languages, languagesMode)
+          : undefined,
       source: sources,
-      sourceMode: sources.length > 1 ? sourcesMode : undefined,
+      sourceMode: effectiveMatchMode(sources, sourcesMode) !== 'any' ? effectiveMatchMode(sources, sourcesMode) : undefined,
     };
   }, [
     search,
@@ -3640,6 +3657,7 @@ export function CatalogPanel({
       groupLabel: string;
       valueLabel: string;
       matchAll?: boolean;
+      exclude?: boolean;
       tooltip: string;
       onEdit?: () => void;
       onClear: () => void;
@@ -3651,7 +3669,7 @@ export function CatalogPanel({
       plural: string;
       values: string[];
       displayValues?: string[];
-      matchAll?: boolean;
+      matchMode?: FilterMatchMode;
       filterId: string;
       isSecondary?: boolean;
       onClear: () => void;
@@ -3665,12 +3683,17 @@ export function CatalogPanel({
           : labels.length === 2
             ? `${labels[0]}, ${labels[1]}`
             : `${labels.length} selected`;
+      const isExclude = opts.matchMode === 'exclude';
+      const isMatchAll = Boolean(opts.matchMode === 'all' && labels.length > 1);
       groups.push({
         key: opts.key,
         groupLabel,
         valueLabel,
-        matchAll: Boolean(opts.matchAll && labels.length > 1),
-        tooltip: `${groupLabel} (${labels.length}): ${labels.join(', ')} — click to edit`,
+        matchAll: isMatchAll,
+        exclude: isExclude,
+        tooltip: isExclude
+          ? `${groupLabel} — excluding (${labels.length}): ${labels.join(', ')} — click to edit`
+          : `${groupLabel} (${labels.length}): ${labels.join(', ')} — click to edit`,
         onEdit: () => {
           if (opts.isSecondary) setShowMoreFilters(true);
           setOpenFilterId(opts.filterId);
@@ -3704,7 +3727,7 @@ export function CatalogPanel({
       singular: 'Type',
       plural: 'Types',
       values: tags,
-      matchAll: tagsMode === 'all',
+      matchMode: tagsMode,
       filterId: 'tags',
       onClear: () => {
         setTags([]);
@@ -3717,7 +3740,7 @@ export function CatalogPanel({
       singular: 'Genre',
       plural: 'Genres',
       values: genres,
-      matchAll: genresMode === 'all',
+      matchMode: genresMode,
       filterId: 'genres',
       isSecondary: true,
       onClear: () => {
@@ -3731,7 +3754,7 @@ export function CatalogPanel({
       singular: 'Region',
       plural: 'Regions',
       values: regions,
-      matchAll: regionsMode === 'all',
+      matchMode: regionsMode,
       filterId: 'regions',
       isSecondary: true,
       onClear: () => {
@@ -3745,7 +3768,7 @@ export function CatalogPanel({
       singular: 'Language',
       plural: 'Languages',
       values: languages,
-      matchAll: languagesMode === 'all',
+      matchMode: languagesMode,
       filterId: 'languages',
       isSecondary: true,
       onClear: () => {
@@ -3759,7 +3782,7 @@ export function CatalogPanel({
       singular: 'Source',
       plural: 'Sources',
       values: sources,
-      matchAll: sourcesMode === 'all',
+      matchMode: sourcesMode,
       filterId: 'sources',
       isSecondary: true,
       onClear: () => {
@@ -4834,7 +4857,11 @@ export function CatalogPanel({
                   {groupedActiveFilters.map((group) => (
                     <div
                       key={group.key}
-                      className="inline-flex items-center rounded border border-crt-border bg-crt-bg/85 text-[11px] font-mono whitespace-nowrap shrink-0 overflow-hidden"
+                      className={`inline-flex items-center rounded border text-[11px] font-mono whitespace-nowrap shrink-0 overflow-hidden ${
+                        group.exclude
+                          ? 'border-crt-crimson/45 bg-crt-crimson/10'
+                          : 'border-crt-border bg-crt-bg/85'
+                      }`}
                     >
                       {group.onEdit ? (
                         <button
@@ -4845,9 +4872,13 @@ export function CatalogPanel({
                         >
                           <span className="text-crt-muted">
                             {group.groupLabel}
-                            {group.matchAll ? ' [ALL]' : ''}:
+                            {group.exclude ? ' [NOT]' : group.matchAll ? ' [ALL]' : ''}:
                           </span>
-                          <span className="text-crt-phosphor truncate max-w-[14rem]">
+                          <span
+                            className={`truncate max-w-[14rem] ${
+                              group.exclude ? 'text-crt-crimson' : 'text-crt-phosphor'
+                            }`}
+                          >
                             {group.valueLabel}
                           </span>
                         </button>
@@ -4867,7 +4898,9 @@ export function CatalogPanel({
                         onClick={group.onClear}
                         aria-label={`Clear ${group.groupLabel} filter`}
                         title={`Clear ${group.groupLabel} filter`}
-                        className="px-1.5 py-0.5 text-crt-muted hover:text-crt-crimson hover:bg-crt-crimson/10 border-l border-crt-border/70 transition-colors cursor-pointer"
+                        className={`px-1.5 py-0.5 text-crt-muted hover:text-crt-crimson hover:bg-crt-crimson/10 border-l transition-colors cursor-pointer ${
+                          group.exclude ? 'border-crt-crimson/35' : 'border-crt-border/70'
+                        }`}
                       >
                         <X className="h-3 w-3 shrink-0" />
                       </button>

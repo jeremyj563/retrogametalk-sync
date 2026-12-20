@@ -1566,6 +1566,20 @@ export const SCHEMA_MIGRATIONS: readonly SchemaMigration[] = [
       }
     },
   },
+  {
+    version: 38,
+    name: 'peer_sync_settings',
+    description:
+      'Add peer_sync_token_enc and last_peer_url columns to scraper_config for optional peer-to-peer instance sync authorization and recall',
+    up: (db) => {
+      if (!tableHasColumn(db, 'scraper_config', 'peer_sync_token_enc')) {
+        db.exec(`ALTER TABLE scraper_config ADD COLUMN peer_sync_token_enc TEXT NOT NULL DEFAULT '';`);
+      }
+      if (!tableHasColumn(db, 'scraper_config', 'last_peer_url')) {
+        db.exec(`ALTER TABLE scraper_config ADD COLUMN last_peer_url TEXT NOT NULL DEFAULT '';`);
+      }
+    },
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = SCHEMA_MIGRATIONS.reduce((max, m) => Math.max(max, m.version), 0);

@@ -1,11 +1,38 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Search, X } from 'lucide-react';
+import { Check, ChevronDown, Minus, Search, X } from 'lucide-react';
 import type { FilterMatchMode } from '../types';
 
 export interface FilterDropdownOption {
   value: string;
   label: string;
   count?: number;
+}
+
+/**
+ * Flips checked ↔ unchecked across `visibleValues` while preserving any
+ * currently selected values that are outside `visibleValues` (for example,
+ * when the dropdown list is narrowed by an option search query).
+ */
+export function invertVisibleSelection(
+  selected: readonly string[],
+  visibleValues: readonly string[],
+): string[] {
+  if (visibleValues.length === 0) return [...selected];
+  const selectedSet = new Set(selected);
+  const visibleSet = new Set(visibleValues);
+  const next: string[] = [];
+
+  for (const val of selected) {
+    if (!visibleSet.has(val)) {
+      next.push(val);
+    }
+  }
+  for (const val of visibleValues) {
+    if (!selectedSet.has(val)) {
+      next.push(val);
+    }
+  }
+  return next;
 }
 
 interface MultiSelectFilterDropdownProps {
@@ -132,6 +159,16 @@ export function MultiSelectFilterDropdown({
     }
   };
 
+  const handleInvertVisible = () => {
+    if (filteredOptions.length === 0) return;
+    onChange(
+      invertVisibleSelection(
+        selected,
+        filteredOptions.map((o) => o.value),
+      ),
+    );
+  };
+
   const singleSelectedLabel = useMemo(() => {
     if (selected.length !== 1) return null;
     const found = mergedOptions.find((o) => o.value === selected[0]);
@@ -139,6 +176,8 @@ export function MultiSelectFilterDropdown({
   }, [mergedOptions, selected]);
 
   const isActive = selected.length > 0;
+  const isExcludeMode = matchMode === 'exclude';
+  const isExcludeActive = isActive && isExcludeMode;
 
   return (
     <div ref={containerRef} className="relative">
@@ -149,11 +188,13 @@ export function MultiSelectFilterDropdown({
         aria-expanded={open}
         onClick={() => onOpenChange(!open)}
         className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs border rounded transition-colors whitespace-nowrap shrink-0 focus:outline-none focus-visible:border-crt-phosphor cursor-pointer ${
-          isActive
-            ? 'border-crt-phosphor/60 bg-crt-phosphor/10 text-crt-phosphor'
-            : open
-              ? 'border-crt-border-strong bg-crt-elevated text-crt-text'
-              : 'border-crt-border bg-crt-bg hover:border-crt-border-strong text-crt-text'
+          isExcludeActive
+            ? 'border-crt-crimson/60 bg-crt-crimson/10 text-crt-crimson'
+            : isActive
+              ? 'border-crt-phosphor/60 bg-crt-phosphor/10 text-crt-phosphor'
+              : open
+                ? 'border-crt-border-strong bg-crt-elevated text-crt-text'
+                : 'border-crt-border bg-crt-bg hover:border-crt-border-strong text-crt-text'
         }`}
       >
         {selected.length === 0 ? (
@@ -164,8 +205,11 @@ export function MultiSelectFilterDropdown({
             )}
           </span>
         ) : selected.length === 1 ? (
-          <span className="inline-flex items-center gap-1 max-w-[11.5rem]">
+          <span className="inline-flex items-center gap-1 max-w-[12.5rem]">
             <span className="text-crt-muted font-normal">{label}:</span>
+            {isExcludeMode && (
+              <span className="font-mono text-[10px] uppercase text-crt-crimson shrink-0">Not</span>
+            )}
             <span className="font-medium truncate">{singleSelectedLabel}</span>
           </span>
         ) : (
@@ -173,11 +217,16 @@ export function MultiSelectFilterDropdown({
             <span className="font-sans font-medium">{label}</span>
             <span>({selected.length})</span>
             {matchMode === 'all' && <span className="text-[10px] text-crt-amber">· ALL</span>}
+            {matchMode === 'exclude' && <span className="text-[10px] text-crt-crimson">· NOT</span>}
           </span>
         )}
         <ChevronDown
           className={`h-3.5 w-3.5 shrink-0 transition-transform duration-150 ${
-            open ? 'rotate-180 text-crt-phosphor' : 'text-crt-muted'
+            open
+              ? isExcludeActive
+                ? 'rotate-180 text-crt-crimson'
+                : 'rotate-180 text-crt-phosphor'
+              : 'text-crt-muted'
           }`}
         />
       </button>
@@ -217,7 +266,7 @@ export function MultiSelectFilterDropdown({
             {matchMode && onMatchModeChange && (
               <div className="flex items-center justify-between gap-2 pt-0.5">
                 <span className="text-[11px] font-mono text-crt-muted whitespace-nowrap shrink-0">
-                  Match mode
+                  Match
                 </span>
                 <div className="inline-flex items-center p-0.5 bg-crt-surface border border-crt-border rounded">
                   <button
@@ -230,7 +279,7 @@ export function MultiSelectFilterDropdown({
                         : 'text-crt-muted hover:text-crt-text border border-transparent'
                     }`}
                   >
-                    Any (OR)
+                    Any
                   </button>
                   <button
                     type="button"
@@ -242,7 +291,19 @@ export function MultiSelectFilterDropdown({
                         : 'text-crt-muted hover:text-crt-text border border-transparent'
                     }`}
                   >
-                    All (AND)
+                    All
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onMatchModeChange('exclude')}
+                    title="Exclude releases matching ANY selected value (NOT)"
+                    className={`px-2 py-0.5 text-[11px] font-mono rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      matchMode === 'exclude'
+                        ? 'bg-crt-crimson/15 text-crt-crimson border border-crt-crimson/55'
+                        : 'text-crt-muted hover:text-crt-text border border-transparent'
+                    }`}
+                  >
+                    Exclude
                   </button>
                 </div>
               </div>
@@ -260,13 +321,31 @@ export function MultiSelectFilterDropdown({
                   : `Select visible (${filteredOptions.length})`}
               </button>
               {selected.length > 0 ? (
-                <button
-                  type="button"
-                  onClick={() => onChange([])}
-                  className="text-crt-amber hover:underline transition-colors tabular-nums whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  Clear ({selected.length})
-                </button>
+                <div className="inline-flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    disabled={filteredOptions.length === 0}
+                    onClick={handleInvertVisible}
+                    title={
+                      query.trim()
+                        ? 'Flip checked and unchecked options among visible search matches'
+                        : 'Flip checked and unchecked options'
+                    }
+                    className="text-crt-muted hover:text-crt-phosphor transition-colors disabled:opacity-40 disabled:cursor-not-allowed whitespace-nowrap cursor-pointer"
+                  >
+                    Invert
+                  </button>
+                  <span className="text-crt-border-strong select-none" aria-hidden="true">
+                    ·
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onChange([])}
+                    className="text-crt-amber hover:underline transition-colors tabular-nums whitespace-nowrap cursor-pointer"
+                  >
+                    Clear ({selected.length})
+                  </button>
+                </div>
               ) : (
                 <span className="text-crt-muted/70 tabular-nums whitespace-nowrap shrink-0">
                   0 selected
@@ -303,18 +382,29 @@ export function MultiSelectFilterDropdown({
                     aria-selected={checked}
                     onClick={() => toggleValue(opt.value)}
                     className={`w-full px-3 py-2 flex items-center justify-between gap-2.5 text-left text-xs transition-colors cursor-pointer ${
-                      checked ? 'bg-crt-phosphor/10 text-crt-phosphor' : 'hover:bg-crt-elevated text-crt-text'
+                      checked
+                        ? isExcludeMode
+                          ? 'bg-crt-crimson/10 text-crt-crimson'
+                          : 'bg-crt-phosphor/10 text-crt-phosphor'
+                        : 'hover:bg-crt-elevated text-crt-text'
                     }`}
                   >
                     <span className="flex items-center gap-2.5 min-w-0">
                       <span
                         className={`w-3.5 h-3.5 rounded-[3px] border flex items-center justify-center shrink-0 transition-colors ${
                           checked
-                            ? 'border-crt-phosphor bg-crt-phosphor text-crt-bg'
+                            ? isExcludeMode
+                              ? 'border-crt-crimson bg-crt-crimson text-crt-bg'
+                              : 'border-crt-phosphor bg-crt-phosphor text-crt-bg'
                             : 'border-crt-border-strong bg-crt-bg'
                         }`}
                       >
-                        {checked && <Check className="h-2.5 w-2.5 stroke-[3]" />}
+                        {checked &&
+                          (isExcludeMode ? (
+                            <Minus className="h-2.5 w-2.5 stroke-[3]" />
+                          ) : (
+                            <Check className="h-2.5 w-2.5 stroke-[3]" />
+                          ))}
                       </span>
                       <span className={`truncate ${checked ? 'font-medium' : ''}`} title={opt.label}>
                         {opt.label}
@@ -323,7 +413,11 @@ export function MultiSelectFilterDropdown({
                     {opt.count !== undefined && (
                       <span
                         className={`font-mono text-[11px] tabular-nums shrink-0 ${
-                          checked ? 'text-crt-phosphor' : 'text-crt-muted'
+                          checked
+                            ? isExcludeMode
+                              ? 'text-crt-crimson'
+                              : 'text-crt-phosphor'
+                            : 'text-crt-muted'
                         }`}
                       >
                         {opt.count}
@@ -339,3 +433,4 @@ export function MultiSelectFilterDropdown({
     </div>
   );
 }
+
